@@ -6,7 +6,7 @@
 
 const { textOf } = require('./web');
 
-const DEFAULT_URL = 'http://192.168.0.108:8090';
+const DEFAULT_URL = 'http://192.168.0.107:8090';
 const LOCAL_URL = 'http://127.0.0.1:8090';
 const LANGS = { en: 'eng', ru: 'rus', eng: 'eng', rus: 'rus' };
 
