@@ -19,7 +19,7 @@ const STICKY_MS = 10 * 60 * 1000;
 const TIMEOUT_MS = 12000;
 const CACHE_MS = 60 * 1000;
 const ROUTER_VERSION = 'router-v1';
-const ROUTE_PATHS = Object.freeze(['pre_short', 'pre_quick', 'pre_named', 'pre_photo', 'pre_rp', 'computer_kw', 'router_model', 'router_keywords']);
+const ROUTE_PATHS = Object.freeze(['pre_short', 'pre_quick', 'pre_named', 'pre_photo', 'pre_rp', 'computer_kw', 'pre_tools', 'router_model', 'router_keywords']);
 const FALLBACK_REASONS = Object.freeze(['none', 'timeout', 'parse_fail', 'prefix_guard']);
 
 function round6(n) {

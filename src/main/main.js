@@ -30,6 +30,7 @@ const agent = require('./agent');
 const chatLog = require('./chats');
 const { AgentSessions, MODELS: SESSION_MODELS, CATALOG: SESSION_CATALOG, isAllowedModel } = require('./agent-sessions');
 const { isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
+const toolIntentLib = require('./tool-intent');
 const { LOCAL_CONTEXT_DEFAULTS, getContextLimits, buildContextStats, resolveContextLimit } = require('./context-stats');
 const { SlashCommandEngine, compactHistory, isIsolatedMode } = require('./slash-commands');
 const { SkillsEngine } = require('./skills-engine');
@@ -2790,6 +2791,11 @@ async function applyPhone() {
         const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral
           ? withNotes(messages, { vaultOnly: isPrivate, branch })
           : messages;
+        // temporary / Tor-sensitive turns skip prepLocal: they never borrow the 26B, but give it back
+        if (!opts.skipPrep && !requestedModel && !model && (opts.ephemeral || torSensitive) && brains.borrowed) {
+          const back = await brains.returnBorrowed().catch((err) => `failed: ${err.message}`);
+          console.log(`[capri] brain: isolated turn, borrowed 26B returned: ${back}`);
+        }
         const prepared = opts.skipPrep
           ? { messages, memoryText: '', toolsText: '' }
           : (opts.ephemeral || torSensitive)
@@ -2798,7 +2804,13 @@ async function applyPhone() {
               memoryText: lastUserSuffix(messages, withVault),
               toolsText: '',
             }
-            : await prepLocal(cfg, messages, { explicitModel: requestedModel, mobile: opts.mobile, useVault: opts.useVault, onActivity: opts.onActivity });
+            : await prepLocal(cfg, messages, {
+              explicitModel: requestedModel,
+              tools: await toolTurnNeedsMain({ needs: Boolean(opts.tools) && opts.toolTurn === true, voice: opts.voice === true, signal }),
+              mobile: opts.mobile,
+              useVault: opts.useVault,
+              onActivity: opts.onActivity,
+            });
         prepared.numPredict = opts.numPredict ?? prepared.numPredict;
         const torAfterPrep = torSensitive || messagesHaveTor(prepared.messages);
         const autoOverride = !model ? pickMobileAutoOverride() : undefined;
@@ -3187,6 +3199,12 @@ async function routeOf(text, context = [], signal) {
   if (cfg.provider === 'claude') return { worker: null, route_path: 'pre_named', fallback_reason: 'prefix_guard', router_latency_ms: 0, router_version: ROUTER_VERSION, router: null };
   const named = workers.route(text);
   if (named === 'stop') return { worker: 'stop', route_path: 'pre_named', fallback_reason: 'prefix_guard', router_latency_ms: 0, router_version: ROUTER_VERSION, router: null };
+  // terminal / documents / Docker on this PC: her own tool harness, not a cloud worker or GUI hands
+  const tools = toolIntentLib.toolIntent(text);
+  if (!named && tools.needs && cfg.provider === 'ollama' && brains.ready(chatModels)) {
+    console.log(`[capri] route: capri tools (${tools.reason})`);
+    return { worker: null, route_path: 'pre_tools', fallback_reason: 'prefix_guard', router_latency_ms: 0, router_version: ROUTER_VERSION, router: null };
+  }
   const canHands = Boolean(desktopCli?.installed);
   const keyComputer = canHands && agent.isComputerTask(text);
   if (!named && !keyComputer && String(text || '').trim().length < SHORT_MESSAGE) return { worker: null, route_path: 'pre_short', fallback_reason: 'prefix_guard', router_latency_ms: 0, router_version: ROUTER_VERSION, router: null };
@@ -3507,7 +3525,25 @@ async function isMainBrainLoaded(signal, timeoutMs = 300) {
   }
 }
 
-async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = false, useVault = true, skills = [], onActivity } = {}) {
+/** PC chat: words for a tool, or a connector her keyword router would read for this turn. */
+function pcToolTurn(said) {
+  if (toolIntentLib.toolIntent(said).needs) return true;
+  try {
+    const engine = ensureConnectorsEngine();
+    return engine.detectAutoConnectors(said, engine.listConnectors({ mode: 'chat' }).items).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** A tool turn goes to the 26B; in voice only when it is in memory already (no cold load). */
+async function toolTurnNeedsMain({ needs = false, voice = false, signal } = {}) {
+  if (!needs) return false;
+  const mainLoaded = voice ? await isMainBrainLoaded(signal) : false;
+  return toolIntentLib.useMainForTools({ needs, voice, mainLoaded });
+}
+
+async function prepLocal(cfg, messages, { main = false, tools = false, explicitModel, mobile = false, useVault = true, skills = [], onActivity } = {}) {
   const said = yourWords(messages);
   const hasImages = Array.isArray(messages) && messages.some((m) => Array.isArray(m?.images) && m.images.length > 0);
   const shortTalk = !hasImages && notes.isSmallTalk(said);
@@ -3519,7 +3555,16 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
   if (auto && !explicitModel) {
     if (!main && !hasImages && brainsLib.wantsFast(said)) await brains.release();
     else if (main || rp || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
-    else await brains.use('fast');
+    // a tool turn (terminal, documents, Docker, connectors): E4B rarely calls tools, the 26B does
+    else if (tools) {
+      await brains.use('main', { borrowed: true });
+      console.log(`[capri] brain: tool turn on 26B${brains.borrowed ? ' (borrowed)' : ''}`);
+    } else {
+      const lent = brains.borrowed;
+      const back = await brains.returnBorrowed().catch((err) => `failed: ${err.message}`);
+      if (lent) console.log(`[capri] brain: plain turn, borrowed 26B returned: ${back}`);
+      await brains.use('fast');
+    }
   }
   const includeRecentPhone = Boolean(mobile && Array.isArray(messages) && messages.filter((m) => m.role !== 'system').length <= 2);
   const skipNotes = !useVault || (shortTalk && !includeRecentPhone);
@@ -3584,7 +3629,8 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
       const used = [styleTurn.styleId && ensureStylesEngine().getStyle(styleTurn.styleId), styleTurn.voiceId && ensureStylesEngine().getVoice(styleTurn.voiceId)];
       stylesLocalOnly = used.some((item) => item && item.privacy === 'localOnly');
     }
-    skillsText = [styleTurn?.block, skillCtx.text, pluginCtx.text, connCtx.contextBlock, connCtx.hintsBlock].filter(Boolean).join('\n\n');
+    const toolLines = toolIntentLib.toolHints(toolIntentLib.toolIntent(cleanSaid, { connectors: connCtx.usedConnectorIds?.length || 0 }));
+    skillsText = [styleTurn?.block, skillCtx.text, pluginCtx.text, connCtx.contextBlock, connCtx.hintsBlock, toolLines].filter(Boolean).join('\n\n');
     if (skillsText) {
       const firstSysIdx = finalMessages.findIndex((m) => m?.role === 'system');
       if (firstSysIdx >= 0) {
@@ -4617,7 +4663,8 @@ function registerIpc() {
         };
         try {
           const prepStart = Date.now();
-          const prepared = await prepLocal(cfg, messages, { main: !torState.isQuarantined() && influence.main, onActivity: activity.publish });
+          const toolTurn = !torCtx && await toolTurnNeedsMain({ needs: pcToolTurn(said), voice: Boolean(voice), signal: abort.signal });
+          const prepared = await prepLocal(cfg, messages, { main: !torState.isQuarantined() && influence.main, tools: toolTurn, onActivity: activity.publish });
           swapLatencyMs = Math.max(0, Date.now() - prepStart);
           const torAfterPrep = torState.isQuarantined() || messagesHaveTor(messages) || messagesHaveTor(prepared?.messages);
           if (torAfterPrep) {

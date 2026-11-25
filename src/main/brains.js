@@ -88,6 +88,7 @@ class Brains {
     this.mainRuns = 0;
     this.visionRunning = false;
     this.transition = null;
+    this.borrowed = false; // the 26B is in only for a tool turn: the next plain turn gives it back
   }
 
   /** Both models installed: the roles are on. One missing: her old single-model ways. */
@@ -156,14 +157,15 @@ class Brains {
     }
   }
 
-  /** 'main' selects 26B. 'fast' keeps the model already selected. */
-  async use(role) {
+  /** 'main' selects 26B. 'fast' keeps the model already selected. borrowed: only for a tool turn. */
+  async use(role, { borrowed = false } = {}) {
     if (this.visionRunning) throw new Error(VISION_BUSY);
     if (this.transition) {
       await this.transition;
-      return this.use(role);
+      return this.use(role, { borrowed });
     }
     if (role !== 'main') return this.current();
+    if (!borrowed) this.borrowed = false; // asked for by name / analysis / roleplay: it stays
     if (!this.mainActive()) {
       this.transition = Promise.resolve().then(async () => {
         const loaded = typeof this.ollama.loadedModels === 'function' ? await this.ollama.loadedModels() : null;
@@ -173,6 +175,7 @@ class Brains {
           if (this.selected === name) this.forget();
         }
         this.selected = this.main;
+        this.borrowed = borrowed;
       });
       try {
         await this.transition;
@@ -213,8 +216,15 @@ class Brains {
     }
   }
 
+  /** A plain turn after a tool turn: the borrowed 26B goes, E4B comes back. */
+  async returnBorrowed() {
+    if (!this.borrowed || this.selected !== this.main) return false;
+    return this.release();
+  }
+
   /** Everything was unloaded behind her back (ComfyUI, "освободи память"): no main one any more. */
   forget() {
+    this.borrowed = false;
     this.selected = this.fast;
   }
 }

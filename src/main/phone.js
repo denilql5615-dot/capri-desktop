@@ -48,6 +48,7 @@ const { PcToolsEngine } = require('./pc-tools-engine');
 const { PhoneControlEngine } = require('./phone-control-engine');
 const { ActivityJournal } = require('./activity-journal');
 const { ToolHarness } = require('./tool-harness');
+const { toolIntent, toolHints } = require('./tool-intent');
 const SUGGESTIONS_TTL_MS = 45 * 60 * 1000; // 45 минут кэша подсказок от E4B
 const WORKER_COOLDOWN_MS = 30 * 60 * 1000; // 30 минут кулдауна для уставших воркеров Deep Research
 const RESEARCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -2126,8 +2127,10 @@ class PhoneBridge {
       .filter((sk) => !skillCtx.activeSkillIds.includes(sk) && !skillCtx.pausedSkillIds.includes(sk) && SKILL_NOTES[sk])
       .map((sk) => SKILL_NOTES[sk]);
     const baseSystemPrompt = baseSysParts.filter(Boolean).join('\n');
+    // terminal / documents / Docker / a connector hit: the turn needs a tool (26B on auto, see main.js)
+    const intent = toolIntent(effectiveText, { connectors: connCtx.usedConnectorIds.length });
     const toolActionHint = flags.btw !== true
-      ? 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова.'
+      ? ['Если просят сделать действие в инструменте (терминал, документ, Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call.' + (isolated ? ' В этом режиме терминала нет: так и скажи.' : '') + ' Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова.', toolHints(isolated ? { ...intent, terminal: false } : intent)].filter(Boolean).join('\n')
       : '';
     const skillsText = [
       styleTurn?.block,
@@ -2159,6 +2162,8 @@ class PhoneBridge {
         requestedModel: flags.requestedModel,
         useVault: flags.btw === true ? false : flags.useVault !== false,
         mobile: true,
+        toolTurn: intent.needs,
+        voice: flags.voice === true,
         numPredict: -1,
         contextParts: { systemPrompt: baseSystemPrompt, skillsText },
         ...(flags.requireVision && { requireVision: true }),
@@ -2263,7 +2268,7 @@ class PhoneBridge {
     const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
     const { reply, brain, image, artifacts, links, context, connectors, warnings } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
-        || await this.reply(flags, signal);
+        || await this.reply({ ...flags, voice: Boolean(voice) }, signal);
     if (signal?.aborted) return CHAT_ABORTED;
 
     // Временные чаты (ephemeral), приватный Vault (privateMode), 18+ (localOnly), btw и useVault: false не утекают в общий лог чатов

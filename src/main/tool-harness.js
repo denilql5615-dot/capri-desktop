@@ -652,7 +652,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'pc-tools',
       icon: 'pc',
       label: 'Инструменты ПК',
-      description: 'Run local PC tools: analyze data file, convert document (docx/pdf/xlsx), transcribe audio/video, upscale image, or search files with Kensaku.',
+      description: 'Run local PC tools: analyze data file, convert document (docx/pdf/xlsx), transcribe audio/video, upscale image, or search files by name with Kensaku. Not for listing a folder or running commands: use terminal_run for that.',
       parameters: {
         type: 'object',
         properties: {
