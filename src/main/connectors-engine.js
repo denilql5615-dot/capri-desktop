@@ -2518,15 +2518,30 @@ class ConnectorsEngine {
         };
         const stopWords = new Set([
           'покажи', 'найди', 'поищи', 'глянь', 'прочитай', 'проверь', 'дай', 'выведи', 'список',
-          'новость', 'новости', 'новостей', 'статья', 'статьи', 'статей', 'лента', 'ленты', 'ленту', 'ленте',
-          'подписка', 'подписки', 'подписках', 'фид', 'фида', 'фиды', 'рсс', 'rss', 'freshrss',
-          'свежие', 'последние', 'актуальные', 'главные', 'нового', 'новые', 'там', 'что', 'какие', 'есть',
+          'новость', 'новости', 'новостей', 'статья', 'статьи', 'статей', 'заголовок', 'заголовка', 'заголовки', 'заголовков',
+          'лента', 'ленты', 'ленту', 'ленте', 'подписка', 'подписки', 'подписках', 'фид', 'фида', 'фиды', 'рсс', 'rss', 'freshrss',
+          'свежие', 'свежих', 'последние', 'последних', 'первых', 'актуальные', 'главные', 'нового', 'новые', 'там', 'что', 'какие', 'есть',
           'из', 'в', 'во', 'на', 'по', 'про', 'о', 'об', 'за', 'от', 'для', 'с', 'и',
         ]);
+        const pickClause = (rawQuery, feeds = []) => {
+          const parts = String(rawQuery || '').split(/(?:\s+и\s+|[,;])/i).map((p) => p.trim()).filter(Boolean);
+          if (parts.length <= 1) return String(rawQuery || '');
+          const scored = parts.map((p) => {
+            const lower = p.toLowerCase();
+            let s = /freshrss|рсс|\brss\b|лент|стат|заголов|новост/i.test(lower) ? 2 : 0;
+            for (const f of feeds) {
+              const firstWord = f.name.toLowerCase().split(/[\s—–-]+/).find((w) => w.length >= 4);
+              if (firstWord && lower.includes(firstWord)) s += 4;
+            }
+            return { p, s };
+          }).sort((a, b) => b.s - a.s);
+          return scored[0]?.s > 0 ? scored[0].p : String(rawQuery || '');
+        };
         const planQuery = (rawQuery, feeds = []) => {
-          const clean = String(rawQuery || '').replace(/[«»"'`?!.,:;()[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+          const scoped = pickClause(rawQuery, feeds);
+          const clean = scoped.replace(/[«»"'`?!.,:;()[\]]/g, ' ').replace(/\s+/g, ' ').trim();
           const rawTokens = clean ? clean.split(' ').filter(Boolean) : [];
-          const tokens = rawTokens.filter((t) => !stopWords.has(t.toLowerCase()));
+          const tokens = rawTokens.filter((t) => !/^\d+$/.test(t) && !stopWords.has(t.toLowerCase()));
           const lowerQ = tokens.join(' ').toLowerCase();
           let bestFeed = null;
           let bestScore = 0;
