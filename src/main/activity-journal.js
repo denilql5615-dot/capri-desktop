@@ -60,6 +60,7 @@ function clean(event, { isolated }) {
   const kind = KINDS.has(event?.kind) ? event.kind : null;
   if (!kind) return null;
   const out = { kind, state: STATES.has(event.state) ? event.state : 'done' };
+  if (event.background === true) out.background = true;
   if (isolated) {
     if (kind === 'phase') out.name = name(event.name);
     return out;
@@ -125,12 +126,15 @@ class ActivityJournal {
   /** Records an event: { key, agent, group, kind, name, state, text, files, detail, error }. */
   add(id, key, event) {
     const turn = this.turns.get(id) || this.begin(id);
-    if (!turn || turn.done) return null;
-    const cleaned = clean(event, turn);
-    if (!cleaned) return null;
+    if (!turn) return null;
     const k = String(key || `e${turn.entries.size}`).slice(0, 160);
     const prev = turn.entries.get(k);
+    const activeBg = prev?.background === true && (prev.state === 'running' || prev.state === 'awaiting');
+    if (turn.done && !activeBg) return null;
+    const cleaned = clean(event, turn);
+    if (!cleaned) return null;
     const entry = { ...(prev || { key: k, at: this.now(), seq: ++turn.seq }), ...cleaned, v: ++turn.version };
+    if (prev?.background && cleaned.background === undefined) entry.background = true;
     if (prev?.text && !cleaned.text) entry.text = prev.text;
     if (prev?.detail && !cleaned.detail) {
       const { progress, ...detail } = prev.detail;
@@ -141,6 +145,7 @@ class ActivityJournal {
       const old = [...turn.entries.values()].find((e) => e.state !== 'running') || turn.entries.values().next().value;
       turn.entries.delete(old.key);
     }
+    if (turn.done && !turn.isolated) this.save(turn);
     return entry;
   }
 
@@ -150,6 +155,10 @@ class ActivityJournal {
     if (!turn || turn.done) return;
     for (const e of turn.entries.values()) {
       if (e.state === 'running' || e.state === 'awaiting') {
+        if (e.background && state === 'done') {
+          e.state = 'running';
+          continue;
+        }
         e.state = state === 'done' ? 'done' : state;
         if (e.detail) delete e.detail.progress;
         e.v = ++turn.version;
@@ -164,13 +173,14 @@ class ActivityJournal {
     if (!turn.isolated) this.save(turn);
   }
 
-  /** What changed after `since`: { id, version, done, state, entries } — or null when unknown. */
+  /** What changed after `since`: { id, version, done, pending, state, entries } — or null when unknown. */
   read(id, since = 0) {
     const turn = this.turns.get(id) || this.load(id);
     if (!turn) return null;
     const after = Number.isFinite(Number(since)) ? Number(since) : 0;
     const entries = [...turn.entries.values()].filter((e) => e.v > after).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    return { id, version: turn.version, done: turn.done, state: turn.state || (turn.done ? 'done' : 'running'), entries };
+    const pending = !turn.fromDisk && [...turn.entries.values()].some((e) => Boolean(e.background) && (e.state === 'running' || e.state === 'awaiting'));
+    return { id, version: turn.version, done: turn.done, pending, state: turn.state || (turn.done ? 'done' : 'running'), entries };
   }
 
   file(id) { return this.dir && TURN_ID.test(id) ? path.join(this.dir, `${id}.json`) : null; }
@@ -192,14 +202,15 @@ class ActivityJournal {
     try {
       const body = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (body.id !== id || !Array.isArray(body.entries)) return null;
-      return { id, isolated: false, version: body.version, done: true, state: body.state, entries: new Map(body.entries.map((e) => [e.key, e])) };
+      return { id, isolated: false, fromDisk: true, version: body.version, done: true, state: body.state, entries: new Map(body.entries.map((e) => [e.key, e])) };
     } catch { return null; }
   }
 
   evict() {
     const now = this.now();
     for (const [id, t] of this.turns) {
-      if ((t.done && now - (t.finishedAt || 0) > LIVE_MS) || now - t.at > 6 * 3600e3) this.turns.delete(id);
+      const hasBg = [...t.entries.values()].some((e) => Boolean(e.background) && (e.state === 'running' || e.state === 'awaiting'));
+      if ((!hasBg && t.done && now - (t.finishedAt || 0) > LIVE_MS) || now - t.at > 6 * 3600e3) this.turns.delete(id);
     }
   }
 

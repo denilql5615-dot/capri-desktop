@@ -1950,9 +1950,12 @@ class PhoneBridge {
           if (privateActivity) {
             this.liveActivity.finish(activityRunId, state);
             const live = this.liveActivity.turns.get(activityRunId);
-            setTimeout(() => {
-              if (this.liveActivity.turns.get(activityRunId) === live) this.liveActivity.turns.delete(activityRunId);
-            }, 30_000).unref(); // The phone does one last feed read after the reply.
+            const scheduleCleanup = () => setTimeout(() => {
+              if (this.liveActivity.turns.get(activityRunId) !== live) return;
+              if (this.liveActivity.read(activityRunId)?.pending) return scheduleCleanup();
+              this.liveActivity.turns.delete(activityRunId);
+            }, 30_000).unref();
+            scheduleCleanup(); // The phone does one last feed read after the reply (or while background runs).
           }
         };
         const turn = this.queue.then(() => {

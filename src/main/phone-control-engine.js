@@ -559,9 +559,12 @@ class PhoneControlEngine {
       ...(error && { error: safeText(String(error), 300) }),
     });
     const code = Number.isInteger(exitCode) ? exitCode : null;
+    const output = safeText(String(stdout || stderr || error || ''), 1200, { tail: true });
     this.actionResults.emit(key, {
       ok: code === 0 && !error,
       message: code === null ? 'Termux завершился без кода выхода' : `код выхода ${code}`,
+      exitCode: code,
+      ...(output && { output }),
     });
     return { ok: true };
   }
@@ -578,6 +581,29 @@ class PhoneControlEngine {
     } catch {
       return null;
     }
+  }
+
+  onActionResult(actionId, listener, ttlMs = 15 * 60_000) {
+    if (!actionId || typeof listener !== 'function') return () => {};
+    let settled = false;
+    const done = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      this.actionResults.removeListener(actionId, done);
+      try { listener(res); } catch {}
+    };
+    const timer = setTimeout(() => {
+      settled = true;
+      this.actionResults.removeListener(actionId, done);
+    }, ttlMs);
+    timer.unref?.();
+    this.actionResults.once(actionId, done);
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+      this.actionResults.removeListener(actionId, done);
+    };
   }
 
   _rememberTermux(id, value) {

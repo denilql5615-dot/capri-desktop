@@ -122,3 +122,39 @@ test('journal keeps icon, label, awaiting state, detail.tool/target/exitCode and
   assert.ok(entry.detail.output.endsWith('TAIL'));
   assert.equal(entry.detail.output.length, 1501);
 });
+
+test('background steps stay running after finish, accept late updates, and isolate private turns', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-journal-bg-'));
+  try {
+    const j = new ActivityJournal({ dir });
+    const pubId = 'bg-turn-01234567';
+    j.begin(pubId);
+    j.add(pubId, 'local:lora', { kind: 'tool', name: 'comfyui', logoId: 'onetrainer', background: true, state: 'running', detail: { progress: { phase: 'training', text: 'Эпоха 0 из 10' } } });
+    j.finish(pubId, 'done');
+    let snap = j.read(pubId, 0);
+    assert.equal(snap.done, true);
+    assert.equal(snap.pending, true);
+    assert.equal(snap.entries[0].state, 'running');
+    assert.equal(snap.entries[0].detail.progress.text, 'Эпоха 0 из 10');
+
+    const updated = j.add(pubId, 'local:lora', { kind: 'tool', name: 'comfyui', background: true, state: 'done', label: 'LoRA готова', detail: { output: 'ok' } });
+    assert.ok(updated);
+    snap = j.read(pubId, 0);
+    assert.equal(snap.pending, false);
+    assert.equal(snap.entries[0].state, 'done');
+    assert.equal(snap.entries[0].label, 'LoRA готова');
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, `${pubId}.json`), 'utf8'));
+    assert.equal(saved.entries[0].state, 'done');
+
+    const privId = 'bg-priv-01234567';
+    j.begin(privId, { isolated: true });
+    j.add(privId, 'local:1', { kind: 'tool', name: 'secret', background: true, state: 'running', detail: { input: 'onion' } });
+    j.finish(privId, 'done');
+    assert.equal(j.read(privId).pending, true);
+    j.add(privId, 'local:1', { kind: 'tool', state: 'done' });
+    assert.equal(j.read(privId).pending, false);
+    assert.equal(fs.existsSync(path.join(dir, `${privId}.json`)), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

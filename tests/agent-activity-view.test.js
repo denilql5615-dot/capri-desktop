@@ -122,3 +122,39 @@ test('step.icon, step.label, awaiting state, and expanded detail with target/exi
   assert.ok(detailBox.textContent.includes('exit 1'));
   assert.ok(detailBox.textContent.includes('denied'));
 });
+
+test('background step continues updating after turn finishes and never leaks transient turns to localStorage', async (t) => {
+  const { connectAgentActivity } = await import('../src/renderer/js/agent-activity.js');
+  const storage = new Map();
+  global.document = { createElement: () => new Element() };
+  global.localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+  };
+  t.after(() => { delete global.document; delete global.localStorage; });
+  const list = new Element();
+  let emit;
+  connectAgentActivity({ onAgentActivity: (listener) => { emit = listener; } }, list, () => 'chat-bg');
+
+  emit({ id: 'chat-bg', runId: 'r1', agent: 'altair', event: { kind: 'turn', state: 'running' } });
+  emit({ id: 'chat-bg', runId: 'r1', agent: 'altair', event: { id: 'lora', kind: 'tool', name: 'comfyui', logoId: 'onetrainer', background: true, state: 'running', detail: { progress: { phase: 'captioning', text: 'OneTrainer · подписываю кадры 1 из 5' } } } });
+  emit({ id: 'chat-bg', runId: 'r1', agent: 'altair', event: { kind: 'turn', state: 'done' } });
+
+  const [head, steps] = list.children[0].children;
+  assert.equal(head.children[0].textContent, 'OneTrainer · подписываю кадры 1 из 5');
+  assert.equal(steps.children[0].children[2].textContent, 'В работе');
+
+  emit({ id: 'chat-bg', runId: 'r1', agent: 'altair', event: { id: 'lora', kind: 'tool', background: true, state: 'running', detail: { progress: { phase: 'training', text: 'OneTrainer · эпоха 3 из 10' } } } });
+  assert.equal(head.children[0].textContent, 'OneTrainer · эпоха 3 из 10');
+
+  emit({ id: 'chat-bg', runId: 'r1', agent: 'altair', event: { id: 'lora', kind: 'tool', background: true, state: 'done', label: 'OneTrainer · готова' } });
+  assert.equal(head.children[0].textContent, 'Готово');
+  assert.equal(steps.children[0].children[1].textContent, 'OneTrainer · готова');
+  assert.equal(steps.children[0].children[2].textContent, 'Готово');
+  assert.ok(storage.get('altai.activity.v1')?.includes('OneTrainer · готова'));
+
+  emit({ id: 'priv', runId: 'r2', agent: 'altair', event: { kind: 'turn', state: 'running', transient: true } });
+  emit({ id: 'priv', runId: 'r2', agent: 'altair', event: { id: 'bg', kind: 'tool', background: true, state: 'done', label: 'Приватное действие' } });
+  emit({ id: 'priv', runId: 'r2', agent: 'altair', event: { kind: 'turn', state: 'done', transient: true } });
+  assert.equal(storage.get('altai.activity.v1')?.includes('Приватное действие'), false);
+});

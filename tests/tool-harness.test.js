@@ -718,3 +718,69 @@ test('isBarePromise: a long plan that ends announcing the search is a promise; a
   assert.equal(isBarePromise(answer), false);
   assert.equal(isBarePromise('Сейчас нашла: https://a.example'), false);
 });
+
+test('lora_train and late phone_action emit background progress updates after runLoop finishes', async () => {
+  const { EventEmitter } = require('node:events');
+  const { PhoneControlEngine } = require('../src/main/phone-control-engine');
+
+  // 1. lora_train background watcher
+  const bus = new EventEmitter();
+  const loraTrainer = {
+    train: async ({ name }) => ({ slug: name, epochs: 10, images: 5, captioning: true, etaMin: 4 }),
+    watch: (slug, fn) => {
+      const p = (st) => st.slug === slug && fn({ kind: 'progress', ...st });
+      const d = (res) => res.slug === slug && fn({ kind: 'done', ...res });
+      bus.on('p', p);
+      bus.on('d', d);
+    },
+  };
+  const loraEvents = [];
+  const loraHarness = new ToolHarness({ loraTrainer });
+  let step = 0;
+  const loraRes = await loraHarness.runLoop({
+    messages: [{ role: 'user', content: 'обучи лору hero' }],
+    ctx: { attachedImages: ['a', 'b', 'c', 'd', 'e'] },
+    onActivity: (ev) => loraEvents.push(ev),
+    async runTurn() {
+      step += 1;
+      return step === 1
+        ? { text: '', toolCalls: [{ function: { name: 'lora_train', arguments: { action: 'train', name: 'hero', images: 'all' } } }] }
+        : { text: 'Обучение hero запущено.', toolCalls: [] };
+    },
+  });
+  assert.equal(loraRes.text, 'Обучение hero запущено.');
+  assert.equal(loraEvents.at(-1).background, true);
+  assert.equal(loraEvents.at(-1).state, 'running');
+  bus.emit('p', { slug: 'hero', phase: 'captioning', captioned: 2, toCaption: 5 });
+  bus.emit('p', { slug: 'hero', phase: 'training', epoch: 4, epochs: 10, etaMin: 2 });
+  bus.emit('d', { slug: 'hero', ok: true, file: 'D:\\Comfy\\hero.safetensors' });
+  assert.match(loraEvents.at(-3).detail.progress.text, /2 из 5/);
+  assert.match(loraEvents.at(-2).detail.progress.text, /эпоха 4 из 10/);
+  assert.equal(loraEvents.at(-1).state, 'done');
+
+  // 2. phone_action late result (>25s timeout simulation)
+  const phoneControlEngine = new PhoneControlEngine();
+  phoneControlEngine.waitForActionResult = async () => null;
+  const phoneEvents = [];
+  const phoneHarness = new ToolHarness({ phoneControlEngine });
+  let pStep = 0;
+  const phoneRes = await phoneHarness.runLoop({
+    messages: [{ role: 'user', content: 'запусти термукс' }],
+    ctx: {},
+    onActivity: (ev) => phoneEvents.push(ev),
+    async runTurn() {
+      pStep += 1;
+      return pStep === 1
+        ? { text: '', toolCalls: [{ function: { name: 'phone_action', arguments: { moduleId: 'phone-termux', action: 'run', payload: { command: 'uptime' } } } }] }
+        : { text: 'Жду ответ телефона.', toolCalls: [] };
+    },
+  });
+  assert.equal(phoneRes.text, 'Жду ответ телефона.');
+  assert.equal(phoneEvents.at(-1).background, true);
+  assert.equal(phoneEvents.at(-1).state, 'running');
+  const job = phoneControlEngine.nextTermuxJob();
+  phoneControlEngine.reportTermuxResult({ id: job.id, exitCode: 0, stdout: 'up 2 days' });
+  assert.equal(phoneEvents.at(-1).state, 'done');
+  assert.equal(phoneEvents.at(-1).detail.exitCode, 0);
+  assert.match(phoneEvents.at(-1).detail.output, /up 2 days/);
+});

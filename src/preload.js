@@ -147,6 +147,7 @@ contextBridge.exposeInMainWorld('host', {
   onAgentsUpdate: (fn) => ipcRenderer.on('agents:update', (_event, data) => fn(data)),
   onAgentActivity: on('agents:activity'),
   onChatActivity: on('chats:activity'),
+  chatsActivityPending: (id) => ipcRenderer.invoke('chats:activity-pending', id),
   chatsStop: () => ipcRenderer.send('chats:stop'),
   chatsAnswer: (answer) => ipcRenderer.send('chats:answer', answer),
   chatsListen: () => ipcRenderer.send('chats:listen'),

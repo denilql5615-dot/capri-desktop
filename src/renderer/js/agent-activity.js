@@ -72,9 +72,10 @@ function turnRow(turn) {
 function render(turn) {
   const steps = [...turn.steps.values()];
   const active = [...steps].reverse().find((s) => (s.state === 'awaiting' || s.state === 'running') && s.kind !== 'message');
+  const bgActive = [...steps].reverse().find((s) => s.background && (s.state === 'awaiting' || s.state === 'running'));
   turn.status.textContent = turn.state === 'running'
     ? (active ? (active.state === 'awaiting' ? `${stepLabel(active)} · ${states.awaiting}` : stepLabel(active)) : states.running)
-    : (states[turn.state] || '');
+    : (bgActive ? (bgActive.state === 'awaiting' ? `${stepLabel(bgActive)} · ${states.awaiting}` : stepLabel(bgActive)) : (states[turn.state] || ''));
   turn.chevron.textContent = steps.length ? (turn.expanded ? '⌄' : '›') : '';
   turn.head.setAttribute('aria-expanded', String(Boolean(turn.expanded)));
   const shown = turn.expanded ? steps : steps.slice(-3);
@@ -91,8 +92,10 @@ function render(turn) {
     } else if (svg) logo.innerHTML = svg;
     const caption = el('span', 'agent-activity__caption', stepLabel(step));
     const pending = step.state === 'running' || step.state === 'awaiting';
-    const state = el('span', 'agent-activity__status',
-      pending && turn.state !== 'running' ? (turn.state === 'stopped' ? states.stopped : 'Без подтверждения') : (step.kind === 'message' ? '' : (states[step.state] || '')));
+    const statusText = pending && turn.state !== 'running'
+      ? (step.background && step.state === 'running' ? 'В работе' : (turn.state === 'stopped' ? states.stopped : 'Без подтверждения'))
+      : (step.kind === 'message' ? '' : (states[step.state] || ''));
+    const state = el('span', 'agent-activity__status', statusText);
     item.append(logo, caption, state);
     const d = step.detail;
     const hasDetail = d && (d.command || d.target || d.input || d.output || Number.isInteger(d.exitCode));
@@ -133,44 +136,54 @@ function save(id, turn) {
 
 export function connectAgentActivity(host, lines, currentId, subscribe = host.onAgentActivity) {
   const turns = new Map();
+  const applyEvent = ({ id, runId, agent, event }) => {
+    let turn = turns.get(id);
+    if (event.kind === 'turn' && event.state === 'running' && turn?.runId !== runId) {
+      turn?.row.remove();
+      turns.delete(id);
+      turn = { runId, state: 'running', expanded: false, transient: Boolean(event.transient), steps: new Map() };
+      Object.assign(turn, turnRow(turn));
+      turns.set(id, turn);
+      if (turns.size > 24) turns.delete(turns.keys().next().value);
+    }
+    if (!turn || (runId && turn.runId && turn.runId !== runId)) return;
+    if (event.transient) turn.transient = true;
+    if (event.kind === 'turn') {
+      turn.state = event.state;
+      if (event.state !== 'running' && !turn.transient) save(id, turn);
+    } else if (KINDS.has(event.kind) || (event.kind === 'phase' && Object.hasOwn(phases, event.name))) {
+      const prev = turn.steps.get(event.id);
+      const nextStep = { ...prev, ...event, source: event.source || agent || prev?.source, detail: event.detail || prev?.detail };
+      if (prev?.background && event.background === undefined) nextStep.background = true;
+      turn.steps.set(event.id, nextStep);
+      if (turn.steps.size > 80) {
+        const oldestFinished = [...turn.steps].find(([, step]) => step.state !== 'running');
+        turn.steps.delete(oldestFinished?.[0] ?? turn.steps.keys().next().value);
+      }
+      if (turn.state !== 'running' && nextStep.background && !turn.transient) save(id, turn);
+    }
+    render(turn);
+    if (id === currentId()) attach();
+  };
   const attach = () => {
     const id = currentId();
     let turn = turns.get(id);
     if (!turn && id) {
       const kept = load()[id];
       if (kept?.steps?.length) {
-        turn = { runId: null, state: kept.state || 'done', expanded: false, steps: new Map(kept.steps.map((s) => [s.id, s])) };
+        turn = { runId: null, state: kept.state || 'done', expanded: false, transient: false, steps: new Map(kept.steps.map((s) => [s.id, s])) };
         Object.assign(turn, turnRow(turn));
         turns.set(id, turn);
         render(turn);
+        if (typeof host.chatsActivityPending === 'function' && kept.steps.some((s) => s.background && (s.state === 'running' || s.state === 'awaiting'))) {
+          host.chatsActivityPending(id).then((items) => {
+            if (Array.isArray(items)) items.forEach((payload) => applyEvent(payload));
+          }).catch(() => {});
+        }
       }
     }
     if (turn?.row && turn.row.parentNode !== lines) lines.append(turn.row);
   };
-  subscribe(({ id, runId, agent, event }) => {
-    let turn = turns.get(id);
-    if (event.kind === 'turn' && event.state === 'running' && turn?.runId !== runId) {
-      turn?.row.remove();
-      turns.delete(id);
-      turn = { runId, state: 'running', expanded: false, steps: new Map() };
-      Object.assign(turn, turnRow(turn));
-      turns.set(id, turn);
-      if (turns.size > 24) turns.delete(turns.keys().next().value);
-    }
-    if (!turn || turn.runId !== runId) return;
-    if (event.kind === 'turn') {
-      turn.state = event.state;
-      if (event.state !== 'running' && !event.transient) save(id, turn);
-    } else if (KINDS.has(event.kind) || (event.kind === 'phase' && Object.hasOwn(phases, event.name))) {
-      const prev = turn.steps.get(event.id);
-      turn.steps.set(event.id, { ...prev, ...event, source: event.source || agent || prev?.source, detail: event.detail || prev?.detail });
-      if (turn.steps.size > 80) {
-        const oldestFinished = [...turn.steps].find(([, step]) => step.state !== 'running');
-        turn.steps.delete(oldestFinished?.[0] ?? turn.steps.keys().next().value);
-      }
-    }
-    render(turn);
-    if (id === currentId()) attach();
-  });
+  subscribe(applyEvent);
   return attach;
 }

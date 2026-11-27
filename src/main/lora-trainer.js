@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { EventEmitter } = require('events');
 const { spawn, execFileSync } = require('child_process');
 
 const DEFAULTS = {
@@ -59,8 +60,9 @@ function walkImages(dir, out = [], depth = 0) {
   return out;
 }
 
-class LoraTrainer {
+class LoraTrainer extends EventEmitter {
   constructor(opts = {}) {
+    super();
     this.o = { ...DEFAULTS, ...opts };
     this.job = null; // { slug, proc, startedAt, log }
   }
@@ -247,16 +249,26 @@ class LoraTrainer {
     if (!meta || !fs.existsSync(path.join(this.dir(slug), 'config.json'))) throw new Error(`LoRA ${slug} не подготовлена: сначала собери датасет.`);
     const log = path.join(this.dir(slug), 'train.log');
     const captioning = meta.kind === 'person' && typeof describe === 'function';
-    this.job = { slug, proc: null, startedAt: Date.now(), log, epochs: meta.epochs, phase: captioning ? 'captioning' : 'training', captioned: 0, toCaption: meta.images };
+    this.job = { slug, proc: null, stopping: false, timer: null, startedAt: Date.now(), log, epochs: meta.epochs, phase: captioning ? 'captioning' : 'training', captioned: 0, toCaption: meta.images };
     const fail = (error) => {
+      if (this.job?.timer) clearInterval(this.job.timer);
       this.writeMeta(slug, { status: 'failed', endedAt: new Date().toISOString(), error });
       this.job = null;
-      try { onDone?.({ ok: false, slug, file: null, error }); } catch {}
+      const done = { ok: false, stopped: false, slug, file: null, error };
+      this.emit('job-done', done);
+      try { onDone?.(done); } catch {}
     };
     (async () => {
       if (captioning) {
         this.writeMeta(slug, { status: 'captioning' });
-        await this.caption(slug, describe, { onProgress: (i) => { if (this.job) this.job.captioned = i; } });
+        this.emit('job-progress', this.status());
+        await this.caption(slug, describe, {
+          onProgress: (i) => {
+            if (!this.job) return;
+            this.job.captioned = i;
+            this.emit('job-progress', this.status());
+          },
+        });
       }
       if (typeof beforeTrain === 'function') await beforeTrain(); // the chat and vision models out of VRAM
       const out = fs.openSync(log, 'w');
@@ -264,14 +276,29 @@ class LoraTrainer {
       const proc = spawn(py, ['scripts/train.py', '--config-path', path.join(this.dir(slug), 'config.json')], {
         cwd: this.o.oneTrainer, windowsHide: true, stdio: ['ignore', out, out],
       });
+      if (!this.job) return;
       Object.assign(this.job, { proc, phase: 'training', startedAt: Date.now() });
       this.writeMeta(slug, { status: 'training', startedAt: new Date().toISOString() });
+      this.emit('job-progress', this.status());
+      const timer = setInterval(() => {
+        if (this.job?.slug === slug && this.job?.phase === 'training') {
+          this.emit('job-progress', this.status());
+        }
+      }, 4000);
+      timer.unref?.();
+      this.job.timer = timer;
       proc.on('exit', (code) => {
+        clearInterval(timer);
         try { fs.closeSync(out); } catch {}
-        const ok = code === 0 && fs.existsSync(this.loraFile(slug));
-        this.writeMeta(slug, { status: ok ? 'ready' : 'failed', endedAt: new Date().toISOString(), ...(ok ? {} : { error: this.tail(log) }) });
+        const stopped = Boolean(this.job?.stopping);
+        const ok = !stopped && code === 0 && fs.existsSync(this.loraFile(slug));
+        const status = ok ? 'ready' : (stopped ? 'stopped' : 'failed');
+        const err = ok || stopped ? null : this.tail(log);
+        this.writeMeta(slug, { status, endedAt: new Date().toISOString(), ...(err ? { error: err } : {}) });
         this.job = null;
-        try { onDone?.({ ok, slug, file: this.loraFile(slug), error: ok ? null : this.tail(log) }); } catch {}
+        const done = { ok, stopped, slug, file: ok ? this.loraFile(slug) : null, error: err };
+        this.emit('job-done', done);
+        try { onDone?.(done); } catch {}
       });
     })().catch((err) => fail(err.message));
     return { slug, epochs: meta.epochs, images: meta.images, captioning, etaMin: Math.round(meta.epochs * meta.images * 1.9 / 60) + 3 + (captioning ? Math.ceil(meta.images / 6) : 0) };
@@ -300,6 +327,8 @@ class LoraTrainer {
   stop() {
     if (!this.job) return false;
     if (!this.job.proc) return false; // still captioning: it ends by itself in a few minutes
+    this.job.stopping = true;
+    this.emit('job-progress', { ...this.status(), stopping: true });
     try {
       if (process.platform === 'win32') spawn('taskkill', ['/PID', String(this.job.proc.pid), '/T', '/F'], { windowsHide: true });
       else this.job.proc.kill();

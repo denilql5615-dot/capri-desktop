@@ -1078,3 +1078,53 @@ test('bridge: /ping, /agents, /chat and /agents/send expose contextLimits and ad
     await bridge.stop();
   }
 });
+
+test('PhoneBridge /activity keeps background updates live after turn reply in isolated mode without writing journal to disk', async () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-phone-bg-'));
+  let emitLate = null;
+  const bridge = new PhoneBridge({
+    token: () => 'bg-key',
+    persona: () => 'Персона.',
+    journalDir,
+    chat: async (_messages, _signal, opts) => {
+      opts?.onActivity?.({ id: 'tool-phone', kind: 'connector', name: 'phone-control', logoId: 'termux', background: true, state: 'running', detail: { progress: { phase: 'wait', text: 'Termux · жду результат' } } });
+      emitLate = (upd) => opts?.onActivity?.({ id: 'tool-phone', kind: 'connector', name: 'phone-control', logoId: 'termux', background: true, ...upd });
+      return { text: 'Команда отправлена.', brain: 'capri-e4b-stage9-v2:latest' };
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const activityId = '12345678-1234-4123-8123-1234567890ab';
+    const chat = await (await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'bg-key' },
+      body: JSON.stringify({ text: 'проверь в привате', mode: 'private', activityId }),
+    })).json();
+    assert.equal(chat.reply, 'Команда отправлена.');
+
+    let feed = await (await fetch(`http://127.0.0.1:${port}/activity?id=${activityId}&since=0&live=1`, {
+      headers: { 'x-capri-token': 'bg-key' },
+    })).json();
+    assert.equal(feed.done, true);
+    assert.equal(feed.pending, true);
+    assert.equal(feed.transient, true);
+    const bgEntry = feed.entries.find((e) => e.background);
+    assert.ok(bgEntry);
+    assert.equal(bgEntry.state, 'running');
+
+    emitLate({ state: 'done', label: 'Termux · код выхода 0', detail: { exitCode: 0, output: 'done ok' } });
+    feed = await (await fetch(`http://127.0.0.1:${port}/activity?id=${activityId}&since=${feed.version}&live=1`, {
+      headers: { 'x-capri-token': 'bg-key' },
+    })).json();
+    assert.equal(feed.pending, false);
+    assert.equal(feed.entries[0].state, 'done');
+    assert.equal(feed.entries[0].label, 'Termux · код выхода 0');
+    assert.deepEqual(fs.readdirSync(journalDir), []);
+  } finally {
+    fs.rmSync(journalDir, { recursive: true, force: true });
+    await bridge.stop();
+  }
+});
