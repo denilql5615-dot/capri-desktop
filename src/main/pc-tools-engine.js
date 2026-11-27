@@ -782,7 +782,7 @@ class PcToolsEngine {
     }
   }
 
-  async transcribeMedia({ source, outDir, whisperUrl = 'http://127.0.0.1:8765', isPrivate = false } = {}) {
+  async transcribeMedia({ source, outDir, whisperUrl = 'http://127.0.0.1:8765', isPrivate = false, progress } = {}) {
     const rawSource = String(source || '').trim();
     if (!rawSource) {
       return { ok: false, error: 'Не указан локальный файл или URL для транскрибации.' };
@@ -810,6 +810,7 @@ class PcToolsEngine {
       let cleanUrl = '';
       if (sourceIsUrl) {
         cleanUrl = validateHttpUrl(rawSource);
+        progress?.({ phase: 'download', text: `yt-dlp · загружаю аудио с ${new URL(cleanUrl).hostname}` });
         const outTemplate = path.join(workDir, 'download.%(ext)s');
         await this.execFileImpl(
           this.paths.ytDlpBin,
@@ -826,6 +827,7 @@ class PcToolsEngine {
       }
 
       const wavPath = path.join(workDir, 'normalized-16k.wav');
+      progress?.({ phase: 'audio', text: 'FFmpeg · подготавливаю аудио для распознавания' });
       await this.execFileImpl(
         this.paths.ffmpegBin,
         ['-y', '-i', mediaFile, '-ar', '16000', '-ac', '1', wavPath],
@@ -837,6 +839,7 @@ class PcToolsEngine {
       form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'audio.wav');
       form.append('response_format', 'json');
 
+      progress?.({ phase: 'transcribe', text: 'Whisper · распознаю речь' });
       const res = await this.fetchImpl(`${safeWhisperBase}/v1/audio/transcriptions`, {
         method: 'POST',
         body: form,

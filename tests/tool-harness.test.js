@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ToolHarness, coerceToolArgs, boundToolOutput } = require('../src/main/tool-harness');
+const { ToolHarness, buildToolRegistry, coerceToolArgs, boundToolOutput } = require('../src/main/tool-harness');
 
 test('coerceToolArgs coerces JSON string args, integers, and booleans by schema', () => {
   const schema = {
@@ -579,6 +579,25 @@ test('ToolHarness publishes throttled progress on the existing step and clears i
   assert.deepEqual(steps.map((event) => [event.state, event.detail.progress?.current]), [
     ['running', undefined], ['running', 1], ['running', 3], ['done', undefined],
   ]);
+});
+
+test('Docker and phone report actual results without calling a queued action completed', async () => {
+  const progress = [];
+  const tools = buildToolRegistry({
+    dockerEngine: { controlStack() {}, getStatus: async () => ({
+      pc: { online: false },
+      lenovo: { online: true, stacks: [{ id: 'srv-freshrss', name: 'FreshRSS', totalCount: 2, runningCount: 1,
+        containerStates: [{ name: 'rss', state: 'running' }, { name: 'database', state: 'exited' }] }] },
+    }) },
+    phoneControlEngine: { queueAction: () => ({ ok: true, queued: true }) },
+  });
+  const run = (tool, args) => tools.find((entry) => entry.name === tool).execute(args, { progress: (event) => progress.push(event.text) });
+  const docker = await run('docker_control', { action: 'status', stackId: 'srv-freshrss' });
+  assert.match(progress[0], /Lenovo .107.*srv-freshrss/);
+  assert.match(docker.activityLabel, /FreshRSS.*1 из 2.*database: остановлен/);
+  const phone = await run('phone_action', { action: 'sync', moduleId: 'phone-health' });
+  assert.match(progress[1], /Health Connect.*сон|Health Connect.*сна/);
+  assert.match(phone.activityLabel, /в очереди/);
 });
 
 test('ToolHarness: a made-up markdown image is removed when the real picture is attached', async () => {

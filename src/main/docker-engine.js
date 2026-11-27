@@ -513,6 +513,7 @@ function decorateStacks(definitions, psMap, statsMap) {
       name: def.name,
       description: def.description,
       containers: [...def.containers],
+      containerStates: def.containers.map((name) => ({ name, state: psMap.get(name)?.state || 'missing' })),
       running,
       runningCount,
       totalCount: def.containers.length,
@@ -776,7 +777,7 @@ class DockerEngine {
     };
   }
 
-  async controlStack({ host, stackId, container = null, action, confirm = false } = {}) {
+  async controlStack({ host, stackId, container = null, action, confirm = false } = {}, { onVerify } = {}) {
     const validated = this.validateControlRequest({ host, stackId, container, action });
     if (!validated.ok) return validated;
 
@@ -819,6 +820,7 @@ class DockerEngine {
     }
 
     this.invalidateCache();
+    onVerify?.();
     const status = await this.getStatus({ refresh: true });
     const actionLabel = cleanAction === 'start' ? 'запущен' : cleanAction === 'stop' ? 'остановлен' : 'перезапущен';
     const targetName = cleanContainer || stack.name;

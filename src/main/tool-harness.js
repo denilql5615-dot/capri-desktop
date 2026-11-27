@@ -5,7 +5,8 @@ const path = require('node:path');
 const { URL } = require('node:url');
 
 const { readsNetwork } = require('./terminal-tool');
-const { cleanProgress } = require('./activity-journal');
+const { cleanProgress, safeText } = require('./activity-journal');
+const { PHONE_MODULES_CATALOG } = require('./phone-control-engine');
 
 const PROGRESS_INTERVAL_MS = 500;
 
@@ -232,6 +233,21 @@ function resolveDockerHost(stackId, host) {
   return /^(?:srv-|nomad_)/i.test(String(stackId || '').trim()) ? 'lenovo' : 'pc';
 }
 
+const dockerHostLabel = (host) => host === 'lenovo' ? 'Lenovo .107' : 'ПК';
+const activityFile = (file) => path.win32.basename(String(file || ''));
+
+function dockerResult(status, host, stackId) {
+  const state = status?.[host] || (host === 'pc' && status?.stacks ? status : null);
+  if (!state || state.online === false) return `${dockerHostLabel(host)} недоступен`;
+  if (!stackId) return `${dockerHostLabel(host)}: ${state.stacks?.length || 0} стеков`;
+  const stack = state.stacks?.find((item) => item.id === stackId);
+  if (!stack) return `${stackId}: стек не найден`;
+  const states = { running: 'работает', exited: 'остановлен', restarting: 'перезапускается', paused: 'на паузе', created: 'создан', missing: 'не найден' };
+  const containers = (stack.containerStates || []).map(({ name, state: current }) => `${name}: ${states[current] || current}`);
+  const count = Number.isInteger(stack.totalCount) ? `работает ${stack.runningCount} из ${stack.totalCount}` : stack.status;
+  return [stack.name || stackId, count, ...containers].filter(Boolean).join(' · ');
+}
+
 function formatFormatIcon(format) {
   const f = String(format || '').toLowerCase();
   if (f === 'pptx') return 'slides';
@@ -370,13 +386,14 @@ function buildToolRegistry(deps = {}, ctx = {}) {
   const webNode = ctx.webNode !== undefined ? (ctx.webNode || null) : (isolated || torQuarantined ? null : 'main');
   const items = [];
 
-  const ensureStackRunning = async (stackId, readyUrl) => {
+  const ensureStackRunning = async (stackId, readyUrl, progress) => {
     if (readyUrl && await waitForHttpReady(readyUrl, { timeoutMs: 1200, intervalMs: 300, fetchImpl })) {
       return { ok: true, startedNow: false };
     }
     if (!dockerEngine || typeof dockerEngine.controlStack !== 'function') {
       return { ok: false, error: `Контейнер ${stackId} не отвечает и Docker-управление недоступно.` };
     }
+    progress?.({ phase: 'startup', text: `Docker на ПК · запускаю ${stackId}` });
     const startRes = await dockerEngine.controlStack({ host: 'pc', stackId, action: 'start' });
     if (!startRes?.ok && !/already running|started|is running/i.test(String(startRes?.detail || startRes?.message || ''))) {
       return { ok: false, error: startRes?.error || startRes?.message || startRes?.detail || `Не удалось запустить ${stackId}.` };
@@ -402,12 +419,14 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: ['code'],
       },
-      async execute(args) {
-        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp');
+      async execute(args, { progress } = {}) {
+        progress?.({ phase: 'connect', text: 'Подключаюсь к Penpot' });
+        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp', progress);
         if (!up.ok) return { ok: false, output: up.error, error: up.error };
         try {
+          progress?.({ phase: 'execute', text: 'Выполняю действия в макете Penpot' });
           const res = await penpotMcp.callToolRaw('execute_code', { code: args.code });
-          return { ok: true, output: res.text || 'Код выполнен в Penpot.' };
+          return { ok: true, activityLabel: 'Penpot · обработка макета завершена', output: res.text || 'Код выполнен в Penpot.' };
         } catch (err) {
           const msg = String(err?.message || err);
           if (/No userToken found|authentication|plugin/i.test(msg)) {
@@ -434,12 +453,14 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: [],
       },
-      async execute(args) {
-        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp');
+      async execute(args, { progress } = {}) {
+        progress?.({ phase: 'connect', text: 'Подключаюсь к Penpot для экспорта' });
+        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp', progress);
         if (!up.ok) return { ok: false, output: up.error, error: up.error };
         const shapeId = args.shapeId || 'page';
         const format = args.format === 'svg' ? 'svg' : 'png';
         try {
+          progress?.({ phase: 'export', text: `Penpot · экспортирую ${shapeId === 'page' ? 'страницу' : shapeId === 'selection' ? 'выделение' : 'фигуру'} в ${format.toUpperCase()}` });
           const res = await penpotMcp.callToolRaw('export_shape', { shapeId, format, mode: 'shape' });
           let imageName = null;
           const outArtifacts = [];
@@ -467,6 +488,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
             : (res.text || `Экспорт (${format}) выполнен.`);
           return {
             ok: true,
+            activityLabel: `Penpot · ${imageName || outArtifacts[0]?.name || format.toUpperCase()}`,
             output: summary,
             ...(imageName && { image: imageName }),
             ...(outArtifacts.length && { artifacts: outArtifacts }),
@@ -500,10 +522,11 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       required: ['topic'],
     },
-    async execute(args) {
+    async execute(args, { progress } = {}) {
       const cfg = typeof getPresentonConfig === 'function' ? (getPresentonConfig() || {}) : {};
       const baseUrl = String(cfg.url || 'http://127.0.0.1:5100').replace(/\/+$/, '');
-      const up = await ensureStackRunning('pc-presenton', `${baseUrl}/api/v1/auth/status`);
+      progress?.({ phase: 'connect', text: 'Подключаюсь к Presenton' });
+      const up = await ensureStackRunning('pc-presenton', `${baseUrl}/api/v1/auth/status`, progress);
       if (!up.ok) return { ok: false, output: up.error, error: up.error };
 
       const apiKey = String(cfg.apiKey || process.env.PRESENTON_API_KEY || '').trim();
@@ -532,6 +555,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       };
 
       try {
+        progress?.({ phase: 'generate', text: `Presenton · создаю PPTX «${args.topic}»${payload.n_slides ? ` · ${payload.n_slides} слайдов` : ''}` });
         const res = await fetchImpl(`${baseUrl}/api/v1/ppt/presentation/generate`, {
           method: 'POST',
           headers,
@@ -573,6 +597,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         const outLinks = [{ url: editPath, domain: '127.0.0.1:5100', label: 'Presenton · Редактор', kind: 'local' }];
         return {
           ok: true,
+          activityLabel: `Presenton · ${filePath ? activityFile(filePath) : 'презентация готова'}`,
           output: summary,
           links: outLinks,
           ...(outArtifacts.length && { artifacts: outArtifacts }),
@@ -602,31 +627,42 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       async execute(args, execCtx = {}) {
         const action = normalizeDockerAction(args.action);
-        if (action === 'status' || !args.stackId) {
-          const st = await dockerEngine.getStatus?.({ refresh: true });
-          const pcRows = (st?.pc?.stacks || st?.stacks || []).map((s) => `[pc] ${s.id} (${s.name}): ${s.status}`);
-          const lenovoRows = (st?.lenovo?.stacks || []).map((s) => `[lenovo] ${s.id} (${s.name}): ${s.status}`);
-          const all = [...pcRows, ...lenovoRows];
-          return { ok: true, output: all.join('\n') || 'Стеки Docker не найдены.' };
-        }
-        const stackId = String(args.stackId).trim();
+        const stackId = String(args.stackId || '').trim();
         const host = resolveDockerHost(stackId, args.host);
-        let res = await dockerEngine.controlStack({ host, stackId, action });
+        const target = [dockerHostLabel(host), stackId].filter(Boolean).join(' · ');
+        if (action === 'status' || !args.stackId) {
+          const hosts = args.host || stackId ? [host] : ['pc', 'lenovo'];
+          execCtx.progress?.({ phase: 'status', text: `Docker · проверяю ${hosts.length === 1 ? target : 'ПК и Lenovo .107'}` });
+          const st = await dockerEngine.getStatus?.({ refresh: true });
+          const pcRows = (st?.pc?.stacks || st?.stacks || []).map((s) => `[pc] ${s.id}: ${dockerResult(st, 'pc', s.id)}`);
+          const lenovoRows = (st?.lenovo?.stacks || []).map((s) => `[lenovo] ${s.id}: ${dockerResult(st, 'lenovo', s.id)}`);
+          const all = [...pcRows, ...lenovoRows];
+          return { ok: true, activityLabel: `Docker · ${hosts.map((item) => dockerResult(st, item, stackId)).join(' · ')}`, output: all.join('\n') || 'Стеки Docker не найдены.' };
+        }
+        const verb = { start: 'Запускаю', stop: 'Останавливаю', restart: 'Перезапускаю' }[action] || 'Проверяю действие';
+        const report = () => execCtx.progress?.({ phase: 'control', text: `${verb} Docker · ${target}` });
+        const verify = () => execCtx.progress?.({ phase: 'verify', text: `Проверяю состояние контейнеров · ${target}` });
+        report();
+        let res = await dockerEngine.controlStack({ host, stackId, action }, { onVerify: verify });
         if (res?.confirmRequired && askerFor(deps, ctx)) {
+          execCtx.progress?.({ phase: 'confirm', text: `Жду подтверждения остановки · ${target}` });
           const answer = await askerFor(deps, ctx)({
             line: res.message || `Остановить критичный стек ${stackId}?`,
             why: `Docker (${host}): ${stackId}`,
             grantable: false,
           }, execCtx.signal);
           if (answer === 'yes') {
-            res = await dockerEngine.controlStack({ host, stackId, action, confirm: true });
+            report();
+            res = await dockerEngine.controlStack({ host, stackId, action, confirm: true }, { onVerify: verify });
           } else {
             return { ok: false, output: 'Пользователь отменил остановку критичного стека.', error: 'Cancelled' };
           }
         }
         return {
           ok: Boolean(res?.ok),
-          output: res?.message || res?.detail || res?.error || JSON.stringify(res),
+          activityLabel: res?.ok ? `Docker · ${dockerHostLabel(host)} · ${dockerResult(res.status, host, stackId)}` : `Docker · ${target}`,
+          output: res?.ok && res.status ? `${res.message || ''}\n${dockerResult(res.status, host, stackId)}`.trim()
+            : res?.message || res?.detail || res?.error || JSON.stringify(res),
           ...(res?.ok ? {} : { error: res?.error || res?.message || 'Docker error' }),
         };
       },
@@ -1118,7 +1154,10 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         required: ['command'],
       },
       gate: (args, runCtx) => terminal.gate(args, runCtx),
-      execute: (args, { signal }) => terminal.run(args, signal),
+      execute: (args, { signal, progress } = {}) => {
+        progress?.({ phase: 'execute', text: 'Выполняю команду PowerShell' });
+        return terminal.run(args, signal);
+      },
     });
   }
 
@@ -1140,7 +1179,8 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: ['format', 'title'],
       },
-      async execute(args) {
+      async execute(args, { progress } = {}) {
+        progress?.({ phase: 'create', text: `Создаю ${args.format.toUpperCase()} · ${args.title}` });
         const res = await createDocument(args, { pcToolsEngine });
         if (!res?.ok) return { ok: false, output: res?.error || 'Не удалось создать файл.', error: res?.error || 'createDocument failed' };
         const art = res.path && typeof registerArtifact === 'function'
@@ -1148,6 +1188,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           : null;
         return {
           ok: true,
+          activityLabel: `Файл готов · ${activityFile(res.path) || args.title}`,
           output: res.output || `Файл создан: ${path.basename(res.path || '')}`,
           ...(art && { artifacts: [art] }),
         };
@@ -1172,11 +1213,17 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: ['action'],
       },
-      async execute(args) {
+      async execute(args, { progress } = {}) {
+        const tool = {
+          analyze: 'pandas', convert: { pdf: 'LibreOffice', png: 'Inkscape', docx: 'Конвертер документов', txt: 'Конвертер документов' }[args.format || 'pdf'] || 'Конвертер документов',
+          transcribe: 'Whisper', upscale: 'Upscayl', kensaku: 'Kensaku',
+        }[args.action];
+        const target = args.action === 'kensaku' ? args.query || args.input : activityFile(args.input);
+        progress?.({ phase: 'execute', text: [tool, target, args.format?.toUpperCase()].filter(Boolean).join(' · ') });
         let res;
         if (args.action === 'analyze') res = await pcToolsEngine.analyzeData({ filePath: args.input, query: args.query || '' });
         else if (args.action === 'convert') res = await pcToolsEngine.convertDocument({ inputPath: args.input, targetFormat: args.format || 'pdf' });
-        else if (args.action === 'transcribe') res = await pcToolsEngine.transcribeMedia({ source: args.input });
+        else if (args.action === 'transcribe') res = await pcToolsEngine.transcribeMedia({ source: args.input, progress });
         else if (args.action === 'upscale') res = await pcToolsEngine.upscaleImage({ inputPath: args.input });
         else if (args.action === 'kensaku') res = await pcToolsEngine.searchKensaku({ query: args.query || args.input || '' });
         else return { ok: false, output: `Неизвестное действие pc_tool_run: ${args.action}`, error: 'Invalid action' };
@@ -1185,6 +1232,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         const art = outPath && typeof registerArtifact === 'function' ? registerArtifact(outPath, { target: args.action }) : null;
         return {
           ok: Boolean(res?.ok),
+          activityLabel: res?.ok ? `${tool} · ${outPath ? activityFile(outPath) : Array.isArray(res.results) ? `найдено ${res.results.length}` : 'готово'}` : tool,
           output: res?.summary || res?.text || res?.message || (res?.results ? JSON.stringify(res.results.slice(0, 8)) : res?.error) || JSON.stringify(res),
           ...(res?.ok ? {} : { error: res?.error || 'PC tool error' }),
           ...(art && { artifacts: [art] }),
@@ -1211,11 +1259,17 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       async execute(args, execCtx = {}) {
         if (args.action === 'status' || !args.moduleId) {
+          const title = args.moduleId === 'phone-health' ? 'Health Connect · шаги, сон, пульс и HRV' : 'Телефон · связь и сводка Health Connect';
+          execCtx.progress?.({ phase: 'status', text: title });
           const st = phoneControlEngine.getStatus();
-          return { ok: true, output: JSON.stringify({ online: st.online, device: st.deviceName, health: st.healthSummary }, null, 2) };
+          return { ok: true, activityLabel: `${title} · ${st.healthSummary ? 'сводка получена' : 'сводки нет'}`, output: JSON.stringify({ online: st.online, device: st.deviceName, health: st.healthSummary }, null, 2) };
         }
+        const app = PHONE_MODULES_CATALOG.find((item) => item.id === args.moduleId)?.name || args.moduleId;
+        const action = { sync: 'запрашиваю синхронизацию', open: 'запрашиваю открытие', check: 'запрашиваю проверку', navigate: 'запрашиваю маршрут', locate: 'запрашиваю поиск устройства', run: 'передаю команду', dial: 'готовлю звонок', sms: 'готовлю SMS' }[args.action] || args.action;
+        execCtx.progress?.({ phase: 'request', text: `${app} · ${action}${args.moduleId === 'phone-health' && args.action === 'sync' ? ' шагов, сна, пульса и HRV' : ''}` });
         let res = phoneControlEngine.queueAction({ moduleId: args.moduleId, action: args.action, payload: args.payload || {} });
         if (res?.confirmRequired && askerFor(deps, ctx)) {
+          execCtx.progress?.({ phase: 'confirm', text: `${app} · жду подтверждения (${args.action})` });
           const answer = await askerFor(deps, ctx)({
             line: res.error || `Подтвердить действие ${args.action} на телефоне?`,
             why: `${args.moduleId}: ${args.action}`,
@@ -1229,6 +1283,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         }
         return {
           ok: Boolean(res?.ok),
+          activityLabel: res?.queued ? `${app} · действие в очереди телефона` : app,
           output: res?.message || res?.error || JSON.stringify(res),
           ...(res?.ok ? {} : { error: res?.error || 'Phone action error' }),
         };
@@ -1403,10 +1458,9 @@ class ToolHarness {
           const stepIcon = fnName === 'document_create'
             ? formatFormatIcon(coerced.args?.format)
             : (fnName === 'connector_query' ? (CONNECTOR_ICONS[stepConnId] || 'attach') : (toolDef?.icon || 'attach'));
-          const detail = {
+          let detail = {
             tool: fnName,
-            input: JSON.stringify(coerced.args || {}).slice(0, 200),
-            ...(coerced.args?.command && { command: String(coerced.args.command).slice(0, 300) }),
+            ...(fnName !== 'terminal_run' && { input: safeText(JSON.stringify(coerced.args || {}), 200) }),
             ...(coerced.args?.stackId && { target: `${resolveDockerHost(coerced.args.stackId, coerced.args.host)}:${coerced.args.stackId}` }),
             ...(coerced.args?.cwd && { target: String(coerced.args.cwd) }),
           };
@@ -1437,8 +1491,10 @@ class ToolHarness {
             execRes = { ok: false, output: coerced.error, error: coerced.error };
           } else {
             let blockedByGate = false;
+            let showCommand = false;
             if (typeof toolDef.gate === 'function') {
               const g = await toolDef.gate(coerced.args, { ...ctx, untrusted });
+              showCommand = fnName === 'terminal_run' && g.cls !== 'CREDENTIAL_ACCESS';
               if (g.decision === 'deny') {
                 blockedByGate = true;
                 execRes = { ok: false, output: `Запрещено политикой (${g.cls}): ${g.why}`, error: 'Policy denied' };
@@ -1466,9 +1522,11 @@ class ToolHarness {
               }
             }
             if (!blockedByGate) {
+              if (showCommand) detail = { ...detail, command: safeText(String(coerced.args.command), 300) };
               try {
                 execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
-                  onActivity({ ...activityItem, state: 'running', detail: { ...detail, progress } });
+                  const update = detail.command ? cleanProgress({ ...progress, text: `PowerShell · ${detail.command.split('\n')[0]}` }) : progress;
+                  onActivity({ ...activityItem, state: 'running', detail: { ...detail, progress: update } });
                 }));
               } catch (err) {
                 const msg = String(err?.message || err);
@@ -1485,15 +1543,19 @@ class ToolHarness {
           if (process.argv.includes('--dev')) console.log(`[harness] ${fnName} ok=${Boolean(execRes?.ok)}${execRes?.error ? ` error=${String(execRes.error).slice(0, 120)}` : ''}`);
           const finalConnId = execRes?.connectorId || stepConnId;
           const finalIcon = execRes?.icon || stepIcon;
+          const label = fnName === 'terminal_run' && Number.isInteger(execRes?.exitCode)
+            ? `PowerShell · код выхода ${execRes.exitCode}`
+            : safeText(execRes?.activityLabel, 120);
           onActivity?.({
             ...activityItem,
             name: finalConnId,
             icon: finalIcon,
+            ...(label && { label }),
             state: execRes.ok ? 'done' : 'failed',
             detail: {
               ...detail,
               ...(Number.isInteger(execRes?.exitCode) && { exitCode: execRes.exitCode }),
-              ...(execRes?.output && { output: String(execRes.output).slice(0, 1500) }),
+              ...((fnName !== 'terminal_run' || detail.command) && execRes?.output && { output: safeText(String(execRes.output), 1500) }),
             },
             ...(execRes.ok ? {} : { error: execRes.error || 'failed' }),
           });
