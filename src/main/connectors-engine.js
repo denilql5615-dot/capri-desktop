@@ -7,6 +7,7 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { estimateTokens } = require('./context-stats');
 const { activityPhase } = require('./activity-phase');
+const { safeText } = require('./activity-journal');
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const HEALTH_TTL_MS = 30 * 1000;
@@ -2064,11 +2065,36 @@ class ConnectorsEngine {
     return lines.length > 1 ? lines.join('\n') : '';
   }
 
-  async executeReadOnlyQuery(def, query, { mode = 'chat', ephemeral = false, isCloud = false } = {}) {
+  async executeReadOnlyQuery(def, query, { mode = 'chat', ephemeral = false, isCloud = false, progress } = {}) {
     // the general search log (Obsidian) only from ordinary chat: never from 18+, private, Tor or a temporary chat
     const journal = !ephemeral && !ISOLATED_MODES.has(String(mode || 'chat').toLowerCase());
     const q = String(query || '').trim();
     const cfg = this.getConfig() || {};
+    const operation = {
+      'home-server': 'проверяю сервисы Lenovo .107',
+      'proton-pim': 'читаю локальную почту или календарь',
+      'google-workspace': 'читаю Google Workspace',
+      telegram: 'проверяю подключение Telegram',
+      'health-connect': 'читаю синхронизированные шаги, сон, пульс и HRV',
+      'gemini-notebook': 'читаю дайджест NotebookLM',
+      github: 'проверяю ветки и коммиты локальных репозиториев',
+      docker: 'проверяю контейнеры на ПК и Lenovo .107',
+      freshrss: 'читаю ленту последних статей',
+      freetube: 'ищу видео для открытия',
+      comfyui: 'проверяю ComfyUI',
+      obsidian: 'ищу заметки',
+      'nomad-kiwix': 'ищу в офлайн-библиотеке',
+      'capri-web': 'открываю браузер для поиска или чтения',
+      youtube: 'ищу ролики или читаю сведения о видео',
+      huggingface: 'ищу модели',
+      context7: 'ищу библиотеки',
+      wger: 'запрашиваю последние тренировки',
+      opennotebook: 'ищу источники в активном блокноте',
+      penpot: 'читаю активный макет',
+      presenton: 'проверяю обработчик презентаций',
+      libreoffice: 'проверяю конвертер документов',
+    }[def.id] || 'обрабатываю запрос';
+    progress?.({ phase: 'query', text: `${def.name} · ${operation}${q ? ` · «${q}»` : ''}` });
 
     switch (def.id) {
       case 'proton-pim': {
@@ -2079,7 +2105,7 @@ class ConnectorsEngine {
             const calQ = /^что\s+у\s+меня|расписание|какие\s+планы/i.test(q) && q.length <= 80 ? q : 'что у меня сегодня';
             const res = await this.deps.pim.read(calQ);
             const txt = typeof res === 'string' ? res : (res?.reply || JSON.stringify(res));
-            return { fenced: true, text: txt };
+            return { fenced: true, activitySummary: res?.activitySummary, text: txt };
           }
           if (isCal && isMail) {
             const [mRes, cRes] = await Promise.all([
@@ -2088,11 +2114,11 @@ class ConnectorsEngine {
             ]);
             const mTxt = typeof mRes === 'string' ? mRes : (mRes?.reply || JSON.stringify(mRes));
             const cTxt = typeof cRes === 'string' ? cRes : (cRes?.reply || JSON.stringify(cRes));
-            return { fenced: true, text: `${mTxt}\n\n${cTxt}` };
+            return { fenced: true, activitySummary: [mRes?.activitySummary, cRes?.activitySummary].filter(Boolean).join(' · '), text: `${mTxt}\n\n${cTxt}` };
           }
           const res = await this.deps.pim.read('покажи свежие письма');
           const txt = typeof res === 'string' ? res : (res?.reply || JSON.stringify(res));
-          return { fenced: true, text: txt };
+          return { fenced: true, activitySummary: res?.activitySummary, text: txt };
         }
         return { fenced: true, text: 'Локальный PIM-сервис не подключён.' };
       }
@@ -2100,7 +2126,7 @@ class ConnectorsEngine {
       case 'google-workspace': {
         if (typeof this.deps.googleWorkspaceQuery === 'function') {
           const res = await this.deps.googleWorkspaceQuery(q);
-          return { fenced: true, text: typeof res === 'string' ? res : JSON.stringify(res) };
+          return { fenced: true, activitySummary: res?.activitySummary, text: typeof res === 'string' ? res : res?.text || JSON.stringify(res) };
         }
         const info = this.inspectGoogleWorkspace();
         return { fenced: true, text: `Google Workspace: ${info.status} (${info.detail}).` };
@@ -2108,7 +2134,7 @@ class ConnectorsEngine {
 
       case 'telegram': {
         const info = this.inspectSyncState(def);
-        return { fenced: true, text: `Telegram: ${info.status} (${info.detail}). Отправка сообщений возможна только с подтверждением.` };
+        return { fenced: true, activitySummary: info.status, text: `Telegram: ${info.status} (${info.detail}). Отправка сообщений возможна только с подтверждением.` };
       }
 
       case 'obsidian': {
@@ -2117,7 +2143,7 @@ class ConnectorsEngine {
           const text = Array.isArray(res)
             ? res.map((m) => `- ${m.title || m.relative || 'Заметка'}: ${String(m.text || m.snippet || '').slice(0, 450)}`).join('\n')
             : String(res || '');
-          return { fenced: false, text: text || 'В Obsidian по этому запросу совпадений не найдено.' };
+          return { fenced: false, activitySummary: Array.isArray(res) ? `заметок: ${res.length}` : '', text: text || 'В Obsidian по этому запросу совпадений не найдено.' };
         }
         return { fenced: false, text: 'Поиск по Obsidian Vault недоступен.' };
       }
@@ -2128,7 +2154,7 @@ class ConnectorsEngine {
           const text = Array.isArray(rows)
             ? rows.slice(0, 4).map((r) => `- ${r.title} (${r.book || 'NOMAD'}): ${String(r.snippet || '').slice(0, 320)}`).join('\n')
             : String(rows || '');
-          return { fenced: false, text: text || 'В библиотеке NOMAD/Kiwix совпадений не найдено.' };
+          return { fenced: false, activitySummary: Array.isArray(rows) ? `результатов: ${rows.length}` : '', text: text || 'В библиотеке NOMAD/Kiwix совпадений не найдено.' };
         }
         return { fenced: false, text: 'NOMAD/Kiwix не подключён.' };
       }
@@ -2138,6 +2164,7 @@ class ConnectorsEngine {
         const wantsOpen = /(?:открой|запусти)\s+(?:в\s+)?(?:браузер|сайт|ссылк|страниц)/i.test(q);
         if (urlMatch && typeof this.deps.webRead === 'function') {
           try {
+            progress?.({ phase: 'read', text: `Браузер · читаю ${new URL(urlMatch[0]).hostname}` });
             const page = await this.deps.webRead(urlMatch[0]);
             if (wantsOpen && typeof this.deps.openSite === 'function') {
               await this.deps.openSite(urlMatch[0]).catch(() => {});
@@ -2146,6 +2173,7 @@ class ConnectorsEngine {
             const text = String(page?.text || '').slice(0, 1600);
             return {
               fenced: true,
+              activitySummary: text ? 'страница прочитана' : 'страница без текста',
               text: `${title} — ${urlMatch[0]}\n${text || '(страница не вернула текст)'}`,
             };
           } catch (err) {
@@ -2157,7 +2185,7 @@ class ConnectorsEngine {
           }
         }
         if (typeof this.deps.webSearch === 'function') {
-          const found = await this.deps.webSearch(q, { journal });
+          const found = await this.deps.webSearch(q, { journal, progress });
           const rows = Array.isArray(found?.results) ? found.results.slice(0, 5) : [];
           const pages = Array.isArray(found?.pages) ? found.pages : [];
           if (wantsOpen && rows[0]?.url && typeof this.deps.openSite === 'function') {
@@ -2171,7 +2199,7 @@ class ConnectorsEngine {
           const text = lines.length
             ? lines.join('\n')
             : (typeof found === 'string' ? found : 'В веб-поиске результатов нет.');
-          return { fenced: true, text };
+          return { fenced: true, activitySummary: Array.isArray(found?.results) ? `результатов: ${found.results.length}` : '', text };
         }
         return { fenced: true, text: 'Веб-поиск Capri Web недоступен.' };
       }
@@ -2182,6 +2210,8 @@ class ConnectorsEngine {
           .replace(/\s+/g, ' ')
           .trim() || 'longevity';
         const parts = [];
+        let articles = 0;
+        progress?.({ phase: 'search', text: `OpenAlex · ищу «${term}»` });
         try {
           const oaRes = await this.fetchImpl(
             `https://api.openalex.org/works?search=${encodeURIComponent(term)}&per-page=3&select=id,title,publication_year,cited_by_count,doi`,
@@ -2191,12 +2221,14 @@ class ConnectorsEngine {
             const oaJson = await oaRes.json();
             const works = Array.isArray(oaJson?.results) ? oaJson.results : [];
             if (works.length) {
+              articles += works.length;
               parts.push('OpenAlex:\n' + works.map((w) => `- ${w.title} (${w.publication_year || '?'}, цит.: ${w.cited_by_count ?? 0}) ${w.doi || w.id || ''}`).join('\n'));
             }
           }
         } catch {}
 
         try {
+          progress?.({ phase: 'search', text: `PubMed · ищу «${term}»` });
           const pmSearchRes = await this.fetchImpl(
             `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=3&term=${encodeURIComponent(term)}`,
             { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
@@ -2215,6 +2247,7 @@ class ConnectorsEngine {
                   const doc = sumJson?.result?.[pmid];
                   return doc ? `- [PMID ${pmid}] ${doc.title} (${doc.pubdate || '?'})` : null;
                 }).filter(Boolean);
+                articles += lines.length;
                 if (lines.length) parts.push('PubMed:\n' + lines.join('\n'));
               }
             }
@@ -2223,6 +2256,7 @@ class ConnectorsEngine {
 
         return {
           fenced: true,
+          activitySummary: `получено статей: ${articles}`,
           text: parts.length ? parts.join('\n\n') : `По запросу «${term}» статьи в OpenAlex/PubMed не найдены или API недоступен.`,
         };
       }
@@ -2243,10 +2277,11 @@ class ConnectorsEngine {
           };
         }
         if (typeof this.deps.webSearch === 'function') {
-          const found = await this.deps.webSearch(`site:youtube.com ${q}`, { journal });
+          const found = await this.deps.webSearch(`site:youtube.com ${q}`, { journal, progress });
           const rows = Array.isArray(found?.results) ? found.results.slice(0, 3) : [];
           return {
             fenced: true,
+            activitySummary: `роликов: ${rows.length}`,
             text: rows.length
               ? rows.map((r) => `- ${r.title || r.url} — ${r.url}`).join('\n')
               : 'Ролики YouTube по запросу не найдены.',
@@ -2259,7 +2294,7 @@ class ConnectorsEngine {
         const digestPath = this.notebookDigestFile();
         if (fs.existsSync(digestPath)) {
           const body = fs.readFileSync(digestPath, 'utf8');
-          return { fenced: false, text: body.slice(0, MAX_SNIPPET_CHARS) };
+          return { fenced: false, activitySummary: 'локальный дайджест прочитан', text: body.slice(0, MAX_SNIPPET_CHARS) };
         }
         const built = this.buildNotebookDigest();
         return {
@@ -2274,6 +2309,7 @@ class ConnectorsEngine {
           if (!fs.existsSync(path.join(repo, '.git'))) continue;
           const name = path.basename(repo);
           try {
+            progress?.({ phase: 'read', text: `Git · проверяю ветку и последние коммиты в ${name}` });
             const [st, lg] = this.execGitImpl
               ? await Promise.all([this.execGitImpl(repo, ['status', '-sb']), this.execGitImpl(repo, ['log', '-5', '--oneline'])])
               : await Promise.all([
@@ -2285,7 +2321,7 @@ class ConnectorsEngine {
             lines.push(`### ${name}\nОшибка git: ${err.message}`);
           }
         }
-        return { fenced: false, text: lines.length ? lines.join('\n\n') : 'Локальные Git-репозитории не найдены.' };
+        return { fenced: false, activitySummary: `проверено репозиториев: ${lines.length}`, text: lines.length ? lines.join('\n\n') : 'Локальные Git-репозитории не найдены.' };
       }
 
       case 'huggingface': {
@@ -2302,6 +2338,7 @@ class ConnectorsEngine {
         const items = Array.isArray(rows) ? rows.slice(0, 5) : [];
         return {
           fenced: true,
+          activitySummary: `моделей: ${items.length}`,
           text: items.length
             ? items.map((m) => `- ${m.id || m.modelId} · downloads: ${m.downloads ?? 0} · likes: ${m.likes ?? 0}`).join('\n')
             : `Модели по запросу «${term}» не найдены.`,
@@ -2320,6 +2357,7 @@ class ConnectorsEngine {
           const libs = Array.isArray(data?.results) ? data.results.slice(0, 4) : (Array.isArray(data) ? data.slice(0, 4) : []);
           return {
             fenced: true,
+            activitySummary: `библиотек: ${libs.length}`,
             text: libs.length
               ? libs.map((l) => `- ${l.title || l.name || l.id}: ${l.description || l.id || ''}`).join('\n')
               : `Библиотеки по запросу «${term}» не найдены.`,
@@ -2369,7 +2407,7 @@ class ConnectorsEngine {
             : null,
           data.notes ? `- Заметка: ${data.notes}` : null,
         ].filter(Boolean);
-        return { fenced: false, text: lines.join('\n') };
+        return { fenced: false, activitySummary: `полей в сводке: ${Math.max(0, lines.length - 1)}`, text: lines.join('\n') };
       }
 
       case 'wger': {
@@ -2385,6 +2423,7 @@ class ConnectorsEngine {
         const rows = Array.isArray(json?.results) ? json.results.slice(0, 5) : [];
         return {
           fenced: false,
+          activitySummary: `получено тренировок: ${rows.length}`,
           text: rows.length
             ? `Тренировки Wger:\n${rows.map((w) => `- ${w.name || w.id} (${w.creation_date || ''})`).join('\n')}`
             : 'Тренировки в Wger не найдены.',
@@ -2417,7 +2456,7 @@ class ConnectorsEngine {
             `OpenNotebook (блокнотов: ${active.length}, основной: «${target.name}», источников: ${sources.length}):`,
             ...picks.map((s) => `- ${s.title || s.id}${s.full_text ? `: ${String(s.full_text).replace(/\s+/g, ' ').slice(0, 220)}` : ''}`),
           ];
-          return { fenced: false, text: lines.join('\n') };
+          return { fenced: false, activitySummary: `блокнотов: ${active.length} · источников по запросу: ${matched.length}`, text: lines.join('\n') };
         } catch (err) {
           return { fenced: false, text: `OpenNotebook (:5055) не отвечает: ${err.message}. Проверь стек OpenNotebook в Docker.` };
         }
@@ -2442,6 +2481,7 @@ class ConnectorsEngine {
             if (titles.length > 0) {
               return {
                 fenced: true,
+                activitySummary: `получено статей: ${titles.length}`,
                 text: `FreshRSS (${base}), заголовки:\n${titles.map((t) => `- ${t}`).join('\n')}`,
               };
             }
@@ -2455,6 +2495,7 @@ class ConnectorsEngine {
         const hasCustomExec = this.execFileImpl !== runExecFile;
         if (hasCustomExec || fs.existsSync(keyPath)) {
           try {
+            progress?.({ phase: 'read', text: 'FreshRSS · читаю последние статьи из контейнера на Lenovo .107' });
             const phpCode = '$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $rows = $db->query("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ORDER BY e.date DESC LIMIT 15")->fetchAll(PDO::FETCH_ASSOC); echo json_encode($rows, JSON_UNESCAPED_UNICODE);';
             const b64 = Buffer.from(phpCode, 'utf8').toString('base64');
             const remoteCmd = `docker exec capri-stack-freshrss-1 php -r 'eval(base64_decode("${b64}"));'`;
@@ -2476,6 +2517,7 @@ class ConnectorsEngine {
               });
               return {
                 fenced: true,
+                activitySummary: `получено статей: ${lines.length}`,
                 text: `FreshRSS (SQLite, последние ${lines.length}):\n${lines.join('\n')}`,
               };
             }
@@ -2532,7 +2574,7 @@ class ConnectorsEngine {
       case 'comfyui': {
         const drawWant = /(?:сгенерир|нарисуй|сделай\s+картин|скинь\s+фото|выполни\s+генерац)/i.test(q);
         if (drawWant && typeof this.deps.generateImage === 'function') {
-          const out = await this.deps.generateImage(q);
+          const out = await this.deps.generateImage(q, { progress });
           return { fenced: false, text: String(out || 'Генерация ComfyUI выполнена.') };
         }
         const st = typeof this.deps.comfyStatus === 'function' ? this.deps.comfyStatus() : null;
@@ -2607,7 +2649,7 @@ class ConnectorsEngine {
     }
   }
 
-  async queryConnector({ id, query = '', mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
+  async queryConnector({ id, query = '', mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false, progress } = {}) {
     const def = this.findDefinition(id);
     if (!def) return { ok: false, error: `Коннектор «${id}» не найден.` };
 
@@ -2628,12 +2670,13 @@ class ConnectorsEngine {
           : HTTP_TIMEOUT_MS);
     try {
       const res = await withTimeout(
-        this.executeReadOnlyQuery(def, query, { mode, ephemeral, isCloud }),
+        this.executeReadOnlyQuery(def, query, { mode, ephemeral, isCloud, progress }),
         queryTimeoutMs,
         def.id,
       );
       const formatted = res.fenced ? fenceUntrusted(def.id, res.text) : String(res.text || '').slice(0, MAX_SNIPPET_CHARS);
-      return { ok: true, id: def.id, fenced: Boolean(res.fenced), reply: formatted };
+      return { ok: true, id: def.id, fenced: Boolean(res.fenced), reply: formatted,
+        activityLabel: safeText(`${def.name} · ${res.activitySummary || 'ответ получен'}`, 120) };
     } catch (err) {
       return { ok: false, id: def.id, error: err?.message || 'Ошибка чтения коннектора.' };
     }
@@ -2679,16 +2722,21 @@ class ConnectorsEngine {
         if (!def) return null;
         const stepId = `connector-ctx-${def.id}`;
         const stepIcon = ICON_BY_CONNECTOR[def.id] || 'attach';
-        try {
-          onActivity?.({
+        let last = -Infinity;
+        let finished = false;
+        const progress = ({ text }) => {
+          if (!onActivity || finished || performance.now() - last < 500) return;
+          last = performance.now();
+          try { onActivity({
             id: stepId,
             kind: 'connector',
             name: def.id,
             icon: stepIcon,
-            detail: { input: queryInput.slice(0, 200) },
+            label: safeText(text, 120),
+            detail: { input: safeText(queryInput, 200) },
             state: 'running',
-          });
-        } catch {}
+          }); } catch {}
+        };
         const stepTimeout = ['capri-web', 'youtube'].includes(def.id)
           ? Math.max(timeoutMs, 45000)
           : def.id === 'nomad-kiwix'
@@ -2698,10 +2746,11 @@ class ConnectorsEngine {
               : timeoutMs);
         try {
           const out = await withTimeout(
-            this.executeReadOnlyQuery(def, queryInput, { mode, ephemeral, isCloud }),
+            this.executeReadOnlyQuery(def, queryInput, { mode, ephemeral, isCloud, progress }),
             stepTimeout,
             def.id,
           );
+          finished = true;
           const body = out.fenced ? fenceUntrusted(def.id, out.text) : String(out.text || '').slice(0, MAX_SNIPPET_CHARS);
           try {
             onActivity?.({
@@ -2709,18 +2758,21 @@ class ConnectorsEngine {
               kind: 'connector',
               name: def.id,
               icon: stepIcon,
+              label: safeText(`${def.name} · ${out.activitySummary || 'ответ получен'}`, 120),
               detail: { input: queryInput.slice(0, 200) },
               state: 'done',
             });
           } catch {}
           return { id: def.id, name: def.name, body };
         } catch (err) {
+          finished = true;
           try {
             onActivity?.({
               id: stepId,
               kind: 'connector',
               name: def.id,
               icon: stepIcon,
+              label: def.name,
               detail: { input: queryInput.slice(0, 200) },
               error: err?.message || 'ошибка',
               state: 'failed',

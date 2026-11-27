@@ -218,9 +218,15 @@ async function research({ question, queries = [], node = 'main' } = {}, deps = {
     progress(`${qs.length} запросов в SearXNG`);
     const lists = await Promise.all(qs.map((query) => deps.searxSearch(query).catch(() => [])));
     candidates = mergeResults(lists, { perHost: 2, limit: MAIN_CANDIDATES });
-    progress(`найдено ${candidates.length} ссылок, читаю`);
+    const engines = [...new Set(lists.flatMap((rows) => rows.map((r) => r.engine).filter(Boolean)))];
+    progress(`SearXNG · найдено ${candidates.length} ссылок${engines.length ? ` · ${engines.join(', ')}` : ''}`);
+    let readCount = 0;
     const read = await mapLimit(candidates, MAIN_READ_CONCURRENCY, async (c) => {
+      const report = () => progress(`Читаю ${hostOf(c.url)} · прочитано ${readCount} из ${candidates.length}`);
+      report();
       const r = await deps.fetchPage(c.url);
+      if (r?.text?.length >= GOOD_PAGE) readCount += 1;
+      report();
       return r?.text ? { url: c.url, title: r.title || c.title, text: r.text } : null;
     });
     const empty = [];

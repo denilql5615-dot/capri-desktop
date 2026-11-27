@@ -598,6 +598,38 @@ test('Docker and phone report actual results without calling a queued action com
   const phone = await run('phone_action', { action: 'sync', moduleId: 'phone-health' });
   assert.match(progress[1], /Health Connect.*сон|Health Connect.*сна/);
   assert.match(phone.activityLabel, /в очереди/);
+  const container = await run('docker_control', { action: 'status', stackId: 'srv-freshrss', container: 'rss' });
+  assert.equal(container.activityLabel, 'Docker · rss: работает');
+});
+
+test('web and OneTrainer labels use source result counts and actual trainer status', async () => {
+  const tools = buildToolRegistry({
+    webSearch: async () => ({ provider: 'SearXNG', engines: ['Google CSE', 'Yahoo'], results: [{ url: 'https://example.test/' }] }),
+    loraTrainer: {
+      train() {},
+      list: () => [],
+      status: () => ({ running: true, slug: 'altair', epoch: 3, epochs: 20, etaMin: 8 }),
+    },
+  });
+  const search = await tools.find(({ name }) => name === 'web_search').execute({ query: 'статья' });
+  assert.equal(search.activityLabel, 'SearXNG · найдено 1 · Google CSE, Yahoo');
+  const training = await tools.find(({ name }) => name === 'lora_train').execute({ action: 'status' });
+  assert.equal(training.activityLabel, 'OneTrainer · altair: эпоха 3 из 20 · осталось ~8 мин');
+});
+
+test('a Lenovo bridge probe reports the selected service and actual availability', async () => {
+  const deps = { pcToolsEngine: { probeBridge: async ({ id }) => {
+    assert.equal(id, 'bridge-homebox');
+    return { ready: false, detail: 'HTTP 503' };
+  } } };
+  const tools = buildToolRegistry(deps);
+  const tool = tools.find(({ name }) => name === 'pc_tool_run');
+  const updates = [];
+  const res = await tool.execute({ action: 'probe', toolId: 'bridge-homebox' }, { progress: (event) => updates.push(event.text) });
+  assert.match(updates[0], /Homebox.*Lenovo/);
+  assert.match(res.activityLabel, /Homebox.*недоступен/);
+  const isolated = buildToolRegistry(deps, { isolated: true }).find(({ name }) => name === 'pc_tool_run');
+  assert.equal((await isolated.execute({ action: 'probe', toolId: 'bridge-homebox' })).ok, false);
 });
 
 test('ToolHarness: a made-up markdown image is removed when the real picture is attached', async () => {

@@ -475,7 +475,17 @@ async function openSession(opts = {}) {
       await done(page); // the tab goes, her window stays
     }
   };
-  const readMany = async (urls) => Promise.all([].concat(urls || []).map(String).map(read)); // a tab each, side by side
+  const readMany = async (urls, onRead) => {
+    const links = [].concat(urls || []).map(String);
+    let count = 0;
+    return Promise.all(links.map(async (url) => {
+      onRead?.(url, count, links.length);
+      const page = await read(url);
+      if (page?.text && !page.blocked) count += 1;
+      onRead?.(url, count, links.length);
+      return page;
+    }));
+  };
   /** Results from a search page opened in this browser: [{ title, url, snippet, engine }]. engine 'ahmia': onion sites. */
   const search = async (query, { limit = 8, engine } = {}) => {
     const q = String(query || '').trim().slice(0, 300);

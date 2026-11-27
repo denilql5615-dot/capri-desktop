@@ -730,7 +730,7 @@ class Comfy {
 
   /** One picture: { png (Buffer), prompt (what was drawn) }. In turn with any other. */
   draw(request) {
-    return this.enqueue(() => this.session(() => this.picture(request)));
+    return this.enqueue(() => this.session(() => this.picture(request), request.progress));
   }
 
   /** A short clip of her: { png (the still it starts from), webm, prompt }. The still is drawn like a picture
@@ -806,7 +806,7 @@ class Comfy {
     return job;
   }
 
-  async picture({ prompt, her = true, style = null }) {
+  async picture({ prompt, her = true, style = null, progress }) {
     if (style) {
       const up = async (file) => this.upload(fs.readFileSync(file));
       const refImages = [];
@@ -814,11 +814,11 @@ class Comfy {
       const objectImages = [];
       for (const f of style.objects || []) objectImages.push(await up(f));
       const { graph, positive } = styledWorkflow({ prompt, recipe: style, refImages, objectImages });
-      return { png: await this.submit(graph), prompt: positive };
+      return { png: await this.submit(graph, JOB_MS, progress), prompt: positive };
     }
     const yours = her ? loadWorkflow(this.d.workflowFile?.()) : null;
     const { graph, positive } = yours ? fillWorkflow(yours, { prompt }) : workflow({ prompt, her });
-    return { png: await this.submit(graph), prompt: positive };
+    return { png: await this.submit(graph, JOB_MS, progress), prompt: positive };
   }
 
   /** A picture into ComfyUI's input folder (for LoadImage): its name there. */

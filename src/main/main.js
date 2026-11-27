@@ -1391,9 +1391,12 @@ async function readPimTool(text) {
     throw Object.assign(new Error(mail ? 'Почтовый аккаунт не подключён.' : 'Аккаунт календаря не подключён.'), { status: 503 });
   }
   try {
-    return { reply: mail
-      ? quick.mailAnswer(await recentMailList(service, text, 5, true))
-      : quick.scheduleAnswer(await calendarData(service, text, true)) };
+    if (mail) {
+      const messages = await recentMailList(service, text, 5, true);
+      return { reply: quick.mailAnswer(messages), activitySummary: `писем: ${Array.isArray(messages) ? messages.length : 0}` };
+    }
+    const schedule = await calendarData(service, text, true);
+    return { reply: quick.scheduleAnswer(schedule), activitySummary: `событий: ${schedule.events?.length || 0} · планов: ${schedule.plans?.length || 0}` };
   } catch {
     throw Object.assign(new Error(mail ? 'Не удалось прочитать почту.' : 'Не удалось прочитать календарь.'), { status: 503 });
   }
@@ -2186,8 +2189,7 @@ function ensureConnectorsEngine() {
         return kiwix.fromLocalFirst((url) => kiwix.search(q, { url, lang: 'en', limit: 4 }), config.load().kiwixUrl);
       },
       webSearch: async (q, opts = {}) => {
-        refuseTorOnMain(q);
-        return agentWeb.search({ query: q, read: 1, journal: opts.journal !== false });
+        return harnessWebSearch(q, { ...opts, read: 1 });
       },
       webRead: async (url) => agentWeb.read({ url }),
       openSite: (url) => launch.site(url),
@@ -2217,7 +2219,7 @@ function ensureConnectorsEngine() {
         return `Penpot MCP (:4401) активен. Доступные инструменты (${tools.length}): ${toolList}`;
       },
       comfyStatus: () => ({ installed: Boolean(comfy.installed), running: Boolean(comfy.active) }),
-      generateImage: (q) => photoTask(q, [], undefined),
+      generateImage: (q, { progress } = {}) => photoTask(q, [], undefined, progress),
       hasLibreOffice: () => {
         const tools = ensurePcToolsEngine();
         return tools.existsImpl(tools.paths.sofficeBin);
@@ -2230,11 +2232,12 @@ function ensureConnectorsEngine() {
       googleWorkspaceQuery: async (q) => {
         const drive = ensureRcloneDrive();
         const st = await drive.status();
-        if (!st.configured) return `Google Диск через rclone не настроен: ${st.detail}.`;
+        if (!st.configured) return { text: `Google Диск через rclone не настроен: ${st.detail}.`, activitySummary: 'Диск через rclone не настроен' };
         const hits = await drive.search(q);
-        return hits.length
+        const text = hits.length
           ? hits.map((h) => `- ${h.path} (${Math.round((h.size || 0) / 1024)} КБ, ${String(h.modTime || '').slice(0, 10)})`).join('\n')
           : 'На Диске по этому запросу файлов не нашла.';
+        return { text, activitySummary: `файлов на Диске: ${hits.length}` };
       },
     },
   });
@@ -3787,7 +3790,7 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [], pro
 }
 
 /** A picture for what you said: into her gallery; her line with [[photo:<file>]], which her chats draw. */
-async function photoTask(said, history = [], signal) {
+async function photoTask(said, history = [], signal, progress) {
   const mediaGuard = guardMediaGeneration({
     torState,
     messages: [...(Array.isArray(history) ? history : []), { role: 'user', content: said }],
@@ -3795,9 +3798,10 @@ async function photoTask(said, history = [], signal) {
   });
   if (!mediaGuard.ok) return mediaGuard.error;
   if (!comfy.installed) return 'Не могу: ComfyUI на этом ПК не нашла. Поставь Comfy Desktop, и скину.';
+  progress?.({ phase: 'prepare', text: 'ComfyUI · готовлю описание кадра' });
   const plan = await planPhoto(said, history, signal);
   console.log(`[capri] photo (${plan.her ? 'her' : 'not her'}): ${plan.tags}`);
-  const { png, prompt } = await comfy.draw({ prompt: plan.tags, her: plan.her });
+  const { png, prompt } = await comfy.draw({ prompt: plan.tags, her: plan.her, progress });
   const name = photo.galleryName();
   fs.mkdirSync(galleryDir(), { recursive: true });
   fs.writeFileSync(path.join(galleryDir(), name), png);
@@ -4339,17 +4343,21 @@ function refuseTorOnMain(text) {
     throw new Error('Запрос про Tor/даркнет/.onion: только через узел Tor (режим Приват или «через тор»).');
   }
 }
-async function harnessWebSearch(query, { read = 0, node = 'main', journal = true } = {}) {
+async function harnessWebSearch(query, { read = 0, node = 'main', journal = true, progress } = {}) {
   if (node !== 'tor') {
     refuseTorOnMain(query);
-    return agentWeb.search({ query, read, journal });
+    return agentWeb.search({ query, read, journal, progress });
   }
   torJobAllowed();
   const endTor = torState.enterSession({ inChat: true });
   try {
-    const res = await torIsolator.runJob({ mode: 'search', query, node: tor.wantsDark(query) ? 'dark' : 'tor', read: Math.min(read, 5), limit: 8 });
+    const dark = tor.wantsDark(query);
+    const engine = dark ? 'Ahmia через Tor' : 'DuckDuckGo через Tor';
+    progress?.({ phase: 'search', text: `${engine} · ищу «${query}»` });
+    const res = await torIsolator.runJob({ mode: 'search', query, node: dark ? 'dark' : 'tor', read: Math.min(read, 5), limit: 8 });
     return {
       node: 'tor',
+      engines: [engine],
       results: (res.results || []).map((r) => ({ title: r.title, url: r.url_defanged, snippet: r.snippet })),
       pages: (res.pages || []).map(isoPage),
     };
@@ -4373,14 +4381,17 @@ async function harnessWebRead(url, { node = 'main' } = {}) {
     endTor?.();
   }
 }
-async function harnessWebResearch(args = {}, { node = 'main', journal = true } = {}) {
+async function harnessWebResearch(args = {}, { node = 'main', journal = true, progress } = {}) {
+  const onProgress = progress && ((text) => progress({ phase: 'research', text }));
   if (node === 'tor') {
     const cfg = torJobAllowed();
     const isoNode = tor.wantsDark([args.question, ...(args.queries || [])].join(' ')) ? 'dark' : 'tor';
     const endTor = torState.enterSession({ inChat: true });
     try {
       const res = await webResearchLib.research({ ...args, node: 'tor' }, {
+        onProgress,
         isolatorSearch: async ({ query, read, limit }) => {
+          onProgress?.(`${isoNode === 'dark' ? 'Ahmia' : 'DuckDuckGo'} через Tor · ищу «${query}»`);
           const r = await torIsolator.runJob({ mode: 'search', query, node: isoNode, read, limit });
           return { results: (r.results || []).map((x) => ({ title: x.title, url: x.url_defanged, snippet: x.snippet })), pages: (r.pages || []).map(isoPage) };
         },
@@ -4404,11 +4415,14 @@ async function harnessWebResearch(args = {}, { node = 'main', journal = true } =
   refuseTorOnMain([args.question, ...(args.queries || [])].join(' '));
   const cfg = config.load();
   const res = await webResearchLib.research({ ...args, node: 'main' }, {
+    onProgress,
     searxSearch: (q) => web.search(q, { url: cfg.searxUrl || web.DEFAULT_URL, limit: 12 }),
     fetchPage: (u) => web.fetchPage(u, { chars: 12000 }),
     browserRead: async (urls) => {
       const s = await capriBrowser.openSession(browserOpts(cfg));
-      try { return await s.readMany(urls); } finally { await s.close(); }
+      try {
+        return await s.readMany(urls, onProgress && ((url, count, total) => onProgress(`Camoufox · ${new URL(url).hostname} · прочитано ${count} из ${total}`)));
+      } finally { await s.close(); }
     },
   });
   // the general search log only from ordinary chat: 18+ and private never write here
@@ -5229,7 +5243,7 @@ function registerIpc() {
                 webRead: (url, opts = {}) => harnessWebRead(url, opts),
                 webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
                 obsidianSearch: (q) => notes.searchVault(notesDir(), q, 4),
-                generateImage: (prompt) => photoTask(prompt, []),
+                generateImage: (prompt, { signal, progress } = {}) => photoTask(prompt, [], signal, progress),
                 comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
                 comfyInpaint: (args, opts) => harnessComfyInpaint(args, opts),
                 comfyProfile: comfyProfileDeps,

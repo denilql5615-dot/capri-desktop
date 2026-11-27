@@ -845,8 +845,12 @@ test('FreshRSS falls back to read-only SSH + docker exec php PDO when HTTP :8082
   });
   try {
     const def = engine.findDefinition('freshrss');
-    const out = await engine.executeReadOnlyQuery(def, 'новости');
+    const updates = [];
+    const out = await engine.executeReadOnlyQuery(def, 'новости', { progress: (update) => updates.push(update.text) });
     assert.equal(out.fenced, true);
+    assert.equal(out.activitySummary, 'получено статей: 2');
+    assert.match(updates[0], /FreshRSS.*новости/);
+    assert.match(updates[1], /контейнера на Lenovo/);
     assert.equal(sshCalls.length, 1);
     assert.equal(sshCalls[0].cmd, 'ssh');
     assert.ok(sshCalls[0].args.includes('danyal@192.168.0.107'));
