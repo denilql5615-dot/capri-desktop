@@ -424,7 +424,7 @@ function sendActivity(channel, payload) {
   if (chatsWin && !chatsWin.isDestroyed()) chatsWin.webContents.send(channel, payload);
 }
 
-function chatActivity(id, signal) {
+function chatActivity(id, signal, { transient = false } = {}) {
   const runId = randomUUID();
   let started = false;
   const send = (event) => sendActivity('chats:activity', { id, runId, event });
@@ -438,7 +438,7 @@ function chatActivity(id, signal) {
       send(event);
     } : undefined,
     finish(state) {
-      if (started) send({ kind: 'turn', state: signal.aborted ? 'stopped' : state });
+      if (started) send({ kind: 'turn', state: signal.aborted ? 'stopped' : state, transient: transient || torState.isQuarantined() });
     },
   };
 }
@@ -3490,7 +3490,7 @@ function resolveLora(raw) {
 // the last picture she drew or redrew: "перерисуй куртку" works on it without attaching it again
 let lastPicture = null;
 
-async function harnessComfyDraw(args = {}, { scope = 'chat', images = [], userText = '' } = {}) {
+async function harnessComfyDraw(args = {}, { scope = 'chat', images = [], userText = '', progress } = {}) {
   let said = String(args.prompt || '').trim();
   if (!said) return { ok: false, error: 'Нужен промпт.' };
   if (loraTrainer.busy()) {
@@ -3602,6 +3602,8 @@ async function harnessComfyDraw(args = {}, { scope = 'chat', images = [], userTe
     faceFile = photos[0];
   }
   const res = await comfy.drawCustom({
+    progress,
+    model: [drawer.label, loraLabel && `LoRA ${loraLabel}`].filter(Boolean).join(' · '),
     prompt: said,
     positiveExtra: useProfile ? p.positive : [],
     negative: [args.negative, useProfile ? p.negative.join(', ') : ''].filter(Boolean).join(', '),
@@ -3656,7 +3658,7 @@ async function harnessComfyDraw(args = {}, { scope = 'chat', images = [], userTe
  * "last" (her last picture); target = what to find (English words for SAM 3, like "jacket" or "legs");
  * prompt = what to draw there. The LoRA and drawer of that last picture carry over unless he names others.
  */
-async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [] } = {}) {
+async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [], progress } = {}) {
   let target = String(args.target || '').trim();
   let said = String(args.prompt || '').trim();
   if (!target || !said) return { ok: false, error: 'Нужны target (что найти) и prompt (что нарисовать).' };
@@ -3705,7 +3707,7 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [] } = 
       negative: negatives,
       seed: lastPicture.sceneSeed || lastPicture.seed, pose_ref: 'last', lora: lora || undefined,
       drawer: args.drawer || lastPicture.drawer, use_profile: false, outfit_tag: found?.parts ? false : undefined,
-    }, { scope, images });
+    }, { scope, images, progress });
     return res.ok ? { ...res, target, redrawn: true } : res;
   }
   // the source: an attached picture or her last one
@@ -3748,6 +3750,8 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [] } = 
   const fill = COLORS[c] ?? (/^#?[0-9a-f]{6}$/.test(c) ? parseInt(c.replace('#', ''), 16) : null);
   const size = nativeImage.createFromBuffer(src).getSize();
   const res = await comfy.inpaint({
+    progress,
+    model: [drawer.label, loraLabel && `LoRA ${loraLabel}`].filter(Boolean).join(' · '),
     imageBuffer: src, target, prompt: said, negative: args.negative || '',
     // only parts that touch the target belong here: face, skin, hair, background are outside the mask anyway, and
     // "skin" cut the arms out of a jacket's mask (live probe 2026-11-26)
@@ -5794,7 +5798,9 @@ function registerIpc() {
     }
     const abort = new AbortController();
     const stop = () => abort.abort();
-    const activity = chatActivity(`tool:${mode}${ephemeral ? '-temporary' : ''}`, abort.signal);
+    const activity = chatActivity(`tool:${mode}${ephemeral ? '-temporary' : ''}`, abort.signal, {
+      transient: ephemeral || mode === 'private' || mode === 'nsfw' || torState.isQuarantined(),
+    });
     let activityState = 'failed';
     hubWork = abort;
     sender.once('destroyed', stop);

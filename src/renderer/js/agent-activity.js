@@ -17,6 +17,11 @@ const states = { running: 'Думаю…', awaiting: 'Ждёт подтверж�
 const STORE = 'altai.activity.v1';
 
 export function stepLabel(step) {
+  const progress = step.state === 'running' && step.detail?.progress;
+  if (progress?.text) {
+    const { current, total, text } = progress;
+    return Number.isInteger(current) && Number.isInteger(total) ? `Шаг ${current} из ${total} · ${text}` : text;
+  }
   if (step.label) return String(step.label);
   const first = (s) => String(s || '').split('\n')[0].slice(0, 90);
   switch (step.kind) {
@@ -149,7 +154,7 @@ export function connectAgentActivity(host, lines, currentId, subscribe = host.on
     if (!turn || turn.runId !== runId) return;
     if (event.kind === 'turn') {
       turn.state = event.state;
-      if (event.state !== 'running') save(id, turn);
+      if (event.state !== 'running' && !event.transient) save(id, turn);
     } else if (KINDS.has(event.kind) || (event.kind === 'phase' && Object.hasOwn(phases, event.name))) {
       const prev = turn.steps.get(event.id);
       turn.steps.set(event.id, { ...prev, ...event, source: event.source || agent || prev?.source, detail: event.detail || prev?.detail });

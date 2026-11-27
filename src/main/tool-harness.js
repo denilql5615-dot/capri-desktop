@@ -5,6 +5,42 @@ const path = require('node:path');
 const { URL } = require('node:url');
 
 const { readsNetwork } = require('./terminal-tool');
+const { cleanProgress } = require('./activity-journal');
+
+const PROGRESS_INTERVAL_MS = 500;
+
+async function executeTool(tool, args, signal, onProgress) {
+  if (!onProgress) return tool.execute(args, { signal });
+  let last = -Infinity;
+  let pending;
+  let timer;
+  let finished = false;
+  const publish = () => {
+    timer = undefined;
+    if (finished || signal?.aborted) return;
+    last = performance.now();
+    onProgress(pending);
+  };
+  try {
+    return await tool.execute(args, {
+      signal,
+      progress(update) {
+        if (finished || signal?.aborted) return;
+        const next = cleanProgress(update);
+        if (!next) return;
+        pending = next;
+        if (!timer) {
+          const delay = PROGRESS_INTERVAL_MS - (performance.now() - last);
+          if (delay <= 0) publish();
+          else timer = setTimeout(publish, Math.ceil(delay));
+        }
+      },
+    });
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+  }
+}
 
 /** The object starting at text[open] ('{'), by matching braces outside quoted strings; null when unbalanced. */
 function objectAt(text, open) {
@@ -885,9 +921,9 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: ['target', 'prompt'],
       },
-      async execute(args) {
+      async execute(args, { progress } = {}) {
         const images = Array.isArray(ctx.attachedImages) ? ctx.attachedImages : [];
-        const res = await deps.comfyInpaint(args, { scope: comfyScope, images });
+        const res = await deps.comfyInpaint(args, { scope: comfyScope, images, progress });
         if (!res?.ok) return { ok: false, output: res?.error || 'Перерисовка не вышла.', error: res?.error || 'inpaint failed' };
         const outArtifacts = [];
         if (res.path && typeof registerArtifact === 'function') {
@@ -993,7 +1029,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         },
         required: ['prompt'],
       },
-      async execute(args) {
+      async execute(args, { progress } = {}) {
         const images = Array.isArray(ctx.attachedImages) ? ctx.attachedImages : [];
         // he named a character that has a LoRA ("нарисуй Gemini") but she drew by description: its LoRA on
         // (live probe 2026-11-26 — without it "Gemini" came out as a random girl)
@@ -1007,7 +1043,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           if (filled !== args) refFilled = true;
           args = filled;
         }
-        const res = await deps.comfyDraw(args, { scope: comfyScope, images, userText: ctx.userText || '' });
+        const res = await deps.comfyDraw(args, { scope: comfyScope, images, userText: ctx.userText || '', progress });
         if (!res?.ok) return { ok: false, output: res?.error || 'ComfyUI не сгенерировал картинку.', error: res?.error || 'comfy failed' };
         const outArtifacts = [];
         if (res.path && typeof registerArtifact === 'function') {
@@ -1431,7 +1467,9 @@ class ToolHarness {
             }
             if (!blockedByGate) {
               try {
-                execRes = await toolDef.execute(coerced.args, { signal });
+                execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
+                  onActivity({ ...activityItem, state: 'running', detail: { ...detail, progress } });
+                }));
               } catch (err) {
                 const msg = String(err?.message || err);
                 execRes = { ok: false, output: `Ошибка выполнения ${fnName}: ${msg}`, error: msg };
@@ -1493,7 +1531,9 @@ class ToolHarness {
         const qTool = byName.get('connector_query');
         untrusted = true;
         calledAnyTool = true;
-        const execRes = await qTool.execute({ id: useTag.id, query: stepQuery }, { signal }).catch((e) => ({
+        const execRes = await executeTool(qTool, { id: useTag.id, query: stepQuery }, signal, onActivity && ((progress) => {
+          onActivity({ ...stepItem, state: 'running', detail: { ...stepItem.detail, progress } });
+        })).catch((e) => ({
           ok: false,
           output: `Ошибка ${useTag.id}: ${e.message}`,
           error: e.message,

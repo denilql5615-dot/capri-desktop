@@ -550,6 +550,37 @@ test('ToolHarness: "нарисуй" answered with words and {image} → one nudg
   assert.equal(res.text, 'Готово, мягкий свет.');
 });
 
+test('ToolHarness publishes throttled progress on the existing step and clears it on completion', async () => {
+  const events = [];
+  let lateProgress;
+  const harness = new ToolHarness({
+    comfyDraw: async (_args, { progress }) => {
+      lateProgress = progress;
+      for (const current of [1, 2, 3]) progress({ phase: 'generation', text: 'Рисую', current, total: 4 });
+      assert.equal(events.filter((event) => event.detail?.progress).length, 1);
+      await new Promise((resolve) => setTimeout(resolve, 525));
+      return { ok: true, image: 'pic.png' };
+    },
+  });
+  let first = true;
+  await harness.runLoop({
+    messages: [{ role: 'user', content: 'Нарисуй кота' }],
+    ctx: {},
+    onActivity: (event) => events.push(event),
+    async runTurn() {
+      if (!first) return { text: 'Готово', toolCalls: [] };
+      first = false;
+      return { text: '', toolCalls: [{ function: { name: 'comfy_generate', arguments: { prompt: 'cat' } } }] };
+    },
+  });
+  lateProgress({ phase: 'generation', text: 'Опоздавшее событие', current: 4, total: 4 });
+  const steps = events.filter((event) => event.detail?.tool === 'comfy_generate');
+  assert.equal(new Set(steps.map((event) => event.id)).size, 1);
+  assert.deepEqual(steps.map((event) => [event.state, event.detail.progress?.current]), [
+    ['running', undefined], ['running', 1], ['running', 3], ['done', undefined],
+  ]);
+});
+
 test('ToolHarness: a made-up markdown image is removed when the real picture is attached', async () => {
   const harness = new ToolHarness({
     comfyDraw: async () => ({ ok: true, path: null, image: 'pic.png', prompt: 'cat', negative: '', seed: 1, width: 832, height: 1216, steps: 30, cfg: 6.5 }),

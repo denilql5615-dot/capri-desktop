@@ -48,12 +48,24 @@ test('an isolated turn keeps phases only and never reaches the disk', () => {
   const j = new ActivityJournal({ dir });
   j.begin(ID, { isolated: true });
   j.add(ID, 'p', { kind: 'phase', name: 'memory', state: 'done' });
-  j.add(ID, 't', { kind: 'tool', name: 'tor_search', text: 'onion text', detail: { command: 'x' } });
+  j.add(ID, 't', { kind: 'tool', name: 'tor_search', state: 'running', text: 'onion text', detail: {
+    command: 'x', progress: { phase: 'search', text: 'onion progress', current: 1, total: 4 },
+  } });
+  assert.equal(j.read(ID).entries[1].detail, undefined);
   j.finish(ID);
   const entries = j.read(ID).entries;
   assert.deepEqual(entries.map((e) => [e.kind, e.name]), [['phase', 'memory'], ['tool', undefined]]);
   assert.ok(!JSON.stringify(entries).includes('onion'));
   assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('counter updates travel in the feed and disappear when the tool ends', () => {
+  const journal = new ActivityJournal();
+  const progress = { phase: 'generation', text: 'Рисую', current: 2, total: 5 };
+  journal.add(ID, 'comfy', { kind: 'tool', state: 'running', detail: { progress } });
+  assert.deepEqual(journal.read(ID).entries[0].detail.progress, progress);
+  journal.add(ID, 'comfy', { kind: 'tool', state: 'done' });
+  assert.equal(journal.read(ID).entries[0].detail.progress, undefined);
 });
 
 test('secrets are masked and long output keeps its tail', () => {

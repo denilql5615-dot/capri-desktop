@@ -10,6 +10,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn, execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { once } = require('node:events');
 
 const PORT = 8189; // not Comfy Desktop's own: the two can't clash
 // Comfy Desktop's own ComfyUI, while its window is open: the port it wrote down last (comfy-procs), else its default
@@ -648,12 +650,13 @@ class Comfy {
   }
 
   /** Up and answering: already running, or started now (a minute or so the first time). */
-  async up() {
+  async up(progress) {
     clearTimeout(this.idleTimer);
     if (await this.alive()) return;
     if (this.starting) return this.starting;
     const where = locate(this.d.appData);
     if (!where) throw new Error('ComfyUI не найден: поставь Comfy Desktop');
+    progress?.({ phase: 'startup', text: 'Запускаю ComfyUI' });
     this.starting = (async () => {
       const args = ['-s', path.join('ComfyUI', 'main.py'), '--listen', '127.0.0.1', '--port', String(PORT), '--disable-auto-launch',
         '--extra-model-paths-config', where.models, '--input-directory', where.input, '--output-directory', where.output];
@@ -689,15 +692,17 @@ class Comfy {
   /** One picture by profile and settings (profileWorkflow): { png, prompt, negative, seed, width, height, steps, cfg }. */
   /** Redraw a part of a picture (inpaintWorkflow): { png, prompt, negative, seed, steps, cfg }. */
   inpaint(request) {
+    const { progress, model, target } = request;
     return this.enqueue(() => this.session(async () => {
       const image = await this.upload(request.imageBuffer);
       const w = inpaintWorkflow({ ...request, image });
-      const png = await this.submit(w.graph);
+      const png = await this.submit(w.graph, JOB_MS, progress, { model, target });
       return { png, prompt: w.positive, negative: w.negative, seed: w.seed, steps: w.steps, cfg: w.cfg };
-    }));
+    }, progress));
   }
 
   drawCustom(request) {
+    const { progress, model } = request;
     return this.enqueue(() => this.session(async () => {
       // his face photo goes into ComfyUI's input folder for LoadImage, only for this picture
       const faceBufs = (request.faceBuffers && request.faceBuffers.length ? request.faceBuffers
@@ -711,15 +716,16 @@ class Comfy {
       let w = profileWorkflow({ ...request, faceImages, poseImage, lookImages });
       let png;
       try {
-        png = await this.submit(w.graph);
+        png = await this.submit(w.graph, JOB_MS, progress, { model });
       } catch (err) {
         if (!faceImages.length || !/no face detected/i.test(String(err?.message))) throw err;
         // the face fills the whole photo (a close-up): once more with a margin around it, same seed
         w = profileWorkflow({ ...request, faceImages, poseImage, lookImages, seed: w.seed, facePad: 384 });
-        png = await this.submit(w.graph);
+        progress?.({ phase: 'retry', text: 'Повторяю генерацию с полями вокруг лица' });
+        png = await this.submit(w.graph, JOB_MS, progress, { model });
       }
       return { png, prompt: w.positive, negative: w.negative, seed: w.seed, width: w.width, height: w.height, steps: w.steps, cfg: w.cfg };
-    }));
+    }, progress));
   }
 
   /** One picture: { png (Buffer), prompt (what was drawn) }. In turn with any other. */
@@ -829,8 +835,67 @@ class Comfy {
   }
 
   /** A graph run to its first saved file (a picture or a video): that file. */
-  async submit(graph, timeout = JOB_MS) {
-    const { prompt_id: id } = await (await this.api('/prompt', { method: 'POST', body: { prompt: graph, client_id: 'capri' } })).json();
+  async submit(graph, timeout = JOB_MS, progress, { model, target } = {}) {
+    const client = progress ? randomUUID() : 'capri';
+    let socket;
+    let id;
+    let nodeId;
+    const pending = [];
+    const withModel = (text) => model ? `${text} · ${model}` : text;
+    const generation = withModel(target ? 'Перерисовываю область' : 'Генерирую изображение');
+    const report = ({ type, data }) => {
+      if (!data || data.prompt_id !== id) return;
+      if (type === 'executing') {
+        nodeId = data.node;
+        const node = graph[nodeId];
+        const kind = node?.class_type;
+        if (kind === 'CheckpointLoaderSimple' && node.inputs.ckpt_name !== SAM3) {
+          progress({ phase: 'checkpoint', text: withModel(`Загружаю чекпоинт ${node.inputs.ckpt_name}`) });
+        } else if (kind === 'SAM3_Detect') {
+          const part = graph[node.inputs.conditioning[0]]?.inputs?.text || target;
+          progress({ phase: 'masking', text: part ? `SAM 3 ищет «${part}» для маски` : 'SAM 3 строит маску' });
+        } else if (kind === 'KSampler') {
+          progress({ phase: 'generation', text: generation });
+        } else if (kind === 'FaceDetailer') {
+          progress({ phase: 'face-detail', text: 'Уточняю детали лица' });
+        } else if (kind === 'ReActorFaceSwap') {
+          progress({ phase: 'face-swap', text: 'Переношу лицо через ReActor' });
+        } else if (kind === 'SaveImage') {
+          progress({ phase: 'saving', text: 'Сохраняю изображение' });
+        }
+      } else if (type === 'progress' && graph[data.node ?? nodeId]?.class_type === 'KSampler') {
+        progress({ phase: 'generation', text: generation, current: data.value, total: data.max });
+      }
+    };
+    try {
+      if (progress) {
+        const url = new URL('/ws', this.base);
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        url.searchParams.set('clientId', client);
+        try {
+          socket = new WebSocket(url);
+          socket.addEventListener('message', ({ data }) => {
+            if (typeof data !== 'string') return; // ComfyUI also sends binary previews
+            let event;
+            try { event = JSON.parse(data); } catch { return; }
+            if (event?.type !== 'executing' && event?.type !== 'progress') return;
+            if (id) report(event);
+            else if (pending.length < 32) pending.push(event);
+          });
+          await once(socket, 'open', { signal: AbortSignal.timeout(1200) });
+        } catch { socket?.close(); } // HTTP history still retrieves the result without a socket
+      }
+      progress?.({ phase: 'queue', text: withModel('Отправляю задание в ComfyUI') });
+      ({ prompt_id: id } = await (await this.api('/prompt', { method: 'POST', body: { prompt: graph, client_id: client } })).json());
+      if (typeof id !== 'string' || !id) throw new Error('ComfyUI не вернул идентификатор задания');
+      for (const event of pending) report(event);
+      return await this.waitForOutput(id, timeout);
+    } finally {
+      socket?.close();
+    }
+  }
+
+  async waitForOutput(id, timeout) {
     const until = Date.now() + timeout;
     while (Date.now() < until) {
       await wait(1500);
@@ -850,12 +915,13 @@ class Comfy {
 
   // the GPU for the job, from ComfyUI: Comfy Desktop's while it's open (you trying your workflow: the same
   // models and nodes, a second one wouldn't fit in 8 GB beside it), else her own, started now
-  async session(work) {
+  async session(work, progress) {
+    if (this.d.beforeJob) progress?.({ phase: 'gpu', text: 'Освобождаю видеопамять от моделей Ollama' });
     await this.d.beforeJob?.();
     const desktop = `http://127.0.0.1:${desktopPort(this.d.appData)}`;
     const own = this.base;
     if (!this.proc && await this.aliveAt(desktop)) this.base = desktop;
-    else await this.up();
+    else await this.up(progress);
     try {
       return await work();
     } finally {

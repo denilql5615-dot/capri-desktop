@@ -25,6 +25,37 @@ class Element {
   setAttribute() {}
 }
 
+test('step label shows real counters only while the tool is running', async () => {
+  const { stepLabel } = await import('../src/renderer/js/agent-activity.js');
+  const step = { kind: 'tool', state: 'running', label: 'ComfyUI', detail: {
+    progress: { phase: 'generation', text: 'Генерирую изображение', current: 3, total: 30 },
+  } };
+  assert.equal(stepLabel(step), 'Шаг 3 из 30 · Генерирую изображение');
+  assert.equal(stepLabel({ ...step, state: 'done' }), 'ComfyUI');
+});
+
+test('temporary progress does not write renderer history', async (t) => {
+  const { connectAgentActivity } = await import('../src/renderer/js/agent-activity.js');
+  global.document = { createElement: () => new Element() };
+  let writes = 0;
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => null, setItem: () => { writes += 1; },
+  } });
+  t.after(() => {
+    delete global.document;
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete globalThis.localStorage;
+  });
+  let emit;
+  connectAgentActivity({ onAgentActivity: (listener) => { emit = listener; } }, new Element(), () => 'private');
+  const send = (event) => emit({ id: 'private', runId: 'run', agent: 'altair', event });
+  send({ kind: 'turn', state: 'running' });
+  send({ id: 'drawing', kind: 'tool', state: 'running', detail: { progress: { phase: 'masking', text: 'Private detail' } } });
+  send({ kind: 'turn', state: 'done', transient: true });
+  assert.equal(writes, 0);
+});
+
 test('the feed updates one row per step, ignores an earlier turn, shows the last three, opens the whole chain', async (t) => {
   const { connectAgentActivity } = await import('../src/renderer/js/agent-activity.js');
   global.document = { createElement: () => new Element() };
