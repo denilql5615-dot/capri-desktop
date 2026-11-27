@@ -79,12 +79,46 @@ test('the feed updates one row per step, ignores an earlier turn, shows the last
   const rows = () => steps.children.map((row) => [row.className, row.children[1].textContent, row.children[2].textContent]);
   assert.deepEqual(rows(), [
     ['agent-activity__step is-failed', 'Выполнено git status', 'Ошибка'],
-    ['agent-activity__step is-done', 'Навык: wiki-query', 'Готово'],
+    ['agent-activity__step is-done', 'Скиллы подключены · 1', 'Готово'],
     ['agent-activity__step is-running', 'Обрабатываю запрос', 'Остановлено'],
   ]);
   head.onclick();
   assert.equal(steps.children.length, 4);
   assert.equal(rows()[0][1], 'Смотрю тесты.');
+});
+
+test('multiple plugins and skills collapse into single summary rows that reveal their full lists on click', async (t) => {
+  const { connectAgentActivity } = await import('../src/renderer/js/agent-activity.js');
+  global.document = { createElement: () => new Element() };
+  t.after(() => { delete global.document; });
+  const list = new Element();
+  let emit;
+  connectAgentActivity({ onAgentActivity: (listener) => { emit = listener; } }, list, () => 'chat');
+  const send = (event) => emit({ id: 'chat', runId: 'r1', agent: 'altair', event });
+  send({ kind: 'turn', state: 'running' });
+  send({ id: 'p1', kind: 'plugin', name: 'docs-office-pack', state: 'done' });
+  send({ id: 'p2', kind: 'plugin', name: 'hookify', state: 'done' });
+  send({ id: 'p3', kind: 'plugin', name: 'security-guard', state: 'done' });
+  send({ id: 's1', kind: 'skill', name: 'second-brain', state: 'done' });
+  send({ id: 's2', kind: 'skill', name: 'ponytail', state: 'done' });
+  send({ id: 't1', kind: 'tool', name: 'freshrss', logoId: 'freshrss', label: 'FreshRSS · заголовки', state: 'done' });
+  send({ kind: 'turn', state: 'done' });
+
+  const [, steps] = list.children[0].children;
+  assert.deepEqual(steps.children.map((row) => row.children[1].textContent), [
+    'Плагины подключены · 3',
+    'Скиллы подключены · 2',
+    'FreshRSS · заголовки',
+  ]);
+  steps.children[0].onclick();
+  const pluginDetail = steps.children[0].children[3];
+  assert.ok(pluginDetail.textContent.includes('docs-office-pack'));
+  assert.ok(pluginDetail.textContent.includes('hookify'));
+  assert.ok(pluginDetail.textContent.includes('security-guard'));
+  steps.children[1].onclick();
+  const skillDetail = steps.children[1].children[3];
+  assert.ok(skillDetail.textContent.includes('second-brain'));
+  assert.ok(skillDetail.textContent.includes('ponytail'));
 });
 
 test('step.icon, step.label, awaiting state, and expanded detail with target/exitCode render safely', async (t) => {

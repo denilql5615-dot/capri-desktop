@@ -69,8 +69,38 @@ function turnRow(turn) {
   return { row, head, status, chevron, list };
 }
 
+function groupSteps(steps) {
+  const out = [];
+  const groups = { plugin: null, skill: null };
+  for (const step of steps) {
+    if (step.kind !== 'plugin' && step.kind !== 'skill') {
+      out.push(step);
+      continue;
+    }
+    let g = groups[step.kind];
+    if (!g) {
+      g = {
+        id: `__group_${step.kind}s__`,
+        kind: step.kind,
+        name: `${step.kind}s`,
+        icon: step.kind === 'skill' ? 'sparkle' : 'attach',
+        state: 'done',
+        groupItems: [],
+      };
+      groups[step.kind] = g;
+      out.push(g);
+    }
+    g.groupItems.push(step);
+    if (step.state === 'failed') g.state = 'failed';
+    else if (step.state === 'running' && g.state !== 'failed') g.state = 'running';
+    else if (step.state === 'awaiting' && g.state === 'done') g.state = 'awaiting';
+    g.label = `${step.kind === 'plugin' ? 'Плагины подключены' : 'Скиллы подключены'} · ${g.groupItems.length}`;
+  }
+  return out;
+}
+
 function render(turn) {
-  const steps = [...turn.steps.values()];
+  const steps = groupSteps([...turn.steps.values()]);
   const active = [...steps].reverse().find((s) => (s.state === 'awaiting' || s.state === 'running') && s.kind !== 'message');
   const bgActive = [...steps].reverse().find((s) => s.background && (s.state === 'awaiting' || s.state === 'running'));
   turn.status.textContent = turn.state === 'running'
@@ -98,17 +128,32 @@ function render(turn) {
     const state = el('span', 'agent-activity__status', statusText);
     item.append(logo, caption, state);
     const d = step.detail;
+    const hasGroup = Array.isArray(step.groupItems) && step.groupItems.length > 0;
     const hasDetail = d && (d.command || d.target || d.input || d.output || Number.isInteger(d.exitCode));
-    if (hasDetail || step.error) {
+    if (hasGroup || hasDetail || step.error) {
       item.tabIndex = 0;
+      const buildDetailText = () => {
+        if (hasGroup) {
+          return step.groupItems.map((sub) => {
+            const subState = sub.state && sub.state !== 'done' ? ` (${states[sub.state] || sub.state})` : '';
+            return `• ${sub.label || sub.name}${subState}`;
+          }).join('\n');
+        }
+        const meta = [d?.target && `→ ${d.target}`, Number.isInteger(d?.exitCode) && `exit ${d.exitCode}`].filter(Boolean).join(' · ');
+        return [d?.command && `$ ${d.command}`, meta, d?.input, d?.output, step.error && `Ошибка: ${step.error}`]
+          .filter(Boolean).join('\n\n');
+      };
+      if (turn.openDetails?.has(step.id)) {
+        item.append(el('pre', 'agent-activity__detail', buildDetailText()));
+      }
       item.onclick = () => {
         const open = item.querySelector?.('.agent-activity__detail');
-        if (open) return open.remove();
-        const box = el('pre', 'agent-activity__detail');
-        const meta = [d?.target && `→ ${d.target}`, Number.isInteger(d?.exitCode) && `exit ${d.exitCode}`].filter(Boolean).join(' · ');
-        box.textContent = [d?.command && `$ ${d.command}`, meta, d?.input, d?.output, step.error && `Ошибка: ${step.error}`]
-          .filter(Boolean).join('\n\n');
-        item.append(box);
+        if (open) {
+          turn.openDetails?.delete(step.id);
+          return open.remove();
+        }
+        turn.openDetails?.add(step.id);
+        item.append(el('pre', 'agent-activity__detail', buildDetailText()));
       };
     }
     return item;
@@ -141,7 +186,7 @@ export function connectAgentActivity(host, lines, currentId, subscribe = host.on
     if (event.kind === 'turn' && event.state === 'running' && turn?.runId !== runId) {
       turn?.row.remove();
       turns.delete(id);
-      turn = { runId, state: 'running', expanded: false, transient: Boolean(event.transient), steps: new Map() };
+      turn = { runId, state: 'running', expanded: false, transient: Boolean(event.transient), steps: new Map(), openDetails: new Set() };
       Object.assign(turn, turnRow(turn));
       turns.set(id, turn);
       if (turns.size > 24) turns.delete(turns.keys().next().value);
@@ -171,7 +216,7 @@ export function connectAgentActivity(host, lines, currentId, subscribe = host.on
     if (!turn && id) {
       const kept = load()[id];
       if (kept?.steps?.length) {
-        turn = { runId: null, state: kept.state || 'done', expanded: false, transient: false, steps: new Map(kept.steps.map((s) => [s.id, s])) };
+        turn = { runId: null, state: kept.state || 'done', expanded: false, transient: false, steps: new Map(kept.steps.map((s) => [s.id, s])), openDetails: new Set() };
         Object.assign(turn, turnRow(turn));
         turns.set(id, turn);
         render(turn);
