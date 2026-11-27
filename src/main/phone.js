@@ -71,6 +71,7 @@ const { DockerEngine } = require('./docker-engine');
 const { PcToolsEngine } = require('./pc-tools-engine');
 const { PhoneControlEngine } = require('./phone-control-engine');
 const { ActivityJournal } = require('./activity-journal');
+const { publishContextActivity } = require('./activity-phase');
 const { ToolHarness } = require('./tool-harness');
 const SUGGESTIONS_TTL_MS = 45 * 60 * 1000; // 45 минут кэша подсказок от E4B
 const WORKER_COOLDOWN_MS = 30 * 60 * 1000; // 30 минут кулдауна для уставших воркеров Deep Research
@@ -2195,6 +2196,7 @@ class PhoneBridge {
       ephemeral: Boolean(ephemeral),
       userText: text,
     });
+    publishContextActivity(flags.onActivity, 'plugin', pluginCtx.activePluginIds);
     if (pluginCtx.blocked) {
       return {
         reply: pluginCtx.blockReason || 'Запрос заблокирован правилом безопасности.',
@@ -2209,6 +2211,7 @@ class PhoneBridge {
       userText: text,
       isCloud: false,
     });
+    publishContextActivity(flags.onActivity, 'skill', skillCtx.activeSkillIds);
     const connCtx = await this.connectorsEngine().resolveTurnContext({
       text,
       mode: skillMode,
@@ -2219,10 +2222,7 @@ class PhoneBridge {
     // 2.7a: the phone chat runs on local models only, so local-only styles and voices are fine here
     const styleTurn = this.d.stylesEngine?.resolveTurn({ text: connCtx.cleanedText || text, isCloud: false }) || null;
     const act = flags.onActivity;
-    if (act) {
-      for (const id of skillCtx.activeSkillIds || []) act({ id: `skill-${id}`, kind: 'skill', name: id, state: 'done' });
-      if (styleTurn?.block) act({ id: 'style', kind: 'skill', name: styleTurn.styleName || styleTurn.name || 'Writing Style', state: 'done' });
-    }
+    if (styleTurn?.block) publishContextActivity(act, 'skill', [styleTurn.styleName || styleTurn.name || 'Writing Style']);
     const effectiveText = styleTurn?.cleanedText || connCtx.cleanedText || text;
     const missingFallback = (Array.isArray(flags.skills) ? flags.skills : [])
       .filter((sk) => !skillCtx.activeSkillIds.includes(sk) && !skillCtx.pausedSkillIds.includes(sk) && SKILL_NOTES[sk])

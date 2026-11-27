@@ -46,7 +46,7 @@ const { quotaGroup, normalizeWindow, claudeWindow, readCodexQuota, readAgyQuota 
 const { QuotaHub, groupFor, GROUPS: QUOTA_GROUPS } = require('./quota-hub');
 const { readAgyLive, readSnapshot: readAgyStatusLineSnapshot, poolsToGroups } = require('./quota-agy');
 const { readClaudeUsage, mergeClaudeWindows } = require('./quota-claude');
-const { duringActivity } = require('./activity-phase');
+const { duringActivity, publishContextActivity } = require('./activity-phase');
 const { artifactPath, listArtifacts, saveUpload, extractDocumentText } = require('./hub-artifacts');
 const notes = require('./notes');
 const privateVaultCrypto = require('./private-vault-crypto');
@@ -633,9 +633,11 @@ function ensureAgentSessions() {
         ephemeral: Boolean(meta?.ephemeral),
         userText: lastUser,
       });
+      publishContextActivity(meta?.onActivity, 'plugin', pluginsCtx.activePluginIds);
       if (pluginsCtx.blocked) {
         throw new Error(pluginsCtx.blockReason || 'Запрос заблокирован правилом безопасности.');
       }
+      publishContextActivity(meta?.onActivity, 'skill', skillsCtx.activeSkillIds);
       const connectorContext = isRp
         ? ''
         : (typeof meta?.connectorContext === 'string'
@@ -646,6 +648,7 @@ function ensureAgentSessions() {
             ephemeral: Boolean(meta?.ephemeral),
             isCloud: isCloudAgent,
             torQuarantined: torState.isQuarantined(),
+            onActivity: meta?.onActivity,
           })).contextBlock);
       // 2.7a styles: anything that isn't a local model counts as cloud, so a local-only style never leaks
       const styleBlock = isRp ? '' : ensureStylesEngine().resolveTurn({
@@ -3991,6 +3994,7 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
       ephemeral: false,
       userText: cleanSaid,
     });
+    publishContextActivity(onActivity, 'plugin', pluginCtx.activePluginIds);
     if (pluginCtx.blocked) {
       blocked = true;
       blockReason = pluginCtx.blockReason || 'Запрос заблокирован правилом безопасности.';
@@ -4003,6 +4007,7 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
       userText: cleanSaid,
       isCloud: cfg.provider !== 'ollama',
     });
+    if (!blocked) publishContextActivity(onActivity, 'skill', skillCtx.activeSkillIds);
     const connCtx = await ensureConnectorsEngine().resolveTurnContext({
       text: cleanSaid,
       mode: modeNow,
@@ -4017,6 +4022,7 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
     // 2.7a: style and voice; a local-only one pins the whole turn to local models (no cloud fallback)
     const styleTurn = rp ? null : ensureStylesEngine().resolveTurn({ text: cleanSaid, isCloud: cfg.provider !== 'ollama' });
     if (styleTurn?.block) {
+      publishContextActivity(onActivity, 'skill', [styleTurn.styleName || styleTurn.name || 'Writing Style']);
       const used = [styleTurn.styleId && ensureStylesEngine().getStyle(styleTurn.styleId), styleTurn.voiceId && ensureStylesEngine().getVoice(styleTurn.voiceId)];
       stylesLocalOnly = used.some((item) => item && item.privacy === 'localOnly');
     }
@@ -4962,6 +4968,7 @@ function registerIpc() {
           ephemeral: false,
           userText: userNow,
         });
+        publishContextActivity(activity.publish, 'plugin', pluginCtx.activePluginIds);
         if (pluginCtx.blocked) {
           const refused = pluginCtx.blockReason || 'Запрос заблокирован правилом безопасности.';
           send(refused);
@@ -4973,12 +4980,14 @@ function registerIpc() {
           userText: userNow,
           isCloud: true,
         });
+        publishContextActivity(activity.publish, 'skill', skillCtx.activeSkillIds);
         const connCtx = await ensureConnectorsEngine().resolveTurnContext({
           text: userNow,
           mode: 'chat',
           ephemeral: false,
           isCloud: true,
           torQuarantined: torState.isQuarantined(),
+          onActivity: activity.publish,
         });
         const workerStyle = ensureStylesEngine().resolveTurn({ text: userNow, isCloud: true }).block;
         const combinedWorkerRules = [workerStyle, skillCtx.text, pluginCtx.text, connCtx.contextBlock].filter(Boolean).join('\n\n');

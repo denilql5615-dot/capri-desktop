@@ -6,6 +6,7 @@ const { URL } = require('node:url');
 
 const { readsNetwork } = require('./terminal-tool');
 const { cleanProgress, safeText } = require('./activity-journal');
+const { activityLogo } = require('./activity-logos');
 const { PHONE_MODULES_CATALOG } = require('./phone-control-engine');
 const { PC_TOOLS_CATALOG, LENOVO_BRIDGES_CATALOG } = require('./pc-tools-engine');
 
@@ -1510,6 +1511,7 @@ class ToolHarness {
             tool: fnName,
             ...(fnName !== 'terminal_run' && { input: safeText(JSON.stringify(coerced.args || {}), 200) }),
             ...(coerced.args?.stackId && { target: `${resolveDockerHost(coerced.args.stackId, coerced.args.host)}:${coerced.args.stackId}` }),
+            ...(fnName === 'phone_action' && coerced.args?.moduleId && { target: coerced.args.moduleId }),
             ...(coerced.args?.cwd && { target: String(coerced.args.cwd) }),
           };
           const activityItem = {
@@ -1517,6 +1519,7 @@ class ToolHarness {
             kind: toolDef?.kind || 'tool',
             name: stepConnId,
             icon: stepIcon,
+            logoId: activityLogo(stepConnId, { tool: fnName, args: coerced.args }),
             label: toolDef?.label || fnName,
             detail,
           };
@@ -1574,7 +1577,7 @@ class ToolHarness {
               try {
                 execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
                   const update = detail.command ? cleanProgress({ ...progress, text: `PowerShell · ${detail.command.split('\n')[0]}` }) : progress;
-                  onActivity({ ...activityItem, state: 'running', detail: { ...detail, progress: update } });
+                  onActivity({ ...activityItem, ...(update?.logoId && { logoId: update.logoId }), state: 'running', detail: { ...detail, progress: update } });
                 }));
               } catch (err) {
                 const msg = String(err?.message || err);
@@ -1635,6 +1638,7 @@ class ToolHarness {
           kind: 'connector',
           name: useTag.id,
           icon: CONNECTOR_ICONS[useTag.id] || 'attach',
+          logoId: activityLogo(useTag.id),
           detail: { input: stepQuery.slice(0, 200) },
         };
         onActivity?.({ ...stepItem, state: 'running' });
@@ -1642,7 +1646,7 @@ class ToolHarness {
         untrusted = true;
         calledAnyTool = true;
         const execRes = await executeTool(qTool, { id: useTag.id, query: stepQuery }, signal, onActivity && ((progress) => {
-          onActivity({ ...stepItem, state: 'running', detail: { ...stepItem.detail, progress } });
+          onActivity({ ...stepItem, ...(progress.logoId && { logoId: progress.logoId }), state: 'running', detail: { ...stepItem.detail, progress } });
         })).catch((e) => ({
           ok: false,
           output: `Ошибка ${useTag.id}: ${e.message}`,

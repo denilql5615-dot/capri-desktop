@@ -21,4 +21,11 @@ async function duringActivity(publish, name, work) {
   }
 }
 
-module.exports = { activityPhase, duringActivity };
+function publishContextActivity(publish, kind, ids) {
+  if (!publish) return;
+  for (const id of ids || []) {
+    publish({ id: `${kind}-${id}`, kind, name: id, icon: kind === 'skill' ? 'sparkle' : 'attach', state: 'done' });
+  }
+}
+
+module.exports = { activityPhase, duringActivity, publishContextActivity };

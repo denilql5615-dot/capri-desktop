@@ -50,7 +50,7 @@
 .agent-activity__step[tabindex] { cursor: pointer; }
 .agent-activity__step .agent-activity__status { font-size: 12px; }
 .agent-activity__logo { display: inline-flex; width: 16px; height: 16px; margin-top: 2px; }
-.agent-activity__logo svg { width: 100%; height: 100%; }
+.agent-activity__logo svg, .agent-activity__logo img { width: 100%; height: 100%; }
 
 .agent-activity__detail {
   grid-column: 2 / -1;

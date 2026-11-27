@@ -8,6 +8,7 @@ const { execFile } = require('node:child_process');
 const { estimateTokens } = require('./context-stats');
 const { activityPhase } = require('./activity-phase');
 const { safeText } = require('./activity-journal');
+const { activityLogo } = require('./activity-logos');
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const HEALTH_TTL_MS = 30 * 1000;
@@ -2228,7 +2229,7 @@ class ConnectorsEngine {
         } catch {}
 
         try {
-          progress?.({ phase: 'search', text: `PubMed · ищу «${term}»` });
+          progress?.({ phase: 'search', text: `PubMed · ищу «${term}»`, logoId: activityLogo('pubmed') });
           const pmSearchRes = await this.fetchImpl(
             `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=3&term=${encodeURIComponent(term)}`,
             { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
@@ -2722,9 +2723,10 @@ class ConnectorsEngine {
         if (!def) return null;
         const stepId = `connector-ctx-${def.id}`;
         const stepIcon = ICON_BY_CONNECTOR[def.id] || 'attach';
+        const logoId = activityLogo(def.id);
         let last = -Infinity;
         let finished = false;
-        const progress = ({ text }) => {
+        const progress = ({ text, logoId: phaseLogo }) => {
           if (!onActivity || finished || performance.now() - last < 500) return;
           last = performance.now();
           try { onActivity({
@@ -2732,6 +2734,7 @@ class ConnectorsEngine {
             kind: 'connector',
             name: def.id,
             icon: stepIcon,
+            logoId: phaseLogo || logoId,
             label: safeText(text, 120),
             detail: { input: safeText(queryInput, 200) },
             state: 'running',
@@ -2758,6 +2761,7 @@ class ConnectorsEngine {
               kind: 'connector',
               name: def.id,
               icon: stepIcon,
+              logoId,
               label: safeText(`${def.name} · ${out.activitySummary || 'ответ получен'}`, 120),
               detail: { input: queryInput.slice(0, 200) },
               state: 'done',
@@ -2772,6 +2776,7 @@ class ConnectorsEngine {
               kind: 'connector',
               name: def.id,
               icon: stepIcon,
+              logoId,
               label: def.name,
               detail: { input: queryInput.slice(0, 200) },
               error: err?.message || 'ошибка',

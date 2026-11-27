@@ -18,7 +18,7 @@ const MAX_ENTRIES = 160;
 const MAX_TURNS = 400;
 const MAX_AGE_MS = 30 * 24 * 3600e3;
 const LIVE_MS = 15 * 60e3;
-const KINDS = new Set(['turn', 'phase', 'thinking', 'message', 'command', 'tool', 'file', 'skill', 'connector', 'service', 'search', 'worker']);
+const KINDS = new Set(['turn', 'phase', 'thinking', 'message', 'command', 'tool', 'file', 'skill', 'plugin', 'connector', 'service', 'search', 'worker']);
 const STATES = new Set(['running', 'awaiting', 'done', 'failed', 'stopped']);
 
 const SECRET_PATTERNS = [
@@ -43,14 +43,16 @@ function safeText(value, max = 600, { tail = false } = {}) {
 }
 
 const name = (value) => (typeof value === 'string' && /^[\p{L}\p{N} ._:/@()+-]{1,80}$/u.test(value) ? value : undefined);
+const logoId = (value) => typeof value === 'string' && /^[a-z0-9_]{1,48}$/.test(value) ? value : undefined;
 
 function cleanProgress(progress) {
   const phase = name(progress?.phase);
   const text = safeText(progress?.text, 240).replace(/\s+/g, ' ');
   if (!phase || !text) return null;
   const { current, total } = progress;
+  const logo = logoId(progress.logoId);
   const counted = Number.isSafeInteger(current) && Number.isSafeInteger(total) && total > 0 && current >= 0 && current <= total;
-  return { phase, text, ...(counted && { current, total }) };
+  return { phase, text, ...(counted && { current, total }), ...(logo && { logoId: logo }) };
 }
 
 /** One event as it is kept: only known fields, everything cut and cleaned. */
@@ -66,6 +68,7 @@ function clean(event, { isolated }) {
     const v = name(event[key]);
     if (v) out[key] = v;
   }
+  if (logoId(event.logoId)) out.logoId = event.logoId;
   const label = safeText(event.label, 120);
   if (label) out.label = label;
   if (Array.isArray(event.files)) {

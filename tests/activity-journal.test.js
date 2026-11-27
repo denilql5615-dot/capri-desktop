@@ -6,8 +6,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ActivityJournal, safeText } = require('../src/main/activity-journal');
+const { publishContextActivity } = require('../src/main/activity-phase');
 
 const ID = 'turn-0123456789';
+
+test('the feed records actual plugin and skill activation as separate rows', () => {
+  const journal = new ActivityJournal();
+  const publish = (event) => journal.add(ID, event.id, event);
+  publishContextActivity(publish, 'plugin', ['hookify']);
+  publishContextActivity(publish, 'skill', ['ponytail']);
+  publishContextActivity(publish, 'plugin', ['hookify']);
+  assert.deepEqual(journal.read(ID).entries.map(({ kind, name, icon }) => [kind, name, icon]), [
+    ['plugin', 'hookify', 'attach'], ['skill', 'ponytail', 'sparkle'],
+  ]);
+});
 
 test('the journal upserts by key and a reconnect reads only what changed since its version', () => {
   const j = new ActivityJournal();

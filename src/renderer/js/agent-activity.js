@@ -12,7 +12,7 @@ const phases = {
   attachments: 'Разбираю вложения', generation: 'Пишу ответ', responseReady: 'Проверяю готовность ответа',
 };
 const tools = { Read: 'Прочитано', Grep: 'Поиск по файлам', Glob: 'Поиск файлов', WebSearch: 'Google Search', WebFetch: 'Чтение страницы', TodoWrite: 'План задачи' };
-const KINDS = new Set(['thinking', 'message', 'command', 'tool', 'file', 'skill', 'connector', 'search', 'worker']);
+const KINDS = new Set(['thinking', 'message', 'command', 'tool', 'file', 'skill', 'plugin', 'connector', 'search', 'worker']);
 const states = { running: 'Думаю…', awaiting: 'Ждёт подтверждения', done: 'Готово', failed: 'Ошибка', stopped: 'Остановлено' };
 const STORE = 'altai.activity.v1';
 
@@ -31,6 +31,7 @@ export function stepLabel(step) {
     case 'command': return `Выполнено ${first(step.detail?.command) || step.name || 'команда'}`;
     case 'file': return `Изменено ${(step.files || []).join(', ')}`;
     case 'skill': return `Навык: ${step.name}`;
+    case 'plugin': return `Подключён плагин ${step.name}`;
     case 'connector': return `Коннектор: ${step.name}`;
     case 'search': return [tools[step.name] || step.name, step.detail?.input].filter(Boolean).join(' · ');
     case 'tool': return step.files?.length ? `${tools[step.name] || step.name} ${step.files.join(', ')}` : tools[step.name] || `Инструмент: ${step.name}`;
@@ -82,7 +83,12 @@ function render(turn) {
     if (!turn.expanded) item.style && (item.style.opacity = String([1, 0.62, 0.38][shown.length - 1 - index] ?? 0.38));
     const logo = el('span', 'agent-activity__logo');
     const svg = logoFor(step);
-    if (svg) logo.innerHTML = svg;
+    if (/^[a-z0-9_]{1,48}$/.test(step.logoId || '')) {
+      const img = el('img', '');
+      img.src = new URL(`../assets/logos/${step.logoId}.svg`, import.meta.url).href;
+      img.alt = '';
+      logo.append(img);
+    } else if (svg) logo.innerHTML = svg;
     const caption = el('span', 'agent-activity__caption', stepLabel(step));
     const pending = step.state === 'running' || step.state === 'awaiting';
     const state = el('span', 'agent-activity__status',

@@ -827,7 +827,7 @@ class PcToolsEngine {
       }
 
       const wavPath = path.join(workDir, 'normalized-16k.wav');
-      progress?.({ phase: 'audio', text: 'FFmpeg · подготавливаю аудио для распознавания' });
+      progress?.({ phase: 'audio', text: 'FFmpeg · подготавливаю аудио для распознавания', logoId: 'ffmpeg' });
       await this.execFileImpl(
         this.paths.ffmpegBin,
         ['-y', '-i', mediaFile, '-ar', '16000', '-ac', '1', wavPath],
@@ -839,7 +839,7 @@ class PcToolsEngine {
       form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'audio.wav');
       form.append('response_format', 'json');
 
-      progress?.({ phase: 'transcribe', text: 'Whisper · распознаю речь' });
+      progress?.({ phase: 'transcribe', text: 'Whisper · распознаю речь', logoId: 'openai' });
       const res = await this.fetchImpl(`${safeWhisperBase}/v1/audio/transcriptions`, {
         method: 'POST',
         body: form,
