@@ -868,6 +868,41 @@ test('FreshRSS falls back to read-only SSH + docker exec php PDO when HTTP :8082
 });
 
 
+test('FreshRSS supports feed selection and search query over HTTP UI', async () => {
+  const env = makeFixtureEnv();
+  const urls = [];
+  const sampleHtml = `
+    <html><body>
+      <a href="./?get=f_6">Хабр — Искусственный интеллект</a>
+      <a href="./?get=f_12">BleepingComputer</a>
+      <ul class="horizontal-list flux_header" data-website-name="BleepingComputer">
+        <li class="item titleAuthorSummaryDate">
+          <a target="_blank" href="https://bleepingcomputer.com/news/1" class="item-element title">Zero-day flaw patched</a>
+        </li>
+      </ul>
+    </body></html>`;
+  const engine = new ConnectorsEngine({
+    userDataDir: env.userDataDir,
+    getConfig: () => ({ freshrssUrl: 'http://192.168.0.107:8082' }),
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, text: async () => sampleHtml };
+    },
+  });
+  try {
+    const def = engine.findDefinition('freshrss');
+    const out = await engine.executeReadOnlyQuery(def, 'BleepingComputer уязвимости');
+    assert.equal(out.fenced, true);
+    assert.equal(urls.length, 2);
+    assert.equal(urls[0], 'http://192.168.0.107:8082/i/');
+    assert.ok(urls[1].includes('get=f_12'));
+    assert.ok(urls[1].includes('search='));
+    assert.match(out.text, /\[BleepingComputer\] Zero-day flaw patched \(https:\/\/bleepingcomputer\.com\/news\/1\)/);
+  } finally {
+    fs.rmSync(env.base, { recursive: true, force: true });
+  }
+});
+
 test('huggingface and science-search strip noisy Russian words and resolveTurnContext emits icon', async () => {
   const { ICON_BY_CONNECTOR, CONNECTOR_IDS } = require('../src/main/connectors-engine');
   for (const id of CONNECTOR_IDS) {

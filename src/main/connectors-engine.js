@@ -2465,26 +2465,153 @@ class ConnectorsEngine {
 
       case 'freshrss': {
         const base = String(cfg.freshrssUrl || 'http://192.168.0.107:8082').replace(/\/+$/, '');
+        const decodeHtml = (s) => String(s || '')
+          .replace(/&amp;/gi, '&')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
+          .replace(/&quot;/gi, '"')
+          .replace(/&#0*39;|&apos;/gi, "'")
+          .replace(/&nbsp;|\u00a0/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const parseFeeds = (html) => {
+          const seen = new Map();
+          const feedRe = /href="[^"]*get=f_(\d+)[^"]*"[^>]*>([\s\S]{1,300}?)<\/a>/gi;
+          let m;
+          while ((m = feedRe.exec(html)) !== null) {
+            const id = m[1];
+            const name = decodeHtml(m[2]);
+            if (id && name && !seen.has(id)) seen.set(id, { id, name });
+          }
+          return [...seen.values()];
+        };
+        const parseItems = (html, limit = 15) => {
+          const items = [];
+          const seenTitles = new Set();
+          const ulRe = /<ul[^>]*\bflux_header\b([^>]*)>([\s\S]*?)<\/ul>/gi;
+          let um;
+          while ((um = ulRe.exec(html)) !== null && items.length < limit) {
+            const attrs = um[1] || '';
+            const body = um[2] || '';
+            const siteMatch = attrs.match(/data-website-name="([^"]+)"/i) || body.match(/<span[^>]*class="[^"]*websiteName[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+            const titleLinkMatch = body.match(/<a[^>]*\bhref="([^"]+)"[^>]*\bclass="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]{3,320}?)<\/a>/i)
+              || body.match(/<a[^>]*\bclass="[^"]*\btitle\b[^"]*"[^>]*\bhref="([^"]+)"[^>]*>([\s\S]{3,320}?)<\/a>/i);
+            if (!titleLinkMatch) continue;
+            const link = decodeHtml(titleLinkMatch[1]).replace(/\s+/g, '');
+            const title = decodeHtml(titleLinkMatch[2]);
+            if (!title || seenTitles.has(title)) continue;
+            seenTitles.add(title);
+            items.push({ feed: siteMatch ? decodeHtml(siteMatch[1]) : 'RSS', title, link });
+          }
+          if (items.length > 0) return items;
+          const legacyRe = /class="[^"]*(?:item_title|flux_header)[^"]*"[^>]*>([\s\S]{3,160}?)<\/a>/gi;
+          let lm;
+          while ((lm = legacyRe.exec(html)) !== null && items.length < limit) {
+            const title = decodeHtml(lm[1]);
+            if (title && !seenTitles.has(title)) {
+              seenTitles.add(title);
+              items.push({ feed: '', title, link: '' });
+            }
+          }
+          return items;
+        };
+        const stopWords = new Set([
+          'покажи', 'найди', 'поищи', 'глянь', 'прочитай', 'проверь', 'дай', 'выведи', 'список',
+          'новость', 'новости', 'новостей', 'статья', 'статьи', 'статей', 'лента', 'ленты', 'ленту', 'ленте',
+          'подписка', 'подписки', 'подписках', 'фид', 'фида', 'фиды', 'рсс', 'rss', 'freshrss',
+          'свежие', 'последние', 'актуальные', 'главные', 'нового', 'новые', 'там', 'что', 'какие', 'есть',
+          'из', 'в', 'во', 'на', 'по', 'про', 'о', 'об', 'за', 'от', 'для', 'с', 'и',
+        ]);
+        const planQuery = (rawQuery, feeds = []) => {
+          const clean = String(rawQuery || '').replace(/[«»"'`?!.,:;()[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+          const rawTokens = clean ? clean.split(' ').filter(Boolean) : [];
+          const tokens = rawTokens.filter((t) => !stopWords.has(t.toLowerCase()));
+          const lowerQ = tokens.join(' ').toLowerCase();
+          let bestFeed = null;
+          let bestScore = 0;
+          let matchedTokens = new Set();
+          if (tokens.length > 0 && feeds.length > 0) {
+            for (const f of feeds) {
+              const fTokens = f.name.toLowerCase().replace(/[—–\-().,/]/g, ' ').split(/\s+/).filter((w) => w.length >= 3);
+              let score = 0;
+              const hits = new Set();
+              for (const qt of tokens) {
+                const ql = qt.toLowerCase();
+                if (ql.length < 3) continue;
+                for (const ft of fTokens) {
+                  if (ft === ql || (ql.length >= 4 && (ft.startsWith(ql) || ql.startsWith(ft)))) {
+                    score += ql.length >= 5 ? 3 : 2;
+                    hits.add(ql);
+                    break;
+                  }
+                }
+              }
+              if (f.name.toLowerCase() === lowerQ) score += 10;
+              if (score > bestScore) {
+                bestScore = score;
+                bestFeed = f;
+                matchedTokens = hits;
+              }
+            }
+          }
+          if (bestScore < 2) {
+            bestFeed = null;
+            matchedTokens = new Set();
+          }
+          const searchTokens = tokens.filter((t) => !matchedTokens.has(t.toLowerCase()));
+          return { feed: bestFeed, searchTerm: searchTokens.join(' ').trim() };
+        };
+
         let httpStatus = 0;
         let httpErr = '';
+        let rootFeeds = [];
         try {
           const res = await this.fetchImpl(`${base}/i/`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
           httpStatus = res.status;
           if (res.ok) {
-            const html = await res.text();
-            const titles = [];
-            const re = /class="[^"]*(?:item_title|flux_header)[^"]*"[^>]*>([\s\S]{3,160}?)<\/a>/gi;
-            let m;
-            while ((m = re.exec(html)) !== null && titles.length < 15) {
-              const clean = m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-              if (clean && !titles.includes(clean)) titles.push(clean);
-            }
-            if (titles.length > 0) {
-              return {
-                fenced: true,
-                activitySummary: `получено статей: ${titles.length}`,
-                text: `FreshRSS (${base}), заголовки:\n${titles.map((t) => `- ${t}`).join('\n')}`,
-              };
+            const rootHtml = await res.text();
+            const isLoginHtml = /action="[^"]*c=auth&(?:amp;)?a=login"/i.test(rootHtml);
+            if (!isLoginHtml) {
+              rootFeeds = parseFeeds(rootHtml);
+              const plan = planQuery(q, rootFeeds);
+              let targetHtml = rootHtml;
+              if (plan.feed || plan.searchTerm) {
+                const params = new URLSearchParams({ a: 'normal' });
+                if (plan.feed) params.set('get', `f_${plan.feed.id}`);
+                if (plan.searchTerm) params.set('search', plan.searchTerm);
+                progress?.({
+                  phase: 'search',
+                  text: `FreshRSS · ${plan.feed ? `${plan.feed.name} · ` : ''}${plan.searchTerm ? `ищу «${plan.searchTerm}»` : 'читаю ленту'}`,
+                });
+                const fRes = await this.fetchImpl(`${base}/i/?${params.toString()}`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+                httpStatus = fRes.status;
+                if (fRes.ok) targetHtml = await fRes.text();
+              }
+              const items = parseItems(targetHtml, 15);
+              if (items.length > 0) {
+                const lines = items.map((it) => {
+                  if (it.feed && it.link) return `- [${it.feed}] ${it.title} (${it.link})`;
+                  if (it.feed) return `- [${it.feed}] ${it.title}`;
+                  return `- ${it.title}`;
+                });
+                const scope = [
+                  plan.feed ? `лента «${plan.feed.name}»` : '',
+                  plan.searchTerm ? `поиск «${plan.searchTerm}»` : '',
+                ].filter(Boolean).join(', ') || 'свежие заголовки';
+                return {
+                  fenced: true,
+                  activitySummary: `получено статей: ${items.length}`,
+                  text: `FreshRSS (${base}, ${scope}):\n${lines.join('\n')}`,
+                };
+              }
+              if (plan.feed || plan.searchTerm) {
+                return {
+                  fenced: true,
+                  activitySummary: 'статей не найдено: 0',
+                  text: `FreshRSS (${base}): по запросу${plan.feed ? ` в ленте «${plan.feed.name}»` : ''}${plan.searchTerm ? ` «${plan.searchTerm}»` : ''} статей не найдено.`,
+                };
+              }
             }
           }
         } catch (err) {
@@ -2497,7 +2624,17 @@ class ConnectorsEngine {
         if (hasCustomExec || fs.existsSync(keyPath)) {
           try {
             progress?.({ phase: 'read', text: 'FreshRSS · читаю последние статьи из контейнера на Lenovo .107' });
-            const phpCode = '$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $rows = $db->query("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ORDER BY e.date DESC LIMIT 15")->fetchAll(PDO::FETCH_ASSOC); echo json_encode($rows, JSON_UNESCAPED_UNICODE);';
+            const sqlPlan = planQuery(q, rootFeeds);
+            const whereParts = [];
+            const sqlParams = [];
+            if (sqlPlan.searchTerm) {
+              whereParts.push('(e.title LIKE ? OR f.name LIKE ?)');
+              sqlParams.push(`%${sqlPlan.searchTerm}%`, `%${sqlPlan.searchTerm}%`);
+            }
+            const whereSql = whereParts.length ? `WHERE ${whereParts.join(' AND ')} ` : '';
+            const phpCode = sqlParams.length
+              ? `$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $stmt = $db->prepare("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ${whereSql}ORDER BY e.date DESC LIMIT 15"); $stmt->execute(json_decode(base64_decode("${Buffer.from(JSON.stringify(sqlParams), 'utf8').toString('base64')}"), true)); echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC), JSON_UNESCAPED_UNICODE);`
+              : '$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $rows = $db->query("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ORDER BY e.date DESC LIMIT 15")->fetchAll(PDO::FETCH_ASSOC); echo json_encode($rows, JSON_UNESCAPED_UNICODE);';
             const b64 = Buffer.from(phpCode, 'utf8').toString('base64');
             const remoteCmd = `docker exec capri-stack-freshrss-1 php -r 'eval(base64_decode("${b64}"));'`;
             const sshArgs = [
