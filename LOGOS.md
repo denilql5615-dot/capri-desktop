@@ -4,8 +4,11 @@
 
 | Идентификатор | Источник | Лицензия |
 |---|---|---|
+| `agentdesktop` | [Репозиторий проекта](https://github.com/vercel-labs/agent-desktop/blob/HEAD/apps/docs/public/desktop/favicon.ico) | [Apache-2.0](https://github.com/vercel-labs/agent-desktop/blob/HEAD/LICENSE) |
+| `ahmia` | [Репозиторий проекта](https://github.com/ahmia/ahmia-site/blob/HEAD/ahmia/static/images/favicon.ico) | [BSD-3-Clause](https://github.com/ahmia/ahmia-site/blob/HEAD/LICENSE) |
 | `amnezia` | [Репозиторий проекта](https://github.com/amnezia-vpn/amnezia-client/blob/HEAD/client/images/AmneziaVPN_Full_logo.svg) | [CC-BY-SA-4.0](https://github.com/amnezia-vpn/amnezia-client/blob/HEAD/client/images/AmneziaVPN_Full_logo.svg.license) |
 | `android` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/android.svg) | CC0-1.0 |
+| `aperisolve` | [Репозиторий проекта](https://github.com/Zeecka/AperiSolve/blob/HEAD/aperisolve/static/img/logo.svg) | [MIT](https://github.com/Zeecka/AperiSolve/blob/HEAD/LICENSE) |
 | `arxiv` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/arxiv.svg) | CC0-1.0 |
 | `blender` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/blender.svg) | CC0-1.0 |
 | `calibreweb` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/calibreweb.svg) | CC0-1.0 |
@@ -17,6 +20,7 @@
 | `dozzle` | [Репозиторий проекта](https://github.com/amir20/dozzle/blob/HEAD/assets/logo.svg) | [MIT](https://github.com/amir20/dozzle/blob/HEAD/LICENSE) |
 | `ffmpeg` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/ffmpeg.svg) | CC0-1.0 |
 | `filebrowser` | [Репозиторий проекта](https://github.com/filebrowser/filebrowser/blob/HEAD/frontend/public/img/logo.svg) | [Apache-2.0](https://github.com/filebrowser/filebrowser/blob/HEAD/LICENSE) |
+| `findmydevice` | [Репозиторий проекта](https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/app/src/main/res/drawable/fmd_logo.xml) | [GPL-3.0-only](https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/LICENSE) |
 | `firefox` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/firefox.svg) | CC0-1.0 |
 | `fossify` | [Репозиторий проекта](https://github.com/FossifyOrg/Phone/blob/HEAD/app/src/main/res/drawable/ic_launcher_foreground.xml) | [GPL-3.0](https://github.com/FossifyOrg/Phone/blob/HEAD/LICENSE) |
 | `freetube` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/freetube.svg) | CC0-1.0 |
@@ -31,6 +35,7 @@
 | `googlegemini` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/googlegemini.svg) | CC0-1.0 |
 | `googlesheets` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/googlesheets.svg) | CC0-1.0 |
 | `googleslides` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/googleslides.svg) | CC0-1.0 |
+| `healthconnect` | [Репозиторий проекта](https://github.com/android/health-samples/blob/HEAD/health-connect/HealthConnectSample/app/src/main/res/drawable/ic_health_connect_logo.xml) | [Apache-2.0](https://github.com/android/health-samples/blob/HEAD/LICENSE) |
 | `homeassistant` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/homeassistant.svg) | CC0-1.0 |
 | `homebox` | [Репозиторий проекта](https://github.com/sysadminsmedia/homebox/blob/HEAD/frontend/public/favicon.svg) | [AGPL-3.0](https://github.com/sysadminsmedia/homebox/blob/HEAD/LICENSE) |
 | `huggingface` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/12.4.0/icons/huggingface.svg) | CC0-1.0 |
@@ -73,3 +78,4 @@
 | `uptimekuma` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/uptimekuma.svg) | CC0-1.0 |
 | `wger` | [Репозиторий проекта](https://github.com/wger-project/wger/blob/HEAD/wger/core/static/images/logos/logo.png) | [AGPL-3.0-or-later](https://wger.readthedocs.io/) |
 | `youtube` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/youtube.svg) | CC0-1.0 |
+| `ytdlp` | [Репозиторий проекта](https://github.com/yt-dlp/yt-dlp/blob/HEAD/devscripts/logo.ico) | [Unlicense](https://github.com/yt-dlp/yt-dlp/blob/HEAD/LICENSE) |

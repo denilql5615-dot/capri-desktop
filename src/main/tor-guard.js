@@ -325,7 +325,7 @@ function createAgentWeb({
       try {
         const opts = viaTor ? torOpts(cfg) : browserOpts(cfg);
         const provider = node === 'dark' ? 'Ahmia' : opts?.searchUrl?.includes('/search?') ? 'SearXNG' : 'DuckDuckGo';
-        progress?.({ phase: 'search', text: `${provider} · ищу «${q}»` });
+        progress?.({ phase: 'search', text: `${provider} · ищу «${q}»`, ...(node === 'dark' ? { logoId: 'ahmia' } : {}) });
         s = await browser.openSession(opts);
         const found = await s.search(q, { engine: node === 'dark' ? 'ahmia' : undefined });
         const results = found.map((r) => ({ ...r, url: web.usable(r.url) })).filter((r) => r.url);

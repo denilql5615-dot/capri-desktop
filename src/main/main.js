@@ -420,6 +420,7 @@ let demoWin = null;
 const chatsFile = () => path.join(app.getPath('userData'), 'chats.json');
 let chatsWin = null;
 let agentSessions;
+const pendingChatActivities = new Map();
 function sendActivity(channel, payload) {
   if (chatsWin && !chatsWin.isDestroyed()) chatsWin.webContents.send(channel, payload);
 }
@@ -427,18 +428,34 @@ function sendActivity(channel, payload) {
 function chatActivity(id, signal, { transient = false } = {}) {
   const runId = randomUUID();
   let started = false;
-  const send = (event) => sendActivity('chats:activity', { id, runId, event });
+  let finished = false;
+  const isTransient = Boolean(transient || torState.isQuarantined());
+  const send = (event) => {
+    if (id && event?.background === true && !isTransient && !torState.isQuarantined()) {
+      let byStep = pendingChatActivities.get(id);
+      if (!byStep) {
+        byStep = new Map();
+        pendingChatActivities.set(id, byStep);
+      }
+      const stepKey = `${runId}:${event.id || event.name || 'bg'}`;
+      byStep.set(stepKey, { id, runId, event: { ...event, transient: false } });
+    }
+    sendActivity('chats:activity', { id, runId, event });
+  };
   return {
     publish: id ? (event) => {
-      if (signal.aborted) return;
+      const isBg = event?.background === true;
+      if (!isBg && (finished || signal.aborted)) return;
       if (!started) {
+        if (signal.aborted) return;
         started = true;
-        send({ kind: 'turn', state: 'running' });
+        send({ kind: 'turn', state: 'running', transient: isTransient });
       }
       send(event);
     } : undefined,
     finish(state) {
-      if (started) send({ kind: 'turn', state: signal.aborted ? 'stopped' : state, transient: transient || torState.isQuarantined() });
+      finished = true;
+      if (started) send({ kind: 'turn', state: signal.aborted ? 'stopped' : state, transient: isTransient || torState.isQuarantined() });
     },
   };
 }
@@ -3463,6 +3480,25 @@ const loraTrainerDeps = {
   list: () => loraTrainer.list(),
   status: () => loraTrainer.status(),
   stop: () => loraTrainer.stop(),
+  watch: (slug, onUpdate) => {
+    const cleanSlug = require('./lora-trainer').slugOf(slug);
+    if (!cleanSlug || typeof onUpdate !== 'function') return () => {};
+    const onProgress = (st) => {
+      if (st?.slug === cleanSlug) onUpdate({ kind: 'progress', ...st });
+    };
+    const cleanup = () => {
+      loraTrainer.removeListener('job-progress', onProgress);
+      loraTrainer.removeListener('job-done', onDone);
+    };
+    const onDone = (res) => {
+      if (res?.slug !== cleanSlug) return;
+      cleanup();
+      onUpdate({ kind: 'done', ...res });
+    };
+    loraTrainer.on('job-progress', onProgress);
+    loraTrainer.on('job-done', onDone);
+    return cleanup;
+  },
   train: async ({ name, drawer, subject, outfit, kind, images = [], paths = '' }) => {
     const bufs = images.map((b64) => Buffer.from(String(b64 || '').replace(/^data:[^,]*,/, ''), 'base64')).filter((b) => b.length);
     const meta = loraTrainer.prepare({ name, drawer, subject, outfit, kind, images: bufs, paths, drawers: comfyDrawers.DRAWERS });
@@ -3475,9 +3511,14 @@ const loraTrainerDeps = {
         messages: [{ role: 'user', content: ollama.visionPrompt(LORA_CAPTION_PROMPT), images: [buf.toString('base64')] }],
         numPredict: 120,
       }, () => {}, AbortSignal.timeout(120000)),
-      onDone: ({ ok, slug, error }) => {
-        console.log(`[capri] LoRA ${slug}: ${ok ? 'ready' : `failed: ${error}`}`);
-        try { new (require('electron').Notification)({ title: ok ? `LoRA ${slug} готова` : `LoRA ${slug}: обучение упало`, body: ok ? 'Можно рисовать с ней.' : String(error || '').slice(-200) }).show(); } catch {}
+      onDone: ({ ok, stopped, slug, error }) => {
+        console.log(`[capri] LoRA ${slug}: ${ok ? 'ready' : (stopped ? 'stopped' : `failed: ${error}`)}`);
+        try {
+          new (require('electron').Notification)({
+            title: ok ? `LoRA ${slug} готова` : (stopped ? `LoRA ${slug}: обучение остановлено` : `LoRA ${slug}: обучение упало`),
+            body: ok ? 'Можно рисовать с ней.' : (stopped ? 'Обучение прервано по запросу.' : String(error || '').slice(-200)),
+          }).show();
+        } catch {}
       },
     });
   },
@@ -4359,10 +4400,11 @@ async function harnessWebSearch(query, { read = 0, node = 'main', journal = true
   try {
     const dark = tor.wantsDark(query);
     const engine = dark ? 'Ahmia через Tor' : 'DuckDuckGo через Tor';
-    progress?.({ phase: 'search', text: `${engine} · ищу «${query}»` });
+    progress?.({ phase: 'search', text: `${engine} · ищу «${query}»`, ...(dark ? { logoId: 'ahmia' } : {}) });
     const res = await torIsolator.runJob({ mode: 'search', query, node: dark ? 'dark' : 'tor', read: Math.min(read, 5), limit: 8 });
     return {
       node: 'tor',
+      provider: dark ? 'Ahmia' : 'DuckDuckGo',
       engines: [engine],
       results: (res.results || []).map((r) => ({ title: r.title, url: r.url_defanged, snippet: r.snippet })),
       pages: (res.pages || []).map(isoPage),
@@ -4388,7 +4430,7 @@ async function harnessWebRead(url, { node = 'main' } = {}) {
   }
 }
 async function harnessWebResearch(args = {}, { node = 'main', journal = true, progress } = {}) {
-  const onProgress = progress && ((text) => progress({ phase: 'research', text }));
+  const onProgress = progress && ((text, logoId) => progress({ phase: 'research', text, ...(logoId && { logoId }) }));
   if (node === 'tor') {
     const cfg = torJobAllowed();
     const isoNode = tor.wantsDark([args.question, ...(args.queries || [])].join(' ')) ? 'dark' : 'tor';
@@ -4397,7 +4439,7 @@ async function harnessWebResearch(args = {}, { node = 'main', journal = true, pr
       const res = await webResearchLib.research({ ...args, node: 'tor' }, {
         onProgress,
         isolatorSearch: async ({ query, read, limit }) => {
-          onProgress?.(`${isoNode === 'dark' ? 'Ahmia' : 'DuckDuckGo'} через Tor · ищу «${query}»`);
+          onProgress?.(`${isoNode === 'dark' ? 'Ahmia' : 'DuckDuckGo'} через Tor · ищу «${query}»`, isoNode === 'dark' ? 'ahmia' : undefined);
           const r = await torIsolator.runJob({ mode: 'search', query, node: isoNode, read, limit });
           return { results: (r.results || []).map((x) => ({ title: x.title, url: x.url_defanged, snippet: x.snippet })), pages: (r.pages || []).map(isoPage) };
         },
@@ -5788,6 +5830,17 @@ function registerIpc() {
       }
     }
     return { ids: sessions.import(agent, transcripts), errors, limited: filePaths.length > 500 || totalBytes > 128 * 1024 * 1024 };
+  });
+  ipcMain.handle('chats:activity-pending', (_e, chatId) => {
+    if (!chatId || torState.isQuarantined()) return [];
+    const byStep = pendingChatActivities.get(String(chatId));
+    if (!byStep) return [];
+    const items = [...byStep.values()];
+    for (const [k, item] of byStep) {
+      if (item.event?.state && item.event.state !== 'running' && item.event.state !== 'awaiting') byStep.delete(k);
+    }
+    if (!byStep.size) pendingChatActivities.delete(String(chatId));
+    return items;
   });
   ipcMain.on('chats:open', () => openChats());
   ipcMain.handle('chats:open-link', (event, value) => {

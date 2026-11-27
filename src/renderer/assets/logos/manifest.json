@@ -434,5 +434,47 @@
     "license": "MIT",
     "licenseSource": "https://github.com/yjid/kensaku/blob/HEAD/LICENSE",
     "format": "raster"
+  },
+  "agentdesktop": {
+    "source": "https://github.com/vercel-labs/agent-desktop/blob/HEAD/apps/docs/public/desktop/favicon.ico",
+    "blob": "718d6fea4835ec2d246af9800eddb7ffb276240c",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/vercel-labs/agent-desktop/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "ahmia": {
+    "source": "https://github.com/ahmia/ahmia-site/blob/HEAD/ahmia/static/images/favicon.ico",
+    "blob": "f340bfbf31dab0018f05188461218282ea6f0cd1",
+    "license": "BSD-3-Clause",
+    "licenseSource": "https://github.com/ahmia/ahmia-site/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "aperisolve": {
+    "source": "https://github.com/Zeecka/AperiSolve/blob/HEAD/aperisolve/static/img/logo.svg",
+    "blob": "b7e56892ce89c0b06c9a54d912294d0102d8d4fd",
+    "license": "MIT",
+    "licenseSource": "https://github.com/Zeecka/AperiSolve/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "findmydevice": {
+    "source": "https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/app/src/main/res/drawable/fmd_logo.xml",
+    "blob": "cbc78ecaf0bdedbc1cca956ace6fc18bfa5f4671",
+    "license": "GPL-3.0-only",
+    "licenseSource": "https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "healthconnect": {
+    "source": "https://github.com/android/health-samples/blob/HEAD/health-connect/HealthConnectSample/app/src/main/res/drawable/ic_health_connect_logo.xml",
+    "blob": "1f49d9a9450f2bc5375d5ca35a860f7fd87366a5",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/android/health-samples/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "ytdlp": {
+    "source": "https://github.com/yt-dlp/yt-dlp/blob/HEAD/devscripts/logo.ico",
+    "blob": "5503a435013bf83565852b5ac908b7566a2b9502",
+    "license": "Unlicense",
+    "licenseSource": "https://github.com/yt-dlp/yt-dlp/blob/HEAD/LICENSE",
+    "format": "raster"
   }
 }

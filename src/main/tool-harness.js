@@ -726,9 +726,10 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         const found = await webSearch(args.query, { read: 2, node: webNode, journal: ctx.journal !== false, progress });
         const results = (found?.results || []).slice(0, 6);
         const engine = found?.provider || (webNode === 'tor' ? 'Tor' : 'Веб-поиск');
+        const darkLogo = found?.provider === 'Ahmia' ? activityLogo('ahmia') : undefined;
         const engines = (found?.engines || []).filter((name) => name.toLowerCase() !== engine.toLowerCase()).join(', ');
         const activityLabel = `${engine} · найдено ${found?.results?.length || 0}${engines ? ` · ${engines}` : ''}`;
-        if (!results.length) return { ok: true, activityLabel, output: 'Поиск ничего не нашёл. Переформулируй запрос и поищи ещё раз.' };
+        if (!results.length) return { ok: true, activityLabel, ...(darkLogo && { logoId: darkLogo }), output: 'Поиск ничего не нашёл. Переформулируй запрос и поищи ещё раз.' };
         const rows = results.map((r, i) => `${i + 1}. ${r.title || r.url}\n   ${r.url}${r.snippet ? `\n   ${String(r.snippet).slice(0, 220)}` : ''}`);
         const pages = (found?.pages || []).filter((p) => p?.text && !p.blocked).slice(0, 2)
           .map((p) => `--- Текст страницы: ${p.title || ''} (${p.url})\n${String(p.text).slice(0, 1400)}`);
@@ -738,7 +739,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           ...pages,
           'Ответь полностью сейчас и в конце дай список источников (URL).',
         ].join('\n');
-        return { ok: true, activityLabel, output, links: results.map((r) => ({ url: r.url, title: r.title || r.url })) };
+        return { ok: true, activityLabel, ...(darkLogo && { logoId: darkLogo }), output, links: results.map((r) => ({ url: r.url, title: r.title || r.url })) };
       },
     });
   }
@@ -943,7 +944,40 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         try {
           progress?.({ phase: 'dataset', text: `OneTrainer · готовлю датасет для ${args.name || 'LoRA'}` });
           const res = await t.train({ name: args.name, drawer: args.drawer || 'art', subject: args.subject || '', outfit: args.outfit || '', kind: args.kind || 'character', images: nums.map((n) => all[n - 1]), paths: args.paths || '' });
-          return { ok: true, activityLabel: `OneTrainer · ${res.slug} · ${res.captioning ? 'подписывает кадры' : 'запуск обучения'} в фоне · ${res.images} кадров, ${res.epochs} эпох`, output: `Обучение LoRA ${res.slug} запущено: ${res.images} картинок, ${res.epochs} эпох, примерно ${res.etaMin} мин. Слово-триггер: ${res.slug}. Пока идёт обучение, картинки не рисуются. Когда закончит — рисуй через comfy_generate lora="${res.slug}".` };
+          const initText = `OneTrainer · ${res.slug} · ${res.captioning ? `подписываю кадры 0 из ${res.images}` : `обучение в фоне (эпоха 0 из ${res.epochs})`}`;
+          const watchBackground = typeof t.watch === 'function' ? (emit) => t.watch(res.slug, (u) => {
+            if (u.kind === 'progress') {
+              const stepText = u.stopping
+                ? 'останавливаю обучение'
+                : u.phase === 'captioning'
+                  ? `подписываю кадры ${u.captioned ?? 0} из ${u.toCaption ?? res.images}`
+                  : `эпоха ${u.epoch ?? 0} из ${u.epochs ?? res.epochs}${u.etaMin != null ? ` · осталось ~${u.etaMin} мин` : ''}`;
+              emit({
+                state: 'running',
+                label: `OneTrainer · ${res.slug} · ${stepText}`,
+                progress: { phase: u.phase || 'training', text: `OneTrainer · ${res.slug} · ${stepText}` },
+              });
+            } else if (u.kind === 'done') {
+              emit({
+                state: u.ok ? 'done' : (u.stopped ? 'stopped' : 'failed'),
+                label: u.ok
+                  ? `OneTrainer · ${res.slug} · готова`
+                  : (u.stopped ? `OneTrainer · ${res.slug} · остановлено` : `OneTrainer · ${res.slug} · ошибка`),
+                output: u.ok
+                  ? `LoRA ${res.slug} обучена (${u.file || 'готова'}).`
+                  : (u.stopped ? `Обучение LoRA ${res.slug} остановлено.` : String(u.error || 'Ошибка обучения')),
+                ...(u.ok || u.stopped ? {} : { error: u.error || 'Ошибка обучения' }),
+              });
+            }
+          }) : undefined;
+          return {
+            ok: true,
+            background: Boolean(watchBackground),
+            activityLabel: `OneTrainer · ${res.slug} · ${res.captioning ? 'подписывает кадры' : 'запуск обучения'} в фоне · ${res.images} кадров, ${res.epochs} эпох`,
+            ...(watchBackground && { progress: { phase: res.captioning ? 'captioning' : 'training', text: initText } }),
+            ...(watchBackground && { watchBackground }),
+            output: `Обучение LoRA ${res.slug} запущено: ${res.images} картинок, ${res.epochs} эпох, примерно ${res.etaMin} мин. Слово-триггер: ${res.slug}. Пока идёт обучение, картинки не рисуются. Когда закончит — рисуй через comfy_generate lora="${res.slug}".`,
+          };
         } catch (err) {
           return { ok: false, output: `Не запустила обучение: ${err.message}`, error: err.message };
         }
@@ -1325,8 +1359,27 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         if (res?.queued && res.actionId && typeof phoneControlEngine.waitForActionResult === 'function') {
           execCtx.progress?.({ phase: 'wait', text: `${app} · жду результат с телефона` });
           const result = await phoneControlEngine.waitForActionResult(res.actionId, execCtx.signal);
-          if (result) return { ok: result.ok, activityLabel: `${app} · ${result.message}`, output: result.message,
+          if (result) return { ok: result.ok, activityLabel: `${app} · ${result.message}`, output: result.output || result.message,
+            ...(Number.isInteger(result.exitCode) && { exitCode: result.exitCode }),
             ...(result.ok ? {} : { error: result.message }) };
+          if (!execCtx.signal?.aborted && typeof phoneControlEngine.onActionResult === 'function') {
+            return {
+              ok: true,
+              background: true,
+              activityLabel: `${app} · жду результат с телефона`,
+              progress: { phase: 'wait', text: `${app} · жду результат с телефона` },
+              watchBackground: (emit) => phoneControlEngine.onActionResult(res.actionId, (late) => {
+                emit({
+                  state: late.ok ? 'done' : 'failed',
+                  label: `${app} · ${late.message}`,
+                  output: late.output || late.message,
+                  ...(Number.isInteger(late.exitCode) && { exitCode: late.exitCode }),
+                  ...(late.ok ? {} : { error: late.message }),
+                });
+              }),
+              output: res?.message || `Команда "${args.action}" для ${app} передана на телефон, ожидаю позднего подтверждения.`,
+            };
+          }
         }
         return {
           ok: Boolean(res?.ok),
@@ -1574,15 +1627,18 @@ class ToolHarness {
             }
             if (!blockedByGate) {
               if (showCommand) detail = { ...detail, command: safeText(String(coerced.args.command), 300) };
+              let lastProgressLogoId = null;
               try {
                 execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
                   const update = detail.command ? cleanProgress({ ...progress, text: `PowerShell · ${detail.command.split('\n')[0]}` }) : progress;
+                  if (update?.logoId) lastProgressLogoId = update.logoId;
                   onActivity({ ...activityItem, ...(update?.logoId && { logoId: update.logoId }), state: 'running', detail: { ...detail, progress: update } });
                 }));
               } catch (err) {
                 const msg = String(err?.message || err);
                 execRes = { ok: false, output: `Ошибка выполнения ${fnName}: ${msg}`, error: msg };
               }
+              if (lastProgressLogoId && !execRes?.logoId) execRes = { ...execRes, logoId: lastProgressLogoId };
               // Only a call that brought something back can carry someone else's text into the turn.
               if (execRes?.ok && (!TRUSTED_OUTPUT_TOOLS.has(fnName) || (fnName === 'terminal_run' && readsNetwork(coerced.args?.command)))) {
                 untrusted = true;
@@ -1594,22 +1650,48 @@ class ToolHarness {
           if (process.argv.includes('--dev')) console.log(`[harness] ${fnName} ok=${Boolean(execRes?.ok)}${execRes?.error ? ` error=${String(execRes.error).slice(0, 120)}` : ''}`);
           const finalConnId = execRes?.connectorId || stepConnId;
           const finalIcon = execRes?.icon || stepIcon;
+          const finalLogoId = execRes?.logoId || activityLogo(finalConnId, { tool: fnName, args: coerced.args }) || activityItem.logoId;
           const label = fnName === 'terminal_run' && Number.isInteger(execRes?.exitCode)
             ? `PowerShell · код выхода ${execRes.exitCode}`
             : safeText(execRes?.activityLabel, 120);
+          const isBg = Boolean(execRes?.ok && execRes?.background && typeof execRes?.watchBackground === 'function');
+          const bgInitialDetail = {
+            ...detail,
+            ...(Number.isInteger(execRes?.exitCode) && { exitCode: execRes.exitCode }),
+            ...(isBg && execRes?.progress && { progress: cleanProgress(execRes.progress) }),
+            ...((fnName !== 'terminal_run' || detail.command) && execRes?.output && { output: safeText(String(execRes.output), 1500) }),
+          };
           onActivity?.({
             ...activityItem,
             name: finalConnId,
             icon: finalIcon,
+            ...(finalLogoId && { logoId: finalLogoId }),
             ...(label && { label }),
-            state: execRes.ok ? 'done' : 'failed',
-            detail: {
-              ...detail,
-              ...(Number.isInteger(execRes?.exitCode) && { exitCode: execRes.exitCode }),
-              ...((fnName !== 'terminal_run' || detail.command) && execRes?.output && { output: safeText(String(execRes.output), 1500) }),
-            },
+            ...(isBg && { background: true }),
+            state: isBg ? 'running' : (execRes.ok ? 'done' : 'failed'),
+            detail: bgInitialDetail,
             ...(execRes.ok ? {} : { error: execRes.error || 'failed' }),
           });
+          if (isBg && onActivity) {
+            execRes.watchBackground((update) => {
+              onActivity({
+                ...activityItem,
+                name: finalConnId,
+                icon: finalIcon,
+                ...(finalLogoId && { logoId: finalLogoId }),
+                background: true,
+                state: update.state,
+                ...(update.label && { label: safeText(update.label, 120) }),
+                detail: {
+                  ...detail,
+                  ...(Number.isInteger(update.exitCode) && { exitCode: update.exitCode }),
+                  ...(update.state === 'running' && update.progress && { progress: cleanProgress(update.progress) }),
+                  ...((update.output || execRes?.output) && { output: safeText(String(update.output || execRes.output), 1500) }),
+                },
+                ...(update.error ? { error: safeText(String(update.error), 300) } : {}),
+              });
+            });
+          }
           if (execRes.ok && finalConnId && !usedConnectors.includes(finalConnId)) {
             usedConnectors.push(finalConnId);
           }
@@ -1633,27 +1715,33 @@ class ToolHarness {
       if (useTag && byName.has('connector_query')) {
         onStreamReset?.();
         const stepQuery = useTag.query || fallbackQuery;
+        const resolvedUseId = this.deps.connectorsEngine?.resolveConnectorAlias?.(useTag.id) || useTag.id;
         const stepItem = {
           id: `tool-use-${useTag.id}-${step}`,
           kind: 'connector',
-          name: useTag.id,
-          icon: CONNECTOR_ICONS[useTag.id] || 'attach',
-          logoId: activityLogo(useTag.id),
+          name: resolvedUseId,
+          icon: CONNECTOR_ICONS[resolvedUseId] || CONNECTOR_ICONS[useTag.id] || 'attach',
+          logoId: activityLogo(useTag.id) || activityLogo(resolvedUseId),
           detail: { input: stepQuery.slice(0, 200) },
         };
         onActivity?.({ ...stepItem, state: 'running' });
         const qTool = byName.get('connector_query');
         untrusted = true;
         calledAnyTool = true;
+        let lastProgressLogoId = null;
         const execRes = await executeTool(qTool, { id: useTag.id, query: stepQuery }, signal, onActivity && ((progress) => {
+          if (progress?.logoId) lastProgressLogoId = progress.logoId;
           onActivity({ ...stepItem, ...(progress.logoId && { logoId: progress.logoId }), state: 'running', detail: { ...stepItem.detail, progress } });
         })).catch((e) => ({
           ok: false,
           output: `Ошибка ${useTag.id}: ${e.message}`,
           error: e.message,
         }));
+        const finalLogoId = execRes.logoId || lastProgressLogoId || activityLogo(execRes.connectorId) || stepItem.logoId;
         onActivity?.({
           ...stepItem,
+          ...(execRes.connectorId && { name: execRes.connectorId }),
+          ...(finalLogoId && { logoId: finalLogoId }),
           state: execRes.ok ? 'done' : 'failed',
           ...(execRes.activityLabel && { label: safeText(execRes.activityLabel, 120) }),
           ...(execRes.ok ? {} : { error: execRes.error }),

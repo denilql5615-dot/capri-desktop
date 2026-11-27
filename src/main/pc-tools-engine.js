@@ -810,7 +810,7 @@ class PcToolsEngine {
       let cleanUrl = '';
       if (sourceIsUrl) {
         cleanUrl = validateHttpUrl(rawSource);
-        progress?.({ phase: 'download', text: `yt-dlp · загружаю аудио с ${new URL(cleanUrl).hostname}` });
+        progress?.({ phase: 'download', text: `yt-dlp · загружаю аудио с ${new URL(cleanUrl).hostname}`, logoId: 'ytdlp' });
         const outTemplate = path.join(workDir, 'download.%(ext)s');
         await this.execFileImpl(
           this.paths.ytDlpBin,
