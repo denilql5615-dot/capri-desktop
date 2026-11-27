@@ -4819,8 +4819,9 @@ function registerIpc() {
     const abort = new AbortController();
     chats.set(id, abort);
     const contextHasTor = messagesHaveTor(messages);
-    const activity = chatActivity(showActivity === true && !contextHasTor && !torState.isQuarantined()
-      ? chatLog.read(chatsFile()).current : null, abort.signal);
+    const activity = chatActivity(showActivity === true ? chatLog.read(chatsFile()).current : null, abort.signal, {
+      transient: contextHasTor || torState.isQuarantined(),
+    });
     let activityState = 'done';
     const turnId = randomUUID();
     const turnStartedAt = Date.now();

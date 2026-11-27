@@ -632,6 +632,18 @@ test('a Lenovo bridge probe reports the selected service and actual availability
   assert.equal((await isolated.execute({ action: 'probe', toolId: 'bridge-homebox' })).ok, false);
 });
 
+test('a phone tool uses the actual Android acknowledgement for the same queued action', async () => {
+  const { PhoneControlEngine } = require('../src/main/phone-control-engine');
+  const phoneControlEngine = new PhoneControlEngine();
+  const tool = buildToolRegistry({ phoneControlEngine }).find(({ name }) => name === 'phone_action');
+  const pending = tool.execute({ action: 'open', moduleId: 'phone-maps' });
+  const [action] = phoneControlEngine.drainPendingActions();
+  phoneControlEngine.reportActionResult({ actionId: action.id, ok: false, message: 'Не удалось открыть Organic Maps' });
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.match(result.activityLabel, /Organic Maps.*Не удалось открыть/);
+});
+
 test('ToolHarness: a made-up markdown image is removed when the real picture is attached', async () => {
   const harness = new ToolHarness({
     comfyDraw: async () => ({ ok: true, path: null, image: 'pic.png', prompt: 'cat', negative: '', seed: 1, width: 832, height: 1216, steps: 30, cfg: 6.5 }),

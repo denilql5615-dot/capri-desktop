@@ -1287,7 +1287,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'phone-control',
       icon: 'phone',
       label: 'Телефон',
-      description: 'Read Xiaomi phone status/health or queue an action (phone-health, phone-shizuku, phone-maps, phone-wger, phone-fmd, phone-termux, phone-fossify).',
+      description: `Read Xiaomi phone status/health or request an action. Modules: ${PHONE_MODULES_CATALOG.map(({ id, name }) => `${id} (${name})`).join(', ')}.`,
       parameters: {
         type: 'object',
         properties: {
@@ -1320,6 +1320,12 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           } else {
             return { ok: false, output: 'Пользователь отменил действие на телефоне.', error: 'Cancelled' };
           }
+        }
+        if (res?.queued && res.actionId && typeof phoneControlEngine.waitForActionResult === 'function') {
+          execCtx.progress?.({ phase: 'wait', text: `${app} · жду результат с телефона` });
+          const result = await phoneControlEngine.waitForActionResult(res.actionId, execCtx.signal);
+          if (result) return { ok: result.ok, activityLabel: `${app} · ${result.message}`, output: result.message,
+            ...(result.ok ? {} : { error: result.message }) };
         }
         return {
           ok: Boolean(res?.ok),

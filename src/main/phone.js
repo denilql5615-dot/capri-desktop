@@ -437,6 +437,7 @@ class PhoneBridge {
     this.researchResults = new Map();
     // the feed in the reply (2.9 part 3): kept apart from the model's context, read by GET /activity
     this.journal = deps.activityJournal || new ActivityJournal();
+    this.liveActivity = new ActivityJournal();
     this.queue = Promise.resolve();
     this.chatRequests = new Map();
     this._fallbackSlash = null;
@@ -1586,7 +1587,13 @@ class PhoneBridge {
         // the feed of one turn; `since`: the last version the phone has (a reconnect asks only the rest)
         const id = url.searchParams.get('id') || '';
         if (!RESEARCH_ID.test(id)) return this.send(res, 400, { error: 'Неверный идентификатор хода.' });
-        const feed = this.journal.read(id, url.searchParams.get('since') || 0);
+        const since = url.searchParams.get('since') || 0;
+        const live = url.searchParams.get('live') === '1' && this.liveActivity.read(id, since);
+        if (live) {
+          res.setHeader('Cache-Control', 'no-store');
+          return this.send(res, 200, { ...live, transient: true });
+        }
+        const feed = this.journal.read(id, since);
         return this.send(res, 200, feed || { id, version: 0, done: false, state: 'missing', entries: [] });
       }
       if (req.method === 'GET' && url.pathname === '/deep-research/activity') {
@@ -1921,11 +1928,32 @@ class PhoneBridge {
         }
         const signal = entry?.abort.signal;
         const activityRunId = requestId || (typeof body.activityId === 'string' && RESEARCH_ID.test(body.activityId) ? body.activityId : null);
+        const privateActivity = isolated || Boolean(this.d.externalBlocked?.(flags.text));
         if (activityRunId) {
-          // an isolated or Tor-touching turn keeps phases only, in memory (activity-journal.js)
-          this.journal.begin(activityRunId, { isolated: isolated || Boolean(this.d.externalBlocked?.(flags.text)) });
-          flags.onActivity = (event) => this.journal.add(activityRunId, `local:${event.id || event.name}`, { agent: 'altair', group: 'local', ...event });
+          this.journal.begin(activityRunId, { isolated: privateActivity });
+          if (privateActivity) this.liveActivity.begin(activityRunId);
+          const privateKeys = privateActivity ? new Map() : null;
+          flags.onActivity = (event) => {
+            let key = `local:${event.id || event.name}`;
+            if (privateKeys) {
+              if (!privateKeys.has(key)) privateKeys.set(key, `local:${privateKeys.size + 1}`);
+              key = privateKeys.get(key);
+            }
+            const info = { agent: 'altair', group: 'local', ...event };
+            this.journal.add(activityRunId, key, info);
+            if (privateActivity) this.liveActivity.add(activityRunId, key, info);
+          };
         }
+        const finishActivity = (state) => {
+          this.journal.finish(activityRunId, state);
+          if (privateActivity) {
+            this.liveActivity.finish(activityRunId, state);
+            const live = this.liveActivity.turns.get(activityRunId);
+            setTimeout(() => {
+              if (this.liveActivity.turns.get(activityRunId) === live) this.liveActivity.turns.delete(activityRunId);
+            }, 30_000).unref(); // The phone does one last feed read after the reply.
+          }
+        };
         const turn = this.queue.then(() => {
           signal?.throwIfAborted();
           if (entry) entry.state = 'running';
@@ -1939,7 +1967,7 @@ class PhoneBridge {
           response = turn.catch(() => ({ reply: 'Не удалось завершить запрос.', brain: 'error', pose: '' })).then((result) => {
             const stopped = signal.aborted;
             entry.state = stopped ? 'stopped' : result.brain === 'error' ? 'error' : 'complete';
-            this.journal.finish(requestId, stopped ? 'stopped' : result.brain === 'error' ? 'failed' : 'done');
+            finishActivity(stopped ? 'stopped' : result.brain === 'error' ? 'failed' : 'done');
             entry.abort = null;
             this.expireChatRequest(requestId, entry, ttl);
             return stopped ? CHAT_STOPPED : result;
@@ -1947,10 +1975,10 @@ class PhoneBridge {
           entry.result = response;
         } else if (activityRunId) {
           response = turn.then((result) => {
-            this.journal.finish(activityRunId, result.brain === 'error' ? 'failed' : 'done');
+            finishActivity(result.brain === 'error' ? 'failed' : 'done');
             return result;
           }, (err) => {
-            this.journal.finish(activityRunId, 'failed');
+            finishActivity('failed');
             throw err;
           });
         }

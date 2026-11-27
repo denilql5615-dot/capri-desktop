@@ -110,6 +110,36 @@ test('the reply feed: local phases and a cloud turn reach GET /activity by their
   }
 });
 
+test('an isolated reply exposes details to the live feed only and keeps legacy clients redacted', async () => {
+  const id = randomUUID();
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_messages, _signal, { onActivity }) => {
+      onActivity({ id: 'tool-private', kind: 'tool', name: 'comfyui', state: 'done', label: 'Деталь приватной генерации' });
+      return { text: 'готово', brain: 'e4b' };
+    },
+  });
+  const url = `http://127.0.0.1:${await bridge.start(0, '127.0.0.1')}`;
+  const headers = { 'x-capri-token': 'k' };
+  try {
+    await fetch(`${url}/chat`, { method: 'POST', headers, body: JSON.stringify({ mode: 'nsfw', text: 'привет', requestId: id }) });
+    const legacy = await fetch(`${url}/activity?id=${id}`, { headers }).then((r) => r.json());
+    assert.ok(legacy.entries.length);
+    assert.ok(legacy.entries.every((event) => !event.label && !event.detail));
+    assert.ok(legacy.entries.every((event) => !event.key.includes('tool-private')));
+    const response = await fetch(`${url}/activity?id=${id}&live=1`, { headers });
+    const live = await response.json();
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(live.transient, true);
+    assert.ok(live.entries.some((event) => event.label === 'Деталь приватной генерации'));
+    const denied = await fetch(`${url}/activity?id=${id}&live=1`);
+    assert.notEqual(denied.status, 200);
+  } finally {
+    bridge.stop();
+  }
+});
+
 test('mobile chat carries model and isolated context, and retries one PC turn', async () => {
   const calls = [];
   const logged = [];
