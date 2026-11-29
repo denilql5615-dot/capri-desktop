@@ -12,6 +12,7 @@ class Element {
     this.textContent = '';
     this.innerHTML = '';
     this.style = {};
+    this.dataset = {};
   }
   append(...nodes) {
     for (const n of nodes) this.children.push(n);
@@ -129,4 +130,67 @@ test('renderArtifacts renders image via <img>, video, doc/slides buttons, and no
 
   assert.equal(linksRow.children[1].tagName, 'span');
   assert.ok(linksRow.children[1].className.includes('is-onion'));
+});
+
+test('renderArtifacts attaches save, copy, reveal, and confirm-delete buttons on media cards', async (t) => {
+  const { renderArtifacts } = await import('../src/renderer/js/artifact-cards.js');
+  global.document = { createElement: (tag) => new Element(tag) };
+  t.after(() => { delete global.document; });
+
+  const saved = [];
+  const copied = [];
+  const revealed = [];
+  const removed = [];
+  const host = {
+    artifacts: {
+      src: async (id) => `capri://files/${id}`,
+      open: () => {},
+      save: (id) => saved.push(id),
+      copy: async (id) => { copied.push(id); return true; },
+      reveal: (id) => revealed.push(id),
+      remove: async (id) => { removed.push(id); return { ok: true }; },
+    },
+  };
+
+  const container = new Element('div');
+  const wrap = renderArtifacts(container, [{ id: 'img1', kind: 'image', name: 'pic.png', size: 512 }], [], { host });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const card = wrap.children[0].children[0];
+  card.remove = () => {};
+  const actionBtns = card.children[1].children;
+  assert.deepEqual(actionBtns.map((b) => b.textContent), ['Сохранить', 'Копировать', 'В папке', 'Удалить']);
+  actionBtns[0].click();
+  await actionBtns[1].click();
+  actionBtns[2].click();
+  assert.deepEqual(saved, ['img1']);
+  assert.deepEqual(copied, ['img1']);
+  assert.deepEqual(revealed, ['img1']);
+
+  await actionBtns[3].click();
+  assert.equal(actionBtns[3].textContent, 'Точно удалить?');
+  assert.deepEqual(removed, []);
+  await actionBtns[3].click();
+  assert.deepEqual(removed, ['img1']);
+});
+
+test('splitMediaSegments groups inline [[file:id|name]] batches with interleaved captions and keeps leftovers', async () => {
+  const { splitMediaSegments } = await import('../src/renderer/js/artifact-cards.js');
+  const arts = [
+    { id: 'f1', kind: 'image', name: 'one.jpg' },
+    { id: 'f2', kind: 'image', name: 'two.jpg' },
+    { id: 'f3', kind: 'image', name: 'three.jpg' },
+    { id: 'f4', kind: 'video', name: 'extra.mp4' },
+  ];
+  const text = 'Первый пост:\n[[file:f1|one.jpg]] [[file:f2|two.jpg]]\nИ ещё одна фотка ко второму посту:\n[[file:f3|three.jpg]]\nИтого всё.';
+  const { segments, remainingArtifacts } = splitMediaSegments(text, arts);
+  assert.equal(segments.length, 5);
+  assert.deepEqual(segments[0], { type: 'text', text: 'Первый пост:' });
+  assert.equal(segments[1].type, 'media');
+  assert.deepEqual(segments[1].items.map((a) => a.id), ['f1', 'f2']);
+  assert.deepEqual(segments[2], { type: 'text', text: 'И ещё одна фотка ко второму посту:' });
+  assert.equal(segments[3].type, 'media');
+  assert.deepEqual(segments[3].items.map((a) => a.id), ['f3']);
+  assert.deepEqual(segments[4], { type: 'text', text: 'Итого всё.' });
+  assert.deepEqual(remainingArtifacts.map((a) => a.id), ['f4']);
 });

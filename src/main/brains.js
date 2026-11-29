@@ -126,7 +126,7 @@ class Brains {
       const restore = loaded.includes(this.fast);
       if (restore && !(await this.ollama.unload(this.fast))) throw new Error(VISION_BUSY);
       try {
-        return await this.ollama.chat({ model: VISION, messages, numCtx: 2048, numPredict }, () => {}, signal);
+        return await this.ollama.chat({ model: VISION, messages, numCtx: 4096, numPredict }, () => {}, signal);
       } finally {
         const released = await this.ollama.unload(VISION);
         if (restore && released) await this.ollama.warm(this.fast, -1);

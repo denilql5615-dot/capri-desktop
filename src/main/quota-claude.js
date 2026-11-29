@@ -6,6 +6,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { randomUUID } = require('crypto');
 const { promisify } = require('util');
+const { readClaudeCredentials, fetchClaudeOAuthUsage, hasClaudeCliAuth } = require('./claude-auth');
 
 const run = promisify(execFile);
 const PERIODS = new Map([['Current session', 300], ['Current week (all models)', 10080]]);
@@ -75,8 +76,16 @@ function trustedWorkDir(preferred) {
   } catch { return null; }
 }
 
-async function readClaudeUsage({ exe, workDir, preferred }) {
+async function readClaudeUsage({ exe, workDir, preferred, env = process.env, fetchImpl } = {}) {
+  const oauthToken = String(env?.CLAUDE_CODE_OAUTH_TOKEN || '').trim();
+  const creds = readClaudeCredentials();
+  const bearer = oauthToken || (!creds.isExpired ? creds.accessToken : '');
+  if (bearer) {
+    const direct = await fetchClaudeOAuthUsage(bearer, { fetchImpl });
+    if (direct.length) return direct;
+  }
   if (process.platform !== 'win32' || !exe) return [];
+  if (!hasClaudeCliAuth({ env })) return [];
   const cwd = trustedWorkDir(preferred);
   if (!cwd) return [];
   const nonce = randomUUID();
@@ -91,7 +100,7 @@ async function readClaudeUsage({ exe, workDir, preferred }) {
     const argumentList = args.map((arg) => quote(`"${arg}"`)).join(', ');
     await run(shell, ['-NoProfile', '-NonInteractive', '-Command',
       `Start-Process -FilePath ${quote(shell)} -ArgumentList @(${argumentList}) -WindowStyle Hidden -Wait`],
-    { windowsHide: true, timeout: 28000 });
+    { env, windowsHide: true, timeout: 28000 });
     const [id, ...data] = fs.readFileSync(out, 'utf8').trim().split(/\r?\n/);
     return id === nonce ? parseUsage(data.join('\n')) : [];
   } catch { return []; }

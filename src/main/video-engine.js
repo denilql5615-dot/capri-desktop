@@ -1,0 +1,547 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const DEFAULT_WHISPER_URL = 'http://127.0.0.1:8765';
+const DEFAULT_AUDIO_SCRIPT = path.resolve(__dirname, '..', '..', 'scripts', 'capri-audio-events.py');
+const DEFAULT_AUDIO_MODEL_DIR = 'D:\\Capri\\tools\\audio-events\\ast-audioset-onnx';
+const MEDIA_TIMEOUT_MS = 120000;
+const SHORT_CLIP_MAX_SEC = 180;
+const WIN_FONT = 'C:/Windows/Fonts/consola.ttf';
+
+function execFilePromise(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = String(stderr || stdout || err.message || 'exec failed').trim();
+        return reject(Object.assign(new Error(msg), { code: err.code, stdout, stderr }));
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+function findBin(preferred, fallbackName, wingetRel = null) {
+  if (preferred && fs.existsSync(preferred)) return preferred;
+  if (wingetRel && process.env.LOCALAPPDATA) {
+    const candidate = path.join(process.env.LOCALAPPDATA, wingetRel);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return fallbackName;
+}
+
+function defaultBins() {
+  return {
+    ffmpegBin: findBin('C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe', 'ffmpeg'),
+    ffprobeBin: findBin('C:\\ProgramData\\chocolatey\\bin\\ffprobe.exe', 'ffprobe'),
+    ytDlpBin: findBin('yt-dlp', 'yt-dlp', path.join('Microsoft', 'WinGet', 'Links', 'yt-dlp.exe')),
+    pythonBin: process.platform === 'win32' ? 'py' : 'python3',
+    audioScript: DEFAULT_AUDIO_SCRIPT,
+    audioModelDir: DEFAULT_AUDIO_MODEL_DIR,
+    whisperUrl: DEFAULT_WHISPER_URL,
+  };
+}
+
+function formatSec(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(rem)}` : `${pad(m)}:${pad(rem)}`;
+}
+
+/** Parse WebVTT / SRT subtitle content into compact deduplicated `[MM:SS] line` text. */
+function parseSubtitles(raw, { maxChars = 7500 } = {}) {
+  const lines = String(raw || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  let curTs = '';
+  const seen = new Set();
+  const tsRe = /^(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s+-->/;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line === 'WEBVTT' || /^\d+$/.test(line) || /^(?:Kind|Language):/i.test(line) || /^NOTE\b/i.test(line)) continue;
+    if (tsRe.test(line)) {
+      const m = line.match(/^(?:(\d{1,2}):)?(\d{2}):(\d{2})/);
+      if (m) {
+        const hh = m[1] ? Number(m[1]) : 0;
+        curTs = hh > 0 ? `${String(hh).padStart(2, '0')}:${m[2]}:${m[3]}` : `${m[2]}:${m[3]}`;
+      }
+      continue;
+    }
+    const clean = line
+      .replace(/<\d{2}:\d{2}:\d{2}[.,]\d{3}>/g, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(curTs ? `[${curTs}] ${clean}` : clean);
+  }
+  return out.join('\n').slice(0, maxChars);
+}
+
+function formatAudioEvents(events) {
+  if (!Array.isArray(events) || !events.length) return '';
+  return events.map((ev) => {
+    const labels = (ev.labels || []).map((l) => `${l.ru || l.tag} (${Math.round((l.score || 0) * 100)}%)`).join(', ');
+    return `[${formatSec(ev.startSec)}–${formatSec(ev.endSec)}] ${labels}`;
+  }).filter((l) => !l.endsWith('] ')).join('\n');
+}
+
+function drawtextFontFilter() {
+  if (process.platform !== 'win32') return '';
+  const fontEsc = WIN_FONT.replace(':', '\\:');
+  return fs.existsSync(WIN_FONT) ? `fontfile='${fontEsc}':` : '';
+}
+
+async function probeDuration(file, { ffprobeBin, execImpl = execFilePromise } = {}) {
+  try {
+    const { stdout } = await execImpl(ffprobeBin || 'ffprobe', [
+      '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file,
+    ], { timeout: 15000 });
+    const d = Number(String(stdout).trim());
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Combine an ordered list of frame image files into up to `maxSheets` 3x3 JPEG contact sheets (base64). */
+async function tilesFromFrames(framePaths, workDir, { ffmpegBin = 'ffmpeg', execImpl = execFilePromise, maxSheets = 2 } = {}) {
+  const valid = [].concat(framePaths || []).filter((p) => p && fs.existsSync(p));
+  if (!valid.length) return [];
+  const sheets = [];
+  for (let i = 0; i < valid.length && sheets.length < maxSheets; i += 9) {
+    const chunk = valid.slice(i, i + 9);
+    const cols = Math.min(3, chunk.length);
+    const rows = Math.ceil(chunk.length / 3);
+    const listFile = path.join(workDir, `sheet-${sheets.length}.txt`);
+    const outJpg = path.join(workDir, `sheet-${sheets.length}.jpg`);
+    // Repeat last frame if chunk < cols*rows so tile fills cleanly, or let tile handle missing padding cleanly
+    const inputs = [];
+    for (const f of chunk) inputs.push('-i', f);
+    const filterParts = [];
+    for (let k = 0; k < chunk.length; k += 1) {
+      filterParts.push(`[${k}:v]scale=426:240:force_original_aspect_ratio=decrease,pad=426:240:(ow-iw)/2:(oh-ih)/2:color=black[v${k}]`);
+    }
+    const concatRefs = chunk.map((_, k) => `[v${k}]`).join('');
+    filterParts.push(`${concatRefs}concat=n=${chunk.length}:v=1:a=0,tile=${cols}x${rows}:padding=4:margin=4:color=0x111111[out]`);
+    try {
+      await execImpl(ffmpegBin, [
+        '-y', '-v', 'error',
+        ...inputs,
+        '-filter_complex', filterParts.join(';'),
+        '-map', '[out]', '-frames:v', '1', '-q:v', '4', outJpg,
+      ], { timeout: 45000 });
+      if (fs.existsSync(outJpg)) sheets.push(fs.readFileSync(outJpg).toString('base64'));
+    } catch {
+      // Fallback: attach individual keyframes if complex filter fails
+      for (const f of chunk.slice(0, 3)) {
+        try { sheets.push(fs.readFileSync(f).toString('base64')); } catch {}
+      }
+    }
+    void listFile;
+  }
+  return sheets;
+}
+
+/**
+ * Extract 9 or 18 evenly-spaced frames with optional timestamp burn-in and pack them into 1-2 3x3 contact sheets.
+ */
+async function extractContactSheets(videoFile, workDir, opts = {}) {
+  const bins = { ...defaultBins(), ...opts };
+  const execImpl = opts.execImpl || execFilePromise;
+  const durationSec = Number.isFinite(opts.durationSec) ? opts.durationSec : await probeDuration(videoFile, { ffprobeBin: bins.ffprobeBin, execImpl });
+  const targetFrames = durationSec > 18 ? 18 : 9;
+  const maxSheets = Math.min(opts.maxSheets || 2, Math.ceil(targetFrames / 9));
+  const timestampsSec = [];
+  const frames = [];
+  const fontPrefix = drawtextFontFilter();
+
+  for (let i = 0; i < targetFrames; i += 1) {
+    const at = durationSec > 0.5
+      ? Math.max(0, Math.min(durationSec - 0.1, durationSec * (0.04 + 0.92 * (targetFrames === 1 ? 0.5 : i / (targetFrames - 1)))))
+      : i * 1.5;
+    const outFrame = path.join(workDir, `frame-${String(i).padStart(2, '0')}.jpg`);
+    const label = formatSec(at).replace(':', '\\:');
+    const drawFilter = fontPrefix
+      ? `scale=426:240:force_original_aspect_ratio=decrease,pad=426:240:(ow-iw)/2:(oh-ih)/2:color=black,drawtext=${fontPrefix}text='${label}':x=8:y=8:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=4`
+      : 'scale=426:240:force_original_aspect_ratio=decrease,pad=426:240:(ow-iw)/2:(oh-ih)/2:color=black';
+    let ok = false;
+    try {
+      await execImpl(bins.ffmpegBin, [
+        '-y', '-v', 'error', '-ss', at.toFixed(2), '-i', videoFile,
+        '-frames:v', '1', '-vf', drawFilter, '-q:v', '4', outFrame,
+      ], { timeout: 25000 });
+      ok = fs.existsSync(outFrame);
+    } catch {
+      if (fontPrefix) {
+        try {
+          await execImpl(bins.ffmpegBin, [
+            '-y', '-v', 'error', '-ss', at.toFixed(2), '-i', videoFile,
+            '-frames:v', '1', '-vf', 'scale=426:240:force_original_aspect_ratio=decrease,pad=426:240:(ow-iw)/2:(oh-ih)/2:color=black', '-q:v', '4', outFrame,
+          ], { timeout: 25000 });
+          ok = fs.existsSync(outFrame);
+        } catch {}
+      }
+    }
+    if (!ok) {
+      if (i > 0 && durationSec <= 0) break;
+      continue;
+    }
+    timestampsSec.push(Math.round(at * 10) / 10);
+    frames.push(outFrame);
+  }
+
+  const sheetsBase64 = await tilesFromFrames(frames, workDir, { ffmpegBin: bins.ffmpegBin, execImpl, maxSheets });
+  const sheetLabels = [];
+  for (let s = 0; s < sheetsBase64.length; s += 1) {
+    const slice = timestampsSec.slice(s * 9, (s + 1) * 9);
+    if (slice.length) sheetLabels.push(`Лист ${s + 1} (${slice.map(formatSec).join(', ')})`);
+  }
+  return { sheetsBase64, timestampsSec, durationSec, sheetLabels };
+}
+
+/**
+ * Analyze audio track: extract 16kHz mono WAV, transcribe via Whisper (unless `skipWhisper`),
+ * and tag music/SFX/laughter/groans via AudioSet ONNX (with ffmpeg silence fallback).
+ */
+async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
+  const bins = { ...defaultBins(), ...opts };
+  const execImpl = opts.execImpl || execFilePromise;
+  const fetchImpl = opts.fetchImpl || fetch;
+  const wavPath = path.join(workDir, 'audio-16k.wav');
+
+  try {
+    await execImpl(bins.ffmpegBin, [
+      '-y', '-v', 'error', '-i', mediaFile, '-ar', '16000', '-ac', '1', '-vn', wavPath,
+    ], { timeout: MEDIA_TIMEOUT_MS });
+  } catch {
+    return { hasAudio: false, transcript: '', audioEvents: [] };
+  }
+  if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 100) {
+    return { hasAudio: false, transcript: '', audioEvents: [] };
+  }
+
+  const runWhisper = async () => {
+    if (opts.skipWhisper) return '';
+    try {
+      const wavBuf = fs.readFileSync(wavPath);
+      const form = new FormData();
+      form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'audio.wav');
+      form.append('response_format', 'verbose_json');
+      const base = String(bins.whisperUrl || DEFAULT_WHISPER_URL).replace(/\/+$/, '');
+      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!res?.ok) return '';
+      const data = await res.json();
+      if (Array.isArray(data?.segments) && data.segments.length) {
+        return data.segments
+          .map((seg) => `[${formatSec(seg.start)}] ${String(seg.text || '').trim()}`)
+          .filter((l) => !l.endsWith('] '))
+          .join('\n')
+          .slice(0, 7500);
+      }
+      return String(data?.text || '').trim().slice(0, 7500);
+    } catch {
+      return '';
+    }
+  };
+
+  const runAudioEvents = async () => {
+    if (opts.skipAudioEvents) return [];
+    if (typeof opts.classifyAudio === 'function') {
+      const custom = await opts.classifyAudio(wavPath).catch(() => null);
+      if (Array.isArray(custom?.events)) return custom.events;
+    }
+    if (fs.existsSync(bins.audioScript) && fs.existsSync(path.join(bins.audioModelDir, 'model_quantized.onnx'))) {
+      try {
+        const { stdout } = await execImpl(bins.pythonBin, [
+          bins.audioScript, '--wav', wavPath, '--model-dir', bins.audioModelDir,
+        ], { timeout: 45000 });
+        const parsed = JSON.parse(stdout);
+        if (parsed?.ok && Array.isArray(parsed.events)) return parsed.events;
+      } catch {}
+    }
+    return [];
+  };
+
+  const [transcript, audioEvents] = await Promise.all([runWhisper(), runAudioEvents()]);
+  return { hasAudio: true, transcript, audioEvents };
+}
+
+/**
+ * Inspect a local video/audio file: produces 3x3 contact sheets with timestamps + Whisper transcript + AudioSet events.
+ */
+async function analyzeLocalMedia(filePath, opts = {}) {
+  if (!filePath || !fs.existsSync(filePath)) return { ok: false, error: 'Файл не найден.' };
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-vid-'));
+  try {
+    const isAudioOnly = Boolean(opts.audioOnly);
+    const [visual, audio] = await Promise.all([
+      isAudioOnly
+        ? Promise.resolve({ sheetsBase64: [], timestampsSec: [], durationSec: 0, sheetLabels: [] })
+        : extractContactSheets(filePath, workDir, opts),
+      analyzeMediaAudio(filePath, workDir, opts),
+    ]);
+    return {
+      ok: true,
+      durationSec: visual.durationSec || 0,
+      sheetsBase64: visual.sheetsBase64 || [],
+      sheetLabels: visual.sheetLabels || [],
+      timestampsSec: visual.timestampsSec || [],
+      hasAudio: audio.hasAudio,
+      transcript: audio.transcript || '',
+      audioEvents: audio.audioEvents || [],
+    };
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Watch a video or live stream by local path or URL (YouTube, Reels, X, 2ch, Twitch, m3u8).
+ * Subtitles come first when available (saving GPU), falling back to Whisper + AudioSet ONNX + contact sheets.
+ * If yt-dlp cannot extract a gated/JS player URL, invokes optional `browserCapture(url)` to sniff stream or screenshots.
+ */
+async function watchVideo({
+  source = '',
+  url = '',
+  liveSeconds = 20,
+  preferAudioEvents = true,
+  browserCapture = null,
+  progress = null,
+  ...deps
+} = {}) {
+  const target = String(url || source || '').trim();
+  if (!target) return { ok: false, error: 'Укажи URL ролика/стрима или путь к файлу.' };
+
+  if (!/^https?:\/\//i.test(target)) {
+    progress?.({ phase: 'media', text: `Разбираю локальное видео · ${path.basename(target)}` });
+    return analyzeLocalMedia(target, deps);
+  }
+
+  const bins = { ...defaultBins(), ...deps };
+  const execImpl = deps.execImpl || execFilePromise;
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-watch-'));
+  const secs = Math.max(10, Math.min(30, Math.trunc(Number(liveSeconds) || 20)));
+
+  try {
+    let meta = null;
+    let subtitleText = '';
+    const isDirectMedia = /\.(?:mp4|webm|mov|mkv|avi)(?:$|\?)/i.test(target);
+    const isHls = /\.m3u8(?:$|\?)/i.test(target);
+
+    if (!isDirectMedia && !isHls) {
+      progress?.({ phase: 'media', text: 'Проверяю метаданные и субтитры (yt-dlp)' });
+      try {
+        const subTpl = path.join(workDir, 'subs.%(ext)s');
+        const { stdout } = await execImpl(bins.ytDlpBin, [
+          '--no-playlist', '--skip-download', '--write-subs', '--write-auto-subs',
+          '--sub-langs', 'ru.*,ru,en.*,en', '--sub-format', 'vtt/srt',
+          '--dump-single-json', '-o', subTpl, '--', target,
+        ], { timeout: 30000 });
+        meta = JSON.parse(stdout);
+        const subFile = fs.readdirSync(workDir).find((f) => /\.(?:vtt|srt)$/i.test(f));
+        if (subFile) {
+          subtitleText = parseSubtitles(fs.readFileSync(path.join(workDir, subFile), 'utf8'));
+        }
+      } catch { /* fallback below: direct ffmpeg/yt-dlp or browserCapture */ }
+    }
+
+    const isLive = Boolean(meta?.is_live || isHls || /(?:twitch\.tv|kick\.com|\/live\b)/i.test(target));
+    const videoFile = path.join(workDir, 'clip.mp4');
+    let downloadedOk = false;
+
+    if (isLive) {
+      progress?.({ phase: 'media', text: `Стрим · снимаю свежий срез ${secs} сек` });
+      let streamUrl = isHls ? target : '';
+      if (!streamUrl) {
+        try {
+          const { stdout } = await execImpl(bins.ytDlpBin, [
+            '--no-playlist', '-g', '-f', 'best[height<=480]/best', '--', target,
+          ], { timeout: 25000 });
+          streamUrl = String(stdout).split(/\r?\n/).find((l) => /^https?:\/\//i.test(l.trim()))?.trim() || '';
+        } catch {}
+      }
+      if (streamUrl) {
+        try {
+          await execImpl(bins.ffmpegBin, [
+            '-y', '-v', 'error', '-t', String(secs), '-i', streamUrl,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', videoFile,
+          ], { timeout: 60000 });
+          downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
+        } catch {
+          try {
+            await execImpl(bins.ffmpegBin, [
+              '-y', '-v', 'error', '-t', String(secs), '-i', streamUrl, '-c', 'copy', videoFile,
+            ], { timeout: 60000 });
+            downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
+          } catch {}
+        }
+      }
+    } else {
+      progress?.({ phase: 'media', text: 'Забираю лёгкий видеопоток (<=480p) для кадров и звука' });
+      const dlArgs = [
+        '--no-playlist', '--max-filesize', '120M',
+        '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best',
+        '--merge-output-format', 'mp4',
+      ];
+      if (Number(meta?.duration || 0) > SHORT_CLIP_MAX_SEC) {
+        dlArgs.push('--download-sections', `*0-${SHORT_CLIP_MAX_SEC}`);
+      }
+      dlArgs.push('-o', videoFile, '--', target);
+      try {
+        await execImpl(bins.ytDlpBin, dlArgs, { timeout: MEDIA_TIMEOUT_MS });
+        downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
+      } catch {
+        // Direct fallback via ffmpeg for raw mp4/webm links
+        if (isDirectMedia) {
+          try {
+            await execImpl(bins.ffmpegBin, ['-y', '-v', 'error', '-t', String(SHORT_CLIP_MAX_SEC), '-i', target, '-c', 'copy', videoFile], { timeout: 60000 });
+            downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
+          } catch {}
+        }
+      }
+    }
+
+    // Fallback: open / click Play inside Camoufox to capture hidden stream URL or player screenshots
+    if (!downloadedOk && typeof browserCapture === 'function') {
+      progress?.({ phase: 'media', text: 'Пробую перехватить встроенный плеер в браузере' });
+      const cap = await browserCapture(target).catch(() => null);
+      if (cap?.streamUrl) {
+        const capLive = /\.m3u8/i.test(cap.streamUrl);
+        try {
+          await execImpl(bins.ffmpegBin, [
+            '-y', '-v', 'error', '-t', String(capLive ? secs : SHORT_CLIP_MAX_SEC),
+            '-i', cap.streamUrl, '-c', 'copy', videoFile,
+          ], { timeout: 60000 });
+          downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
+        } catch {}
+      }
+      if (!downloadedOk && Array.isArray(cap?.framePaths) && cap.framePaths.length) {
+        try {
+          const sheetsBase64 = await tilesFromFrames(cap.framePaths, workDir, { ffmpegBin: bins.ffmpegBin, execImpl, maxSheets: 1 });
+          return {
+            ok: true,
+            source: 'browser-capture',
+            title: cap.title || meta?.title || target,
+            url: cap.url || target,
+            isLive,
+            sheetsBase64,
+            sheetLabels: [`Снимки встроенного плеера (${cap.framePaths.length} кадров)`],
+            transcript: subtitleText,
+            audioEvents: [],
+            note: 'Плеер снят серией кадров прямо из вкладки браузера (без прямой аудиодорожки).',
+          };
+        } finally {
+          if (cap.frameDir) fs.rmSync(cap.frameDir, { recursive: true, force: true });
+        }
+      }
+    }
+
+    if (!downloadedOk && subtitleText) {
+      return {
+        ok: true,
+        source: 'subtitles-only',
+        title: meta?.title || target,
+        uploader: meta?.uploader || meta?.channel || '',
+        durationSec: meta?.duration || 0,
+        url: target,
+        isLive,
+        sheetsBase64: [],
+        sheetLabels: [],
+        transcript: subtitleText,
+        audioEvents: [],
+      };
+    }
+
+    if (!downloadedOk) {
+      return { ok: false, error: 'Не удалось извлечь видеопоток или кадры (возможно DRM, закрытый доступ или проверка «не робот»).' };
+    }
+
+    progress?.({ phase: 'media', text: 'Нарезаю контакт-лист кадров и анализирую звук (Whisper + AudioSet)' });
+    const skipWhisper = Boolean(subtitleText);
+    const skipAudioEvents = !preferAudioEvents;
+    const analysis = await analyzeLocalMedia(videoFile, { ...deps, skipWhisper, skipAudioEvents });
+    return {
+      ok: true,
+      source: isLive ? 'live-slice' : (subtitleText ? 'subs+media' : 'whisper+media'),
+      title: meta?.title || target,
+      uploader: meta?.uploader || meta?.channel || '',
+      durationSec: meta?.duration || analysis.durationSec || 0,
+      url: target,
+      isLive,
+      ...(isLive ? { liveSliceSec: secs } : {}),
+      sheetsBase64: analysis.sheetsBase64,
+      sheetLabels: analysis.sheetLabels,
+      timestampsSec: analysis.timestampsSec,
+      hasAudio: analysis.hasAudio,
+      transcript: subtitleText || analysis.transcript || '',
+      subtitleSource: subtitleText ? 'captions' : (analysis.transcript ? 'whisper' : 'none'),
+      audioEvents: analysis.audioEvents || [],
+    };
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/** Render up to 9 local images into a compact numbered (#1, #2, ...) contact sheet JPEG in base64 for VLM verification. */
+async function buildLabeledImageSheet(imagePaths, opts = {}) {
+  const paths = [].concat(imagePaths || []).filter((p) => p && fs.existsSync(p)).slice(0, 9);
+  if (!paths.length) return { base64: '', count: 0 };
+  const bins = { ...defaultBins(), ...opts };
+  const execImpl = opts.execImpl || execFilePromise;
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-imgsheet-'));
+  try {
+    const labeled = [];
+    const fontPrefix = drawtextFontFilter();
+    for (let i = 0; i < paths.length; i += 1) {
+      const outFrame = path.join(workDir, `tile-${i}.jpg`);
+      const tag = `#${i + 1}`;
+      const vf = fontPrefix
+        ? `scale=360:240:force_original_aspect_ratio=decrease,pad=360:240:(ow-iw)/2:(oh-ih)/2:color=black,drawtext=${fontPrefix}text='${tag}':x=8:y=8:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.75:boxborderw=5`
+        : 'scale=360:240:force_original_aspect_ratio=decrease,pad=360:240:(ow-iw)/2:(oh-ih)/2:color=black';
+      try {
+        await execImpl(bins.ffmpegBin, ['-y', '-v', 'error', '-i', paths[i], '-frames:v', '1', '-vf', vf, '-q:v', '5', outFrame], { timeout: 15000 });
+        if (fs.existsSync(outFrame)) labeled.push(outFrame);
+      } catch {}
+    }
+    if (labeled.length) {
+      const sheets = await tilesFromFrames(labeled, workDir, { ffmpegBin: bins.ffmpegBin, execImpl, maxSheets: 1 });
+      if (sheets[0]) return { base64: sheets[0], count: labeled.length };
+    }
+    if (paths.length === 1 && fs.statSync(paths[0]).size <= 2 * 1024 * 1024) {
+      return { base64: fs.readFileSync(paths[0]).toString('base64'), count: 1 };
+    }
+    return { base64: '', count: 0 };
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+module.exports = {
+  DEFAULT_WHISPER_URL,
+  DEFAULT_AUDIO_SCRIPT,
+  DEFAULT_AUDIO_MODEL_DIR,
+  defaultBins,
+  execFilePromise,
+  formatSec,
+  parseSubtitles,
+  formatAudioEvents,
+  tilesFromFrames,
+  extractContactSheets,
+  buildLabeledImageSheet,
+  analyzeMediaAudio,
+  analyzeLocalMedia,
+  watchVideo,
+};

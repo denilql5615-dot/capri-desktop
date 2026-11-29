@@ -70,3 +70,30 @@ test('TelegramBot.pollCommands processes only messages from linked private chatI
   assert.equal(count, 1);
   assert.deepEqual(sent, [{ chat_id: '42', text: 'Ответ на /alta' }]);
 });
+
+test('TelegramBot.sendDocument sets application/zip for .zip archives and apk mime for .apk', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmp = path.join(os.tmpdir(), `tg-doc-${Date.now()}.bin`);
+  fs.writeFileSync(tmp, Buffer.from('PK\x03\x04test'));
+  try {
+    const types = [];
+    const fetchImpl = async (_url, options) => {
+      const doc = options.body.get('document');
+      types.push({ name: doc.name, type: doc.type });
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 9, document: { file_size: 8 } } }) };
+    };
+    const bot = new TelegramBot({ token: `123456:${'a'.repeat(30)}`, chatId: '42', fetchImpl });
+    const r1 = await bot.sendDocument(tmp, { filename: 'ALTAI-RE-0.1.103-apk.zip' });
+    const r2 = await bot.sendDocument(tmp, { filename: 'ALTAI-RE-0.1.103.apk' });
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.deepEqual(types, [
+      { name: 'ALTAI-RE-0.1.103-apk.zip', type: 'application/zip' },
+      { name: 'ALTAI-RE-0.1.103.apk', type: 'application/vnd.android.package-archive' },
+    ]);
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+});

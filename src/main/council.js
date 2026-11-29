@@ -63,14 +63,14 @@ const killTree = (child) => {
   else child.kill('SIGKILL');
 };
 
-/** A CLI run: prompt on stdin, text out (stdout or a file), a deadline. */
-function runCli(exe, args, prompt, { cwd, timeoutMs = 15 * 60 * 1000, outFile = null, parse = null, signal } = {}) {
+/** A CLI run: prompt on stdin, text out (stdout or a file), optional deadline (0 = unlimited). */
+function runCli(exe, args, prompt, { cwd, env = null, timeoutMs = 0, outFile = null, parse = null, signal } = {}) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
-    const child = spawn(exe, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(exe, args, { cwd, ...(env && { env }), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const stop = () => killTree(child);
     signal?.addEventListener('abort', stop, { once: true });
-    const timer = setTimeout(() => { killTree(child); reject(new Error('не уложился во время')); }, timeoutMs);
+    const timer = timeoutMs > 0 ? setTimeout(() => { killTree(child); reject(new Error('не уложился во время')); }, timeoutMs) : null;
     let out = '';
     let err = '';
     child.stdout.setEncoding('utf8');
@@ -94,9 +94,9 @@ function runCli(exe, args, prompt, { cwd, timeoutMs = 15 * 60 * 1000, outFile = 
 }
 
 /** Claude Code, plan mode (it can read, it can't change anything), an optional effort. */
-const claudeRunner = ({ exe, cwd, model = 'opus', effort = null, signal }) => (prompt) => runCli(exe,
+const claudeRunner = ({ exe, cwd, model = 'opus', effort = null, env = null, signal }) => (prompt) => runCli(exe,
   ['-p', '--output-format', 'text', '--permission-mode', 'plan', '--model', model, ...(effort ? ['--effort', effort] : []),
-    '--no-session-persistence'], prompt, { cwd, signal });
+    '--no-session-persistence'], prompt, { cwd, env, signal });
 
 /** Codex in a read-only sandbox, a model and an effort. */
 const codexRunner = ({ exe, cwd, model = 'gpt-6.1-sol', effort = 'medium', signal }) => (prompt) => {

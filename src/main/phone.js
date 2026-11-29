@@ -17,8 +17,9 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { MAX_UPLOAD_BYTES, extractDocumentText } = require('./hub-artifacts');
-const { registerArtifact, getArtifact, mimeFor, extractLinks } = require('./artifacts');
+const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks } = require('./artifacts');
 const { createDocument } = require('./document-create');
+const videoEngine = require('./video-engine');
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHAT_IMAGES = 10; // pictures in one phone message (references for ComfyUI, Danyal 2026-11-26)
@@ -101,9 +102,9 @@ function addresses(port) {
     .map((ip) => `http://${ip}:${port}`);
 }
 
-const PHONE_NOTE = 'Канал: телефон (ALTAI:RE). Соразмеряй ответ с запросом: бытовая реплика коротко, сложная задача с нужными деталями. '
+const PHONE_NOTE = 'Канал: телефон (ALTAI:RE). Соразмеряй ответ с запросом: бытовая реплика, шутка или мем — 1–3 живых предложения без «разбора смысла» и «итогового вердикта»; сложная задача — с нужными деталями. '
   + 'Ничего опасного на ПК самовольно не запускай без подтверждения. '
-  + 'Никогда не утверждай, что записала заметку, создала задачу, нашла данные в Vault или передала работу агенту, если в контексте нет явного результата этого инструмента.';
+  + 'Никогда не утверждай, что записала заметку, создала задачу, нашла данные в Vault, прочитала сайт или передала работу агенту, если в контексте нет явного результата этого инструмента.';
 
 const SKILL_NOTES = {
   'i-have-adhd': 'Режим i-have-adhd: сначала дай конкретный следующий шаг, потом нумерованные пункты, без длинных вступлений и отвлечений.',
@@ -373,7 +374,7 @@ const DEFAULT_SUGGESTIONS = {
   ],
 };
 
-const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string' };
+const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean' };
 function controlPatch(body) {
   if (!body || typeof body !== 'object') return null;
   for (const [k, v] of Object.entries(body)) if (typeof v !== CONTROL_KEYS[k]) return null;
@@ -439,6 +440,8 @@ class PhoneBridge {
     // the feed in the reply (2.9 part 3): kept apart from the model's context, read by GET /activity
     this.journal = deps.activityJournal || new ActivityJournal();
     this.liveActivity = new ActivityJournal();
+    this.recentEvents = [];
+    this.lastPingAt = 0;
     this.queue = Promise.resolve();
     this.chatRequests = new Map();
     this._fallbackSlash = null;
@@ -460,6 +463,10 @@ class PhoneBridge {
         openSite: this.d.openSite || null,
         webSearch: this.d.webSearch || null,
         webRead: this.d.webRead || null,
+        webTabs: this.d.webTabs || null,
+        webAct: this.d.webAct || null,
+        webDownload: this.d.webDownload || null,
+        watchVideo: this.d.watchVideo || null,
         webResearch: this.d.webResearch || null,
         obsidianSearch: this.d.obsidianSearch || null,
         generateImage: this.d.photo ? ((prompt) => this.d.photo(prompt, 'photo', [])) : null,
@@ -730,7 +737,25 @@ class PhoneBridge {
 
   start(port, host = '0.0.0.0') {
     if (this.server) return Promise.resolve(this.server.address().port);
-    const server = http.createServer((req, res) => { this.handle(req, res); });
+    const server = http.createServer((req, res) => {
+      const startedAt = Date.now();
+      const rawPath = String(req.url || '/').split('?')[0];
+      res.on('finish', () => {
+        if (rawPath === '/ping' && res.statusCode === 200) this.lastPingAt = Date.now();
+        this.recentEvents.push({
+          at: new Date().toISOString(),
+          method: req.method,
+          path: rawPath,
+          status: res.statusCode,
+          ms: Date.now() - startedAt,
+        });
+        if (this.recentEvents.length > 30) this.recentEvents.shift();
+      });
+      this.handle(req, res);
+    });
+    server.keepAliveTimeout = 15_000;
+    server.headersTimeout = 20_000;
+    server.requestTimeout = 0;
     return new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => {
@@ -739,6 +764,17 @@ class PhoneBridge {
         resolve(server.address().port);
       });
     });
+  }
+
+  stats() {
+    return {
+      running: this.running,
+      port: this.server?.address()?.port || null,
+      lastPingAt: this.lastPingAt ? new Date(this.lastPingAt).toISOString() : null,
+      activeChatRequests: this.chatRequests?.size || 0,
+      activeResearchRequests: this.researchRequests?.size || 0,
+      recentEvents: this.recentEvents.slice(-15),
+    };
   }
 
   stop() {
@@ -1061,6 +1097,7 @@ class PhoneBridge {
           pcToolsEngine: true,
           phoneControlEngine: true,
           privateVaultSave: Boolean(this.d.savePrivateChat),
+          showNsfw: Boolean(this.d.control?.().showNsfw),
           contextLimits,
         });
       }
@@ -1467,6 +1504,23 @@ class PhoneBridge {
         res.writeHead(200, { 'content-type': thumb ? 'image/jpeg' : f.mime, 'content-length': body.length, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
         return res.end(body);
       }
+      if (req.method === 'DELETE' && url.pathname.startsWith('/media/')) {
+        const g = this.d.mediaGallery?.();
+        if (!g) return this.send(res, 503, { ok: false, error: 'Галерея недоступна.' });
+        const [scope, ...rest] = url.pathname.slice('/media/'.length).split('/');
+        const decodedScope = decodeURIComponent(scope || '');
+        const removed = g.remove(decodedScope, decodeURIComponent(rest.join('/')));
+        if (!removed?.ok) return this.send(res, 404, { ok: false, error: removed?.error || 'no picture' });
+        if (decodedScope === 'chat') this.d.onGalleryChanged?.();
+        return this.send(res, 200, { ok: true, name: removed.name });
+      }
+      if (req.method === 'DELETE' && url.pathname.startsWith('/files/')) {
+        const id = decodeURIComponent(url.pathname.slice('/files/'.length));
+        const removed = removeArtifact(id, { deleteFile: true });
+        if (!removed?.ok) return this.send(res, 404, { ok: false, error: removed?.error || 'file not found' });
+        this.d.onGalleryChanged?.();
+        return this.send(res, 200, { ok: true, id: removed.id });
+      }
       if (req.method === 'GET' && url.pathname.startsWith('/files/')) {
         const id = decodeURIComponent(url.pathname.slice('/files/'.length));
         const art = getArtifact(id);
@@ -1477,6 +1531,27 @@ class PhoneBridge {
           if (!stat.isFile()) return this.send(res, 404, { error: 'file not found' });
         } catch {
           return this.send(res, 404, { error: 'file not found' });
+        }
+        if (url.searchParams.get('thumb') === '1' && (VIDEO_RE.test(art.name) || String(art.mime || '').startsWith('video/'))) {
+          const thumbKey = crypto.createHash('sha1').update(`${id}:${stat.mtimeMs}:${stat.size}`).digest('hex').slice(0, 16);
+          const thumbPath = path.join(os.tmpdir(), `capri-vthumb-${thumbKey}.jpg`);
+          if (!fs.existsSync(thumbPath)) {
+            const { ffmpegBin } = videoEngine.defaultBins();
+            const tryFrame = (ss) => videoEngine.execFilePromise(ffmpegBin, [
+              '-y', '-v', 'error', '-ss', ss, '-i', art.path, '-frames:v', '1', '-vf', 'scale=480:-1', '-q:v', '5', thumbPath,
+            ], { timeout: 12000 }).catch(() => {});
+            await tryFrame('0.5');
+            if (!fs.existsSync(thumbPath)) await tryFrame('0');
+          }
+          if (!fs.existsSync(thumbPath)) return this.send(res, 404, { error: 'thumb unavailable' });
+          const thumbStat = fs.statSync(thumbPath);
+          res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': thumbStat.size,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=3600',
+          });
+          return fs.createReadStream(thumbPath).pipe(res);
         }
         const total = stat.size;
         const headers = {
@@ -1751,8 +1826,8 @@ class PhoneBridge {
           : [];
         if (!rawText && !images.length && !docAttachments.length) return this.send(res, 400, { error: 'empty' });
         const imagePrompt = images.length > 1
-          ? 'Кратко опиши каждое прикреплённое изображение по порядку.'
-          : 'Кратко опиши прикреплённое изображение.';
+          ? 'Пользователь прислал несколько картинок без подписи. Реагируй коротко и по-человечески по сути (без длинных разборов каждого элемента).'
+          : 'Пользователь прислал картинку без подписи. Если это мем или шутка — отреагируй коротко и живо по сути, без лекций и «итоговых вердиктов»; если скрин/задача — коротко ответь по делу.';
         const extractedBlocks = [];
         for (const f of docAttachments) {
           const safeName = path.basename(String(f.name)).replace(/[<>|"\x00-\x1f?*\\/]/g, '_');
@@ -1772,16 +1847,32 @@ class PhoneBridge {
             const isAudio = AUDIO_RE.test(mime) || AUDIO_RE.test(safeName);
             const isVideo = !isAudio && (VIDEO_RE.test(mime) || VIDEO_RE.test(safeName));
             if (isAudio || isVideo) {
-              // speech by Whisper (the PC's own), a video also as three stills she can see
+              // Contact sheets + timestamps (up to 18 frames) + Whisper transcript + AudioSet SFX/music timeline
               const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'}, ${sizeMb} МБ)]`];
+              const customTrans = typeof this.d.transcribeMedia === 'function';
+              const mediaRes = typeof this.d.analyzeVideo === 'function'
+                ? await this.d.analyzeVideo(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null)
+                : await videoEngine.analyzeLocalMedia(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null);
               if (isVideo && images.length < MAX_CHAT_IMAGES) {
-                const stills = await videoStills(tmpFile, Math.min(3, MAX_CHAT_IMAGES - images.length));
-                images.push(...stills);
-                if (stills.length) parts.push(`Кадры из видео (начало, середина, конец) приложены картинками ${images.length - stills.length + 1}–${images.length}.`);
+                let sheets = Array.isArray(mediaRes?.sheetsBase64) && mediaRes.sheetsBase64.length
+                  ? mediaRes.sheetsBase64.slice(0, MAX_CHAT_IMAGES - images.length)
+                  : [];
+                if (!sheets.length) sheets = await videoStills(tmpFile, Math.min(3, MAX_CHAT_IMAGES - images.length));
+                const firstIdx = images.length + 1;
+                images.push(...sheets);
+                if (sheets.length) {
+                  const labels = Array.isArray(mediaRes?.sheetLabels) && mediaRes.sheetLabels.length
+                    ? mediaRes.sheetLabels.join('; ')
+                    : `начало, середина, конец`;
+                  parts.push(`Контакт-листы кадров видео (${labels}) приложены картинками ${firstIdx}–${images.length}.`);
+                }
               }
-              const tr = typeof this.d.transcribeMedia === 'function' ? await this.d.transcribeMedia(tmpFile).catch(() => null) : null;
-              if (tr?.ok && tr.text) parts.push(`Расшифровка речи:\n${String(tr.text).slice(0, 6000)}`);
+              const tr = customTrans ? await this.d.transcribeMedia(tmpFile).catch(() => null) : null;
+              const speechText = (tr?.ok && tr.text) ? String(tr.text) : (mediaRes?.transcript || '');
+              if (speechText) parts.push(`Расшифровка речи:\n${speechText.slice(0, 6000)}`);
               else parts.push('Речи не разобрала (тишина, музыка или нет распознавания).');
+              const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
+              if (eventsText) parts.push(`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`);
               extractedBlocks.push(parts.join('\n'));
             } else {
               const { text: docText } = await extractDocumentText(tmpFile, { maxChars: 6000 });
@@ -1879,12 +1970,17 @@ class PhoneBridge {
           this.chatRequests.set(requestId, entry);
         }
         const wantsStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+        let chatKeepAlive = null;
         if (wantsStream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache',
             Connection: 'keep-alive',
           });
+          chatKeepAlive = setInterval(() => {
+            if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+          }, 8000);
+          chatKeepAlive.unref?.();
           let streamHold = '';
           let toolTagDetected = false;
           const sendSse = (obj) => {
@@ -1986,7 +2082,12 @@ class PhoneBridge {
             throw err;
           });
         }
-        const result = await response;
+        let result;
+        try {
+          result = await response;
+        } finally {
+          if (chatKeepAlive) clearInterval(chatKeepAlive);
+        }
         if (wantsStream) {
           if (!res.destroyed && !res.writableEnded) {
             res.write(`data: ${JSON.stringify({ type: 'done', ...result })}\n\n`);
@@ -2015,10 +2116,18 @@ class PhoneBridge {
       if (req.method === 'GET' && url.pathname === '/agents/session') {
         const id = url.searchParams.get('id') || '';
         const history = await this.d.agentHistory?.(id);
-        return this.send(res, 200, { id, messages: history || [] });
+        const pending = Boolean(await this.d.agentPending?.(id));
+        return this.send(res, 200, { id, messages: history || [], pending });
+      }
+      if (req.method === 'GET' && url.pathname === '/agents/export') {
+        const id = url.searchParams.get('id') || '';
+        const format = url.searchParams.get('format') || 'md';
+        const out = await this.d.agentExport?.({ id, format });
+        if (!out) return this.send(res, 404, { ok: false, error: 'Сессия не найдена.' });
+        return this.send(res, 200, out);
       }
       if (req.method === 'POST' && url.pathname === '/agents/send') {
-        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_BYTES / 3) * 4);
+        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 * 10);
         const rawText = typeof body.text === 'string' ? body.text : '';
         if (body.useVault !== undefined && typeof body.useVault !== 'boolean') {
           return this.send(res, 400, { ok: false, error: 'Некорректный режим чата.' });
@@ -2065,12 +2174,17 @@ class PhoneBridge {
           }
         }
         const wantsAgentStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+        let keepAlive = null;
         if (wantsAgentStream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache',
             Connection: 'keep-alive',
           });
+          keepAlive = setInterval(() => {
+            if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+          }, 8000);
+          keepAlive.unref?.();
           sendPayload.onDelta = (piece) => {
             if (piece && !res.destroyed && !res.writableEnded) {
               res.write(`data: ${JSON.stringify({ type: 'delta', text: String(piece) })}\n\n`);
@@ -2085,10 +2199,25 @@ class PhoneBridge {
         }
         delete sendPayload.activityId;
         let result;
+        let sendErr = null;
         try {
           result = await this.d.agentSend?.(sendPayload);
+        } catch (err) {
+          sendErr = err;
         } finally {
-          if (activityId) this.journal.finish(activityId, result?.ok === false ? 'failed' : result?.stopped ? 'stopped' : 'done');
+          if (keepAlive) clearInterval(keepAlive);
+          if (activityId) this.journal.finish(activityId, (sendErr || result?.ok === false) ? 'failed' : result?.stopped ? 'stopped' : 'done');
+        }
+        if (sendErr) {
+          const payload = { ok: false, error: sendErr.message || 'Ошибка выполнения запроса.' };
+          if (wantsAgentStream) {
+            if (!res.destroyed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`);
+              res.end();
+            }
+            return;
+          }
+          return this.send(res, sendErr.status || 400, payload);
         }
         if (wantsAgentStream) {
           if (!res.destroyed && !res.writableEnded) {
@@ -2118,6 +2247,28 @@ class PhoneBridge {
         const quotas = url.searchParams.get('refresh') === 'true'
           ? await this.d.quotaRefresh?.() : this.d.quotaSnapshot?.();
         return this.send(res, 200, quotas || { groups: [] });
+      }
+      if (req.method === 'GET' && url.pathname === '/claude/auth') {
+        return this.send(res, 200, this.d.claudeAuthStatus?.() || { primaryMode: 'none' });
+      }
+      if (req.method === 'POST' && url.pathname === '/claude/auth') {
+        const body = await this.readJson(req);
+        if (body.action === 'setup-token' || body.action === 'login') {
+          return this.send(res, 200, this.d.claudeLaunchAuth?.(body.action) || { ok: false });
+        }
+        if (body.action === 'web-signin') {
+          await this.d.claudeWebSignIn?.();
+          return this.send(res, 200, { ok: true });
+        }
+        if (body.action === 'refresh') {
+          const quotas = await this.d.quotaRefresh?.();
+          return this.send(res, 200, { ok: true, auth: this.d.claudeAuthStatus?.(), quotas });
+        }
+        const status = this.d.claudeSetAuth?.({
+          ...(body.claudeOauth !== undefined && { claudeOauth: body.claudeOauth }),
+          ...(body.anthropic !== undefined && { anthropic: body.anthropic }),
+        });
+        return this.send(res, 200, { ok: true, auth: status });
       }
       if (req.method === 'POST' && url.pathname === '/agents/artifact') {
         const body = await this.readJson(req);
@@ -2232,7 +2383,9 @@ class PhoneBridge {
       .map((sk) => SKILL_NOTES[sk]);
     const baseSystemPrompt = baseSysParts.filter(Boolean).join('\n');
     const toolActionHint = flags.btw !== true
-      ? 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова.'
+      ? 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова. '
+        + 'Для браузера, открытых вкладок, сайтов и скачивания медиа ВСЕГДА используй web_tabs, web_read, web_act, web_download и web_search (никогда не лезь в agent-desktop, pc_tool_run или терминал ради вкладок браузера!). '
+        + 'При обсуждении сайта, треда или ленты с фото и видео скачивание разрешено на автомате: сразу вызывай web_download (можно по коротким кодам mediaRefs: ["M1", "M2", ...] из web_read) для нужных картинок и видео и вставляй маркеры [[file:ID|имя]] прямо в нужные места ответа (пачкой подряд или рядом с каждой записью). Не выдумывай скачку словами и не вставляй ![...](http...).'
       : '';
     const skillsText = [
       styleTurn?.block,
@@ -2246,7 +2399,10 @@ class PhoneBridge {
     ].filter(Boolean).join('\n\n');
     const sysContent = [baseSystemPrompt, skillsText].filter(Boolean).join('\n');
 
-    const historySlice = flags.history ?? (isolated ? [] : this.turns.slice(-TURNS * 2));
+    const rawHistory = flags.history ?? (isolated ? [] : this.turns.slice(-TURNS * 2));
+    const historySlice = rawHistory.map((row) => (row?.role === 'assistant' && typeof row.content === 'string' && row.content.includes('[[file:')
+      ? { ...row, content: row.content.replace(/\[\[file:[A-Za-z0-9_-]{2,80}\|([^\]\n|]{1,180})\]\]/g, '[вложено: $1]') }
+      : row));
     const userMsg = { role: 'user', content: effectiveText, ...(flags.images?.length ? { images: flags.images } : {}) };
     const messages = [
       { role: 'system', content: sysContent },
@@ -2254,7 +2410,6 @@ class PhoneBridge {
       userMsg,
     ];
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(new Error('Модель не завершила ответ за 10 минут.')), 10 * 60 * 1000);
     try {
       const opts = {
         ephemeral: ephemeral || flags.btw === true,
@@ -2351,8 +2506,6 @@ class PhoneBridge {
       };
     } catch (err) {
       return { reply: `Не вышло ответить: ${err.message}`, brain: 'error' };
-    } finally {
-      clearTimeout(timer);
     }
   }
 

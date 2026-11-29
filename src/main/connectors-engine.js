@@ -184,7 +184,7 @@ const CURATED_CONNECTORS = Object.freeze([
     localSafe: false,
     transport: 'http',
     url: 'http://127.0.0.1:47825',
-    hintTopic: 'веб-поиск Capri',
+    hintTopic: 'живой браузер Camoufox (открытые вкладки, чтение сайтов/форумов) и веб-поиск Capri',
   },
   {
     id: 'science-search',
@@ -517,7 +517,7 @@ const AUTO_TRIGGERS = Object.freeze([
   },
   {
     id: 'capri-web',
-    re: /(?:найди\s+(?:в\s+(?:сети|интернете)|ссылк)|погугли|поищи\s+в\s+(?:вебе|интернете)|открой\s+(?:браузер|сайт|страниц|ссылк)|прочитай\s+(?:страниц|сайт|ссылк)|собери\s+(?:информац|базу).{0,30}(?:браузер|сети|интернет)|https?:\/\/[^\s]+)/i,
+    re: /(?:найди\s+(?:в\s+(?:сети|интернете)|ссылк)|погугли|поищи\s+в\s+(?:вебе|интернете)|открой\s+(?:браузер|сайт|страниц|ссылк)|прочитай\s+(?:страниц|сайт|ссылк)|собери\s+(?:информац|базу).{0,30}(?:браузер|сети|интернет)|(?:какие\s+|список\s+|покажи\s+|глянь\s+).{0,25}(?:вклад(?:ок|к)|открыто\s+в\s+браузер)|https?:\/\/[^\s]+)/i,
   },
   {
     id: 'science-search',
@@ -2163,6 +2163,24 @@ class ConnectorsEngine {
       case 'capri-web': {
         const urlMatch = /https?:\/\/[^\s"'<>]+/i.exec(q);
         const wantsOpen = /(?:открой|запусти)\s+(?:в\s+)?(?:браузер|сайт|ссылк|страниц)/i.test(q);
+        const wantsTabs = !urlMatch && /(?:вклад(?:ок|к)|\btabs?\b|что\s+(?:сейчас\s+)?открыто\s+в\s+браузер|открыт\S*\s+(?:страниц|сайт|вклад))/i.test(q);
+        if (wantsTabs && typeof this.deps.webTabs === 'function') {
+          try {
+            progress?.({ phase: 'read', text: 'Браузер · читаю открытые вкладки' });
+            const res = await this.deps.webTabs();
+            const tabs = Array.isArray(res?.tabs) ? res.tabs.slice(0, 15) : [];
+            const lines = tabs.map((t, idx) => `${idx + 1}. ${String(t.title || '').replace(/\s+/g, ' ').trim().slice(0, 80) || '(без заголовка)'} — ${String(t.url || '').slice(0, 220)}`);
+            return {
+              fenced: true,
+              activitySummary: `вкладок: ${tabs.length}`,
+              text: lines.length
+                ? `Открытые вкладки в браузере (${res?.browser || 'Camoufox'}):\n${lines.join('\n')}\nЧтобы прочитать страницу или скачать фото/видео, вызови web_read / web_download с нужным URL.`
+                : `В браузере (${res?.browser || 'Camoufox'}) сейчас нет открытых http/https вкладок.`,
+            };
+          } catch (err) {
+            return { fenced: true, text: `Не удалось получить список вкладок браузера: ${err.message}` };
+          }
+        }
         if (urlMatch && typeof this.deps.webRead === 'function') {
           try {
             progress?.({ phase: 'read', text: `Браузер · читаю ${new URL(urlMatch[0]).hostname}` });
@@ -2172,10 +2190,13 @@ class ConnectorsEngine {
             }
             const title = page?.title || urlMatch[0];
             const text = String(page?.text || '').slice(0, 1600);
+            const mediaNote = Array.isArray(page?.media) && page.media.length
+              ? `\n\n[На странице есть ${page.media.length} медиа-файлов — для полного списка [M1..M15] и скачивания вызови web_read и web_download]`
+              : '';
             return {
               fenced: true,
               activitySummary: text ? 'страница прочитана' : 'страница без текста',
-              text: `${title} — ${urlMatch[0]}\n${text || '(страница не вернула текст)'}`,
+              text: `${title} — ${urlMatch[0]}\n${text || '(страница не вернула текст)'}${mediaNote}`,
             };
           } catch (err) {
             if (wantsOpen && typeof this.deps.openSite === 'function') {

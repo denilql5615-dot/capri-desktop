@@ -939,3 +939,17 @@ test('huggingface and science-search strip noisy Russian words and resolveTurnCo
     fs.rmSync(env.base, { recursive: true, force: true });
   }
 });
+
+test('capri-web connector queries open browser tabs instead of SearXNG when asked about open tabs', async () => {
+  const env = makeFixtureEnv();
+  env.engine.deps.webTabs = async () => ({ browser: 'Camoufox', tabs: [{ url: 'https://2ch.su/b/', title: '/b/ - Бред' }] });
+  env.engine.deps.webSearch = async () => { throw new Error('webSearch must not run for open tabs'); };
+  try {
+    const res = await env.engine.queryConnector({ id: 'capri-web', query: 'покажи открытые вкладки браузера' });
+    assert.equal(res.ok, true);
+    assert.match(res.reply, /https:\/\/2ch\.su\/b\//);
+    assert.match(res.reply, /Camoufox/);
+  } finally {
+    fs.rmSync(env.base, { recursive: true, force: true });
+  }
+});

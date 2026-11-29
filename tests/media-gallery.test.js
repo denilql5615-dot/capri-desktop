@@ -42,3 +42,23 @@ test('MediaGallery.file: only a plain name inside its own section', () => {
   assert.equal(g.file('private', 'notes.txt'), null);
   assert.equal(g.file('other', 'p.jpg'), null);
 });
+
+test('MediaGallery.remove: deletes only inside requested section and clears chat metadata json', () => {
+  const { dirs, g } = sandbox();
+  const img = path.join(dirs.chat, '20261127-101010-abcd.png');
+  const meta = path.join(dirs.chat, '20261127-101010-abcd.json');
+  const nsfw = path.join(dirs.nsfw, 'n1.png');
+  fs.writeFileSync(img, 'png');
+  fs.writeFileSync(meta, '{}');
+  fs.writeFileSync(nsfw, 'nsfw');
+
+  assert.equal(g.remove('private', 'n1.png').ok, false);
+  assert.equal(fs.existsSync(nsfw), true);
+
+  assert.equal(g.remove('chat', '20261127-101010-abcd.png').ok, true);
+  assert.equal(fs.existsSync(img), false);
+  assert.equal(fs.existsSync(meta), false);
+
+  assert.equal(g.remove('nsfw', 'n1.png').ok, true);
+  assert.equal(fs.existsSync(nsfw), false);
+});

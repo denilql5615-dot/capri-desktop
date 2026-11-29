@@ -224,8 +224,16 @@ test('ToolHarness comfy_inpaint: target, prompt and the attached pictures go to 
     },
   });
   assert.equal(calls[0][0].target, 'jacket');
+  assert.equal(calls[0][0].image, '1');
   assert.deepEqual(calls[0][1].images, ['a']);
   assert.equal(res.text, 'Сняла.');
+});
+
+test('withSingleReference binds attached picture on general overdraw/redraw wording', () => {
+  const { withSingleReference } = require('../src/main/tool-harness');
+  const out = withSingleReference({ prompt: 'add a cat on shoulder' }, 1, 'дорисуй на фото котёнка на плечо');
+  assert.equal(out.pose_ref, '1');
+  assert.equal(out.pose_type, 'pose');
 });
 
 test('comfy_generate: "нарисуй Gemini" without a lora picks the main LoRA by its alias; the tool lists it', async () => {

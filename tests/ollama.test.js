@@ -214,3 +214,35 @@ test('warm skips auxiliary Qwen models', async (t) => {
   await Promise.resolve();
   assert.equal(calls, 0);
 });
+
+test('chat and jsonChat retry once automatically on transient llama-server CUDA load crash before streaming', async (t) => {
+  const before = global.fetch;
+  t.after(() => { global.fetch = before; });
+
+  let chatCalls = 0;
+  let unloadCalls = 0;
+  global.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.keep_alive === 0) {
+      unloadCalls += 1;
+      return { ok: true };
+    }
+    chatCalls += 1;
+    if (chatCalls === 1) {
+      return {
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({
+          error: 'llama-server process has terminated: exit status 0xc0000409: CUDA error: shared object initialization failed',
+        }),
+      };
+    }
+    const bytes = new TextEncoder().encode('{"message":{"content":"готово"},"done":true}\n');
+    return { ok: true, body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }) };
+  };
+
+  const reply = await chat({ model: 'capri-qwen36-heretic:latest', messages: [], retryDelayMs: 0 }, () => {});
+  assert.equal(reply, 'готово');
+  assert.equal(chatCalls, 2);
+  assert.equal(unloadCalls, 1);
+});

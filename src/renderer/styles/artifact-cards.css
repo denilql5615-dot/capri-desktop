@@ -12,6 +12,27 @@
   gap: 8px;
 }
 
+.artifact-cards__items.is-grid .artifact-card.is-image.is-compact {
+  padding: 0;
+  gap: 4px;
+}
+
+.artifact-cards__items.is-grid .artifact-card.is-image.is-compact .artifact-card__img {
+  width: 144px;
+  height: 144px;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid var(--hub-rule, #ffffff1f);
+}
+
+.artifact-cards__items.is-grid .artifact-card.is-image.is-compact .artifact-card__actions {
+  display: none;
+}
+
+.artifact-cards__items.is-grid .artifact-card.is-image.is-compact:hover .artifact-card__actions {
+  display: flex;
+}
+
 .artifact-card {
   display: flex;
   flex-direction: column;

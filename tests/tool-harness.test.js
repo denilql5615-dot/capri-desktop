@@ -784,3 +784,396 @@ test('lora_train and late phone_action emit background progress updates after ru
   assert.equal(phoneEvents.at(-1).detail.exitCode, 0);
   assert.match(phoneEvents.at(-1).detail.output, /up 2 days/);
 });
+
+test('ToolHarness: web_search keeps up to 4500 chars and warns when pages are blocked by captcha; web_read lists media for web_download', async () => {
+  const longText = 'Текст треда пост. '.repeat(220); // ~3960 chars (> 1400 old limit)
+  const dlCalls = [];
+  const tools = buildToolRegistry({
+    webSearch: async () => ({
+      provider: 'SearXNG',
+      results: [{ title: 'Thread', url: 'https://example.org/t/1', snippet: 'описание' }],
+      pages: [{ url: 'https://example.org/t/1', title: 'Thread', blocked: false, text: longText }],
+    }),
+    webRead: async () => ({
+      url: 'https://example.org/t/2',
+      title: 'Media thread',
+      blocked: false,
+      text: 'Тред с видео и пикчами',
+      media: [{ url: 'https://example.org/t/clip.mp4', kind: 'video' }],
+    }),
+    webDownload: async ({ urls }) => {
+      dlCalls.push(urls);
+      return {
+        ok: true,
+        files: [{ name: 'clip.mp4', size: 4096, path: 'D:\\Capri\\downloads\\clip.mp4', artifact: { id: 'f1', kind: 'video', name: 'clip.mp4', url: '/files/f1' } }],
+        errors: [],
+      };
+    },
+  });
+
+  const s = await tools.find((t) => t.name === 'web_search').execute({ query: 'thread' });
+  assert.ok(s.output.length > 3500, 'must not truncate search page text at 1400 chars');
+
+  const r = await tools.find((t) => t.name === 'web_read').execute({ url: 'https://example.org/t/2' });
+  assert.match(r.output, /https:\/\/example\.org\/t\/clip\.mp4/);
+
+  const d = await tools.find((t) => t.name === 'web_download').execute({ urls: ['https://example.org/t/clip.mp4'] });
+  assert.equal(d.ok, true);
+  assert.deepEqual(dlCalls, [['https://example.org/t/clip.mp4']]);
+  assert.equal(d.artifacts.length, 1);
+
+  const blockedTools = buildToolRegistry({
+    webSearch: async () => ({
+      provider: 'SearXNG',
+      results: [{ title: '2ch', url: 'https://2channel.moe/b', snippet: 'двач' }],
+      pages: [{ url: 'https://2channel.moe/b', title: 'Attention Required', blocked: true, text: '' }],
+    }),
+  });
+  const blockedRes = await blockedTools.find((t) => t.name === 'web_search').execute({ query: 'двач б' });
+  assert.match(blockedRes.output, /НЕ придумывай содержимое/);
+  assert.match(blockedRes.output, /капча/i);
+});
+
+test('ToolHarness: web_tabs lists open tabs in main only, and runLoop scrolls web_read cleanly while compacting older chunks', async () => {
+  assert.equal(buildToolRegistry({ webTabs: async () => ({ tabs: [] }) }, { webNode: 'tor' }).some((t) => t.name === 'web_tabs'), false);
+
+  let readCalls = 0;
+  const seenContexts = [];
+  const harness = new ToolHarness({
+    webTabs: async () => ({ tabs: [{ url: 'https://x.com/home', title: 'X Feed' }] }),
+    webRead: async (url, opts) => {
+      readCalls += 1;
+      return {
+        url,
+        title: 'X Feed',
+        reusedOpenTab: true,
+        scrolledSteps: opts.scrollSteps || 0,
+        totalChars: 2400,
+        offset: 0,
+        hasMore: false,
+        text: (`Пост шаг ${readCalls}: длинный уникальный контент ленты. `).repeat(45),
+      };
+    },
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'почитай открытую вкладку X и пролистай вниз' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      seenContexts.push(messages);
+      if (step === 1) return { text: '', toolCalls: [{ function: { name: 'web_tabs', arguments: {} } }] };
+      if (step <= 5) return { text: '', toolCalls: [{ function: { name: 'web_read', arguments: { url: 'https://x.com/home', scrollSteps: 3 } } }] };
+      return { text: 'Прочитала ленту вниз за 4 прокрутки.', toolCalls: [] };
+    },
+  });
+
+  assert.equal(readCalls, 4);
+  assert.equal(res.text, 'Прочитала ленту вниз за 4 прокрутки.');
+  const lastTurnTools = seenContexts.at(-1).filter((m) => m.role === 'tool' && m.tool_name === 'web_read');
+  assert.equal(lastTurnTools.length, 4);
+  assert.match(lastTurnTools[0].content, /Предыдущий просмотренный фрагмент сжат/);
+  assert.match(lastTurnTools[1].content, /Предыдущий просмотренный фрагмент сжат/);
+  assert.ok(lastTurnTools[3].content.length > 2000, 'newest feed scroll chunk stays full');
+});
+
+test('ToolHarness: web_act allows safe navigation, asks confirmation for mutations, and blocks captchas', async () => {
+  const acted = [];
+  const asks = [];
+  const harness = new ToolHarness({
+    webRead: async (url) => ({
+      url,
+      title: 'Board',
+      text: 'Список тредов борды',
+      actions: [{ idx: 1, kind: 'link', text: 'Тред №123', href: 'https://example.org/b/123' }],
+    }),
+    webAct: async (opts) => {
+      acted.push(opts);
+      return { ok: true, url: 'https://example.org/b/123', title: 'Тред 123', text: 'Открытый тред 123 полностью.', actionDone: { label: 'Тред №123' } };
+    },
+    askUser: async (prompt) => { asks.push(prompt); return 'no'; },
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'открой тред и отправь комментарий' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 1) return { text: '', toolCalls: [{ function: { name: 'web_act', arguments: { url: 'https://example.org/b', index: 1, target: 'Тред №123' } } }] };
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /Открытый тред 123/);
+        return { text: '', toolCalls: [{ function: { name: 'web_act', arguments: { url: 'https://example.org/b/123', target: 'Отправить комментарий', action: 'click' } } }] };
+      }
+      if (step === 3) {
+        assert.match(messages.at(-1).content, /ОТКАЗАНО ПОЛЬЗОВАТЕЛЕМ/);
+        return { text: '', toolCalls: [{ function: { name: 'web_act', arguments: { url: 'https://example.org/b/123', target: 'Verify you are human', action: 'click' } } }] };
+      }
+      assert.match(messages.at(-1).content, /ANTI_BOT/);
+      return { text: 'Тред открыла, комментарий без подтверждения не отправляла, капчу не трогаю.', toolCalls: [] };
+    },
+  });
+
+  assert.equal(acted.length, 1);
+  assert.equal(asks.length, 1);
+  assert.match(res.text, /Тред открыла/);
+});
+
+test('ToolHarness: watch_video attaches contact-sheet visionImages to loop messages and blocks URLs in isolated mode', async () => {
+  const seenMsgs = [];
+  const harness = new ToolHarness({
+    watchVideo: async ({ url }) => ({
+      ok: true,
+      title: 'Clip',
+      durationSec: 12,
+      url,
+      sheetsBase64: ['FAKE_SHEET_BASE64'],
+      sheetLabels: ['Лист 1 (00:00, 00:05, 00:10)'],
+      transcript: '[00:02] привет',
+      subtitleSource: 'whisper',
+      audioEvents: [{ startSec: 0, endSec: 5, labels: [{ tag: 'Music', ru: 'музыка', score: 0.8 }] }],
+    }),
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'глянь этот видос https://example.org/v.mp4' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      seenMsgs.push(messages);
+      if (step === 1) return { text: '', toolCalls: [{ function: { name: 'watch_video', arguments: { url: 'https://example.org/v.mp4' } } }] };
+      return { text: 'Вижу контакт-лист и слышу музыку.', toolCalls: [] };
+    },
+  });
+
+  assert.equal(res.text, 'Вижу контакт-лист и слышу музыку.');
+  const secondTurnMsgs = seenMsgs[1];
+  const imgMsg = secondTurnMsgs.find((m) => m.role === 'user' && Array.isArray(m.images));
+  assert.ok(imgMsg, 'watch_video must pass contact sheets as images into next turn');
+  assert.deepEqual(imgMsg.images, ['FAKE_SHEET_BASE64']);
+  assert.match(secondTurnMsgs.find((m) => m.role === 'tool').content, /музыка \(80%\)/);
+
+  const isoWatch = harness.getTools({ isolated: true }).find((t) => t.name === 'watch_video');
+  const blocked = await isoWatch.execute({ url: 'https://example.org/v.mp4' });
+  assert.equal(blocked.ok, false);
+});
+
+test('ToolHarness: download request without tool calls nudges web_download with pageUrl and attaches media artifacts', async () => {
+  const seenDownloadArgs = [];
+  const harness = new ToolHarness({
+    webDownload: async ({ urls, pageUrl }) => {
+      seenDownloadArgs.push({ urls, pageUrl });
+      return {
+        ok: true,
+        files: [
+          { name: 'pic.jpg', size: 2048, path: 'D:\\Capri\\downloads\\pic.jpg', artifact: { id: 'img1', kind: 'image', name: 'pic.jpg', url: '/files/img1' } },
+          { name: 'vid.mp4', size: 4096, path: 'D:\\Capri\\downloads\\vid.mp4', artifact: { id: 'vid1', kind: 'video', name: 'vid.mp4', url: '/files/vid1' } },
+        ],
+        errors: [],
+      };
+    },
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'Скачай с сайта фотки и видео и скинь: https://example.org/post/1' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 1) return { text: 'Вот ссылки на фото и видео с сайта.', toolCalls: [] };
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /web_download/);
+        return {
+          text: '',
+          toolCalls: [{ function: { name: 'web_download', arguments: { urls: ['https://example.org/pic.jpg', 'https://example.org/vid.mp4'], pageUrl: 'https://example.org/post/1' } } }],
+        };
+      }
+      return { text: 'Скачала фото и видео, прикрепила к чату.', toolCalls: [] };
+    },
+  });
+
+  assert.equal(step, 3);
+  assert.deepEqual(seenDownloadArgs, [{ urls: ['https://example.org/pic.jpg', 'https://example.org/vid.mp4'], pageUrl: 'https://example.org/post/1' }]);
+  assert.equal(res.artifacts.length, 2);
+  assert.deepEqual(res.artifacts.map((a) => a.id), ['img1', 'vid1']);
+});
+
+test('ToolHarness: web_read assigns M1/M2 mediaRefs, nudges web_download if model fakes photos after reading, and returns [[file:ID|name]] markers', async () => {
+  const seenDl = [];
+  const harness = new ToolHarness({
+    webRead: async (url) => ({
+      url,
+      title: 'Board Thread',
+      text: 'Первый пост с фотками',
+      media: [
+        { url: 'https://cdn.example.org/picA.jpg', kind: 'image' },
+        { url: 'https://cdn.example.org/picB.jpg', kind: 'image' },
+      ],
+    }),
+    webDownload: async ({ urls, pageUrl }) => {
+      seenDl.push({ urls, pageUrl });
+      return {
+        ok: true,
+        files: [
+          { name: 'picA.jpg', size: 1024, path: 'D:\\Capri\\downloads\\picA.jpg', artifact: { id: 'a1', kind: 'image', name: 'picA.jpg', url: '/files/a1' } },
+          { name: 'picB.jpg', size: 2048, path: 'D:\\Capri\\downloads\\picB.jpg', artifact: { id: 'a2', kind: 'image', name: 'picB.jpg', url: '/files/a2' } },
+        ],
+        errors: [],
+      };
+    },
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'Разбери этот тред и обсуди с фотками: https://example.org/thread/9' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 1) return { text: '', toolCalls: [{ function: { name: 'web_read', arguments: { url: 'https://example.org/thread/9' } } }] };
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /\[M1\] \[image\].*https:\/\/cdn\.example\.org\/picA\.jpg/);
+        // Model hallucinates fake markdown image instead of calling web_download
+        return { text: 'Вот фотки с треда: ![photo](https://cdn.example.org/picA.jpg)', toolCalls: [] };
+      }
+      if (step === 3) {
+        assert.match(messages.at(-1).content, /mediaRefs/);
+        return { text: '', toolCalls: [{ function: { name: 'web_download', arguments: { mediaRefs: ['M1', 'M2'] } } }] };
+      }
+      assert.match(messages.at(-1).content, /\[\[file:a1\|picA\.jpg\]\]/);
+      return { text: 'Пост 1:\n[[file:a1|picA.jpg]] [[file:a2|picB.jpg]]\nСмешная картинка.', toolCalls: [] };
+    },
+  });
+
+  assert.equal(step, 4);
+  assert.deepEqual(seenDl, [{
+    urls: ['https://cdn.example.org/picA.jpg', 'https://cdn.example.org/picB.jpg'],
+    pageUrl: 'https://example.org/thread/9',
+  }]);
+  assert.equal(res.artifacts.length, 2);
+  assert.match(res.text, /\[\[file:a1\|picA\.jpg\]\] \[\[file:a2\|picB\.jpg\]\]/);
+});
+
+test('ToolHarness: asks about open browser tabs nudge web_tabs even if model wrongly failed with pc_tool_run first', async () => {
+  const calls = [];
+  const harness = new ToolHarness({
+    webTabs: async () => {
+      calls.push('web_tabs');
+      return { browser: 'Camoufox', tabs: [{ url: 'https://2ch.su/b/', title: '/b/ - Бред' }] };
+    },
+    pcToolsEngine: {
+      probePcTool: async () => ({ ready: false, detail: 'missing' }),
+      probeBridge: async () => ({ ready: false, detail: 'missing' }),
+    },
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'Покажи список открытых вкладок в браузере' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 1) {
+        return { text: '', toolCalls: [{ function: { name: 'pc_tool_run', arguments: { action: 'probe', toolId: 'missing' } } }] };
+      }
+      if (step === 2) {
+        return { text: 'Я попыталась через инструмент ПК, но браузер недоступен.', toolCalls: [] };
+      }
+      if (step === 3) {
+        assert.match(messages.at(-1).content, /web_tabs/);
+        return { text: '', toolCalls: [{ function: { name: 'web_tabs', arguments: {} } }] };
+      }
+      return { text: 'В браузере открыта вкладка /b/ (https://2ch.su/b/).', toolCalls: [] };
+    },
+  });
+
+  assert.equal(step, 4);
+  assert.deepEqual(calls, ['web_tabs']);
+  assert.match(res.text, /https:\/\/2ch\.su\/b\//);
+});
+
+test('ToolHarness: web_read passes post context for mediaRefs, web_download sends preview sheet to vision, and unembedded web_download noise is dropped', async () => {
+  const seenMsgs = [];
+  const harness = new ToolHarness({
+    webRead: async (url) => ({
+      url,
+      title: 'Thread',
+      text: 'Пост 1 про кота. Пост 2 про рекламу.',
+      media: [
+        { url: 'https://cdn.example.org/cat.jpg', kind: 'image', context: 'Пост 1 про кота' },
+        { url: 'https://cdn.example.org/ad.jpg', kind: 'image', context: 'Пост 2 про рекламу' },
+      ],
+    }),
+    webDownload: async () => ({
+      ok: true,
+      previewSheetBase64: 'FAKE_IMG_SHEET',
+      files: [
+        { name: 'cat.jpg', mime: 'image/jpeg', size: 1024, path: 'D:\\Capri\\downloads\\cat.jpg', artifact: { id: 'a1', kind: 'image', name: 'cat.jpg', url: '/files/a1' } },
+        { name: 'ad.jpg', mime: 'image/jpeg', size: 1024, path: 'D:\\Capri\\downloads\\ad.jpg', artifact: { id: 'a2', kind: 'image', name: 'ad.jpg', url: '/files/a2' } },
+      ],
+      errors: [],
+    }),
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'Разбери тред про кота и покажи фотку: https://example.org/t/1' }],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      seenMsgs.push(messages);
+      if (step === 1) return { text: '', toolCalls: [{ function: { name: 'web_read', arguments: { url: 'https://example.org/t/1' } } }] };
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /\[M1\] \[image\] \{пост: "Пост 1 про кота"\}/);
+        return { text: '', toolCalls: [{ function: { name: 'web_download', arguments: { mediaRefs: ['M1', 'M2'] } } }] };
+      }
+      const previewMsg = messages.find((m) => m.role === 'user' && Array.isArray(m.images));
+      assert.ok(previewMsg && previewMsg.images[0] === 'FAKE_IMG_SHEET');
+      // After inspecting preview, model embeds ONLY cat.jpg and rejects ad.jpg
+      return { text: 'Вот кот из первого поста:\n[[file:a1|cat.jpg]]', toolCalls: [] };
+    },
+  });
+
+  assert.equal(step, 3);
+  assert.deepEqual(res.artifacts.map((a) => a.id), ['a1']);
+});
+
+test('ToolHarness: follow-up media request ("скинь ещё видео") after web chat nudges web_download and preserves new artifacts even if text mentions stale file tag', async () => {
+  const harness = new ToolHarness({
+    webDownload: async ({ urls }) => ({
+      ok: true,
+      files: urls.map((u, i) => ({
+        name: `vid${i + 1}.mp4`,
+        mime: 'video/mp4',
+        size: 4096,
+        path: `D:\\Capri\\downloads\\vid${i + 1}.mp4`,
+        artifact: { id: `new${i + 1}`, kind: 'video', name: `vid${i + 1}.mp4`, url: `/files/new${i + 1}` },
+      })),
+      errors: [],
+    }),
+  });
+
+  let step = 0;
+  const res = await harness.runLoop({
+    messages: [
+      { role: 'user', content: 'Разбери https://2ch.su/b/ и скинь фотки' },
+      { role: 'assistant', content: 'Вот посты с первой страницы [вложено: old.jpg]' },
+      { role: 'user', content: 'Скинь ещё видео' },
+    ],
+    ctx: { webNode: 'main' },
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 1) return { text: 'Могу скинуть ещё ролики с треда.', toolCalls: [] };
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /web_download/);
+        return { text: '', toolCalls: [{ function: { name: 'web_download', arguments: { urls: ['https://2ch.su/b/src/1.mp4', 'https://2ch.su/b/src/2.mp4'] } } }] };
+      }
+      // Model echoes stale tag from earlier turn instead of new IDs -> new artifacts must NOT be stripped
+      return { text: 'Вот ещё два видео: [[file:old_id|old.jpg]]', toolCalls: [] };
+    },
+  });
+
+  assert.equal(step, 3);
+  assert.deepEqual(res.artifacts.map((a) => a.id), ['new1', 'new2']);
+});

@@ -381,3 +381,171 @@ test('searxResults: direct links from our SearXNG page, one per site, its engine
   assert.equal(r[0].engine, 'google cse, yahoo (SearXNG, браузер)');
   assert.equal(browser.searchAt('http://192.168.0.107:8888/search?q={q}&safesearch=0', 'a b'), 'http://192.168.0.107:8888/search?q=a%20b&safesearch=0');
 });
+
+test('browser.read blocks direct archive/pdf URLs and Content-Disposition attachments before page.goto', async () => {
+  let visited = 0;
+  const s = await browser.openSession({
+    app, pick, ...fast,
+    headProbe: async (u) => (u.includes('DownloadPublicFile') ? 'файл/вложение (application/pdf) — автоскачивание при просмотре отключено' : ''),
+    launch: async () => {
+      const page = {
+        goto: async () => { visited += 1; },
+        title: async () => 'Ok',
+        evaluate: async () => '',
+        close: async () => {},
+        url: () => 'https://ok.example/',
+      };
+      return { pages: () => [page], newPage: async () => page, close: async () => {} };
+    },
+  });
+  try {
+    const pdfRes = await s.read('https://epsd.kz/Download/DownloadPublicFile?id=1');
+    assert.match(pdfRes.blocked, /автоскачивание/);
+    const zipRes = await s.read('https://example.com/archive.zip');
+    assert.match(zipRes.blocked, /web_download/);
+    assert.equal(visited, 0);
+  } finally {
+    await s.close();
+  }
+});
+
+test('browser.openTabs lists open pages and read reuses open tab + scrolls feeds without closing or reloading', async () => {
+  browser.forgetWindows();
+  let gotoCalls = 0;
+  let closedUserTab = false;
+  let scrollStep = 0;
+  const markUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!--${browser.WINDOW_MARK}--><title>Окно</title>`)}`;
+  const markPage = { url: () => markUrl, title: async () => 'Окно Капри', mainFrame: () => ({ browsingContext: { windowId: 'w1' } }) };
+  const userFeedPage = {
+    url: () => 'https://x.com/home',
+    title: async () => 'Home / X',
+    goto: async () => { gotoCalls += 1; },
+    close: async () => { closedUserTab = true; },
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes('scrollBy')) {
+        scrollStep += 1;
+        return true;
+      }
+      if (src.includes('document.querySelectorAll')) return [];
+      if (scrollStep === 0) return { text: `${'Первый твит в ленте достаточной длины. '.repeat(4)}\n${'Второй твит на первом экране. '.repeat(3)}`, scrollY: 0, scrollHeight: 2000, innerHeight: 800 };
+      if (scrollStep === 1) return { text: `${'Второй твит на первом экране. '.repeat(3)}\n${'Третий пост появился после скролла. '.repeat(3)}`, scrollY: 700, scrollHeight: 2600, innerHeight: 800 };
+      return { text: `${'Третий пост появился после скролла. '.repeat(7)}\nЧетвёртый пост в самом низу ленты.`, scrollY: 1400, scrollHeight: 2600, innerHeight: 800 };
+    },
+  };
+  const fakeCtx = {
+    connected: true,
+    once() {},
+    disconnect: async () => {},
+    defaultBrowserContext: () => ({
+      pages: async () => [markPage, userFeedPage],
+      newPage: async () => markPage,
+    }),
+  };
+  const s = await browser.openSession({
+    app, pick, ...fast,
+    profile: 'C:/p/MAIN-SCROLL',
+    port: 9412,
+    connect: async () => fakeCtx,
+  });
+  try {
+    const tabs = await s.openTabs();
+    assert.deepEqual(tabs, [{ url: 'https://x.com/home', title: 'Home / X' }]);
+    const res = await s.read('https://x.com/home', { scrollSteps: 2, scrollDelayMs: 0, chars: 220 });
+    assert.equal(gotoCalls, 0);
+    assert.equal(closedUserTab, false);
+    assert.equal(res.reusedOpenTab, true);
+    assert.equal(res.scrolledSteps, 2);
+    assert.equal(res.hasMore, true);
+    assert.match(res.text, /Первый твит/);
+    const page2 = await s.read('https://x.com/home', { offset: res.text.length, chars: 400 });
+    assert.match(page2.text, /Четвёртый пост/);
+    assert.equal(page2.hasMore, false);
+  } finally {
+    await s.close();
+    assert.equal(closedUserTab, false);
+  }
+});
+
+test('browser.act clicks links/buttons on open tab, blocks captchas, and classifyWebActionRisk gates mutations', async () => {
+  assert.equal(browser.classifyWebActionRisk({ label: '/vg/ Видеоигры', kind: 'link' }).level, 'safe');
+  assert.equal(browser.classifyWebActionRisk({ label: 'Поиск по форуму', kind: 'button' }).level, 'safe');
+  assert.equal(browser.classifyWebActionRisk({ label: 'Отправить комментарий', kind: 'button' }).level, 'confirm');
+  assert.equal(browser.classifyWebActionRisk({ label: 'Verify you are human', kind: 'button' }).level, 'blocked');
+
+  browser.forgetWindows();
+  let currentUrl = 'https://forum.example/b';
+  const markUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!--${browser.WINDOW_MARK}--><title>Окно</title>`)}`;
+  const markPage = { url: () => markUrl, title: async () => 'Окно Капри', mainFrame: () => ({ browsingContext: { windowId: 'w1' } }) };
+  const livePage = {
+    url: () => currentUrl,
+    title: async () => (currentUrl.endsWith('/vg') ? 'Видеоигры /vg/' : 'Бред /b/'),
+    goto: async () => {},
+    close: async () => {},
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (arg && typeof arg === 'object' && 'actKind' in arg) {
+        if (arg.idx === 99) return { ok: false, blocked: true, error: 'Проверки «не робот» и капчи не нажимаются автоматически.' };
+        currentUrl = 'https://forum.example/vg';
+        return { ok: true, kind: 'link', label: '/vg/ Видеоигры', href: currentUrl };
+      }
+      if (src.includes('data-capri-idx')) return [{ idx: 1, kind: 'link', text: '/vg/ Видеоигры', href: 'https://forum.example/vg' }];
+      if (src.includes('document.querySelectorAll')) return [];
+      return { text: currentUrl.endsWith('/vg') ? 'Добро пожаловать на борду /vg/ в новом окне.' : 'Стартовая страница /b/ со списком борд.', scrollY: 0, scrollHeight: 800, innerHeight: 800 };
+    },
+  };
+  const fakeCtx = {
+    connected: true,
+    once() {},
+    disconnect: async () => {},
+    defaultBrowserContext: () => ({ pages: async () => [markPage, livePage], newPage: async () => markPage }),
+  };
+  const s = await browser.openSession({ app, pick, ...fast, profile: 'C:/p/MAIN-ACT', port: 9415, connect: async () => fakeCtx });
+  try {
+    const res = await s.act({ url: 'https://forum.example/b', index: 1, waitMs: 0 });
+    assert.equal(res.ok, true);
+    assert.equal(res.url, 'https://forum.example/vg');
+    assert.match(res.text, /борду \/vg\//);
+  } finally {
+    await s.close();
+  }
+});
+
+test('browser.capturePlayer clicks Play, sniffs m3u8 network stream, or burst-captures player frames', async () => {
+  browser.forgetWindows();
+  let clicked = false;
+  let respHandler = null;
+  const markUrl = `data:text/html;charset=utf-8,${encodeURIComponent(`<!--${browser.WINDOW_MARK}--><title>Окно</title>`)}`;
+  const markPage = { url: () => markUrl, title: async () => 'Окно Капри', mainFrame: () => ({ browsingContext: { windowId: 'w1' } }) };
+  const playerPage = {
+    url: () => 'https://stream.example/watch/1',
+    title: async () => 'Live Clip',
+    goto: async () => {},
+    close: async () => {},
+    on: (ev, fn) => { if (ev === 'response') respHandler = fn; },
+    off: () => {},
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes('ytp-play-button')) {
+        clicked = true;
+        respHandler?.({ url: () => 'https://cdn.example/live/playlist.m3u8', headers: () => ({ 'content-type': 'application/vnd.apple.mpegurl' }) });
+        return;
+      }
+      return { title: 'Live Clip', text: 'Player page ready', srcs: [] };
+    },
+  };
+  const fakeCtx = {
+    connected: true,
+    once() {},
+    disconnect: async () => {},
+    defaultBrowserContext: () => ({ pages: async () => [markPage, playerPage], newPage: async () => markPage }),
+  };
+  const s = await browser.openSession({ app, pick, ...fast, profile: 'C:/p/MAIN-CAP', port: 9416, connect: async () => fakeCtx });
+  try {
+    const cap = await s.capturePlayer('https://stream.example/watch/1', { sniffMs: 0 });
+    assert.equal(clicked, true);
+    assert.equal(cap.streamUrl, 'https://cdn.example/live/playlist.m3u8');
+  } finally {
+    await s.close();
+  }
+});

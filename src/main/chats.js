@@ -34,7 +34,7 @@ function add(store, message, now = Date.now()) {
   if (!content || !['user', 'assistant'].includes(message?.role)) return store;
   // where it was said: 'phone' (the bridge, phone.js) or the PC; each has chats of its own ("Forget our
   // conversations" is the PC's)
-  const via = message.via === 'phone' ? 'phone' : undefined;
+  const via = ['phone', 'agent'].includes(message?.via) ? message.via : undefined;
   let last = store.chats.findLast((chat) => chat.via === via);
   if (!last || (!via && store.fresh) || now - last.updated > GAP_MS || last.messages.length >= MAX_MESSAGES) {
     last = { id: `${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`, started: now, updated: now, messages: [], ...(via && { via }) };

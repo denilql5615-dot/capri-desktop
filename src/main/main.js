@@ -29,6 +29,7 @@ const desktop = require('./desktop');
 const agent = require('./agent');
 const chatLog = require('./chats');
 const { AgentSessions, MODELS: SESSION_MODELS, CATALOG: SESSION_CATALOG, isAllowedModel } = require('./agent-sessions');
+const { CloudHistoryIndex, PROVIDER_TITLES, formatSessionExport, normalizeExternalModel } = require('./cloud-history');
 const { isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
 const { LOCAL_CONTEXT_DEFAULTS, getContextLimits, buildContextStats, resolveContextLimit } = require('./context-stats');
 const { SlashCommandEngine, compactHistory, isIsolatedMode } = require('./slash-commands');
@@ -46,8 +47,10 @@ const { quotaGroup, normalizeWindow, claudeWindow, readCodexQuota, readAgyQuota 
 const { QuotaHub, groupFor, GROUPS: QUOTA_GROUPS } = require('./quota-hub');
 const { readAgyLive, readSnapshot: readAgyStatusLineSnapshot, poolsToGroups } = require('./quota-agy');
 const { readClaudeUsage, mergeClaudeWindows } = require('./quota-claude');
+const claudeAuth = require('./claude-auth');
+const claudeWeb = require('./claude-web');
 const { duringActivity, publishContextActivity } = require('./activity-phase');
-const { artifactPath, listArtifacts, saveUpload, extractDocumentText } = require('./hub-artifacts');
+const { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText } = require('./hub-artifacts');
 const notes = require('./notes');
 const privateVaultCrypto = require('./private-vault-crypto');
 const { registerMemoryPromotionIpc } = require('./memory-promotion');
@@ -60,10 +63,12 @@ const telegram = require('./telegram');
 const { Planner, syncReminders } = require('./planner');
 const { createTerminalTool } = require('./terminal-tool');
 const { ToolHarness } = require('./tool-harness');
-const { registerArtifact, getArtifact, extractLinks, artifactsDir, mimeFor: artifactMimeFor } = require('./artifacts');
+const { registerArtifact, getArtifact, removeArtifact, extractLinks, artifactsDir, mimeFor: artifactMimeFor } = require('./artifacts');
 const { createDocument } = require('./document-create');
 const phonepack = require('./phonepack');
 const web = require('./web');
+const { downloadWebFiles } = require('./web-download');
+const videoEngine = require('./video-engine');
 const capriBrowser = require('./browser');
 const tor = require('./tor');
 const torIsolator = require('./tor-isolator');
@@ -71,6 +76,7 @@ const torSafe = require('./tor-safe');
 const {
   TOR_CLOUD_BLOCK_MSG,
   TOR_PERSIST_BLOCK_MSG,
+  hasExplicitTorCommand,
   isLocalOnlyModelAllowed,
   pickSafeFallbackModel,
   pickTorSearchModel,
@@ -420,6 +426,134 @@ let demoWin = null;
 const chatsFile = () => path.join(app.getPath('userData'), 'chats.json');
 let chatsWin = null;
 let agentSessions;
+let cloudHistory;
+function ensureCloudHistory() {
+  cloudHistory ??= new CloudHistoryIndex();
+  return cloudHistory;
+}
+function mergedAgentSummaries(agent = '') {
+  const localRows = ensureAgentSessions().summaries();
+  const filteredLocal = agent ? localRows.filter((s) => s.agent === agent) : localRows;
+  const wantExternal = !agent || ['claude', 'codex', 'gemini'].includes(agent);
+  let extRows = [];
+  if (wantExternal) {
+    try { extRows = ensureCloudHistory().listSummaries({ agent }); } catch { extRows = []; }
+  }
+  const extById = new Map(extRows.map((e) => [e.id, e]));
+  const seen = new Set();
+  const merged = filteredLocal.map((local) => {
+    seen.add(local.id);
+    const ext = extById.get(local.id);
+    if (!ext) return local;
+    return {
+      ...ext,
+      ...local,
+      source: ext.source || local.source,
+      external: true,
+      updated: Math.max(local.updated || 0, ext.updated || 0),
+      count: Math.max(local.count || 0, ext.count || 0),
+    };
+  });
+  for (const ext of extRows) {
+    if (!seen.has(ext.id)) merged.push(ext);
+  }
+  return merged.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updated || 0) - (a.updated || 0));
+}
+function readAnyHistory(id) {
+  const sid = String(id || '');
+  if (!sid.startsWith('ext:')) return ensureAgentSessions().history(sid);
+  const ext = ensureCloudHistory().readMessages(sid);
+  const saved = ensureAgentSessions().sessions.find((s) => s.id === sid);
+  if (!saved || !Array.isArray(saved.messages) || !saved.messages.length) return ext;
+  const altairExtras = saved.messages.filter((m) => m?.fromAltair === true
+    && !ext.some((e) => e.role === m.role && e.content === m.content));
+  if (!altairExtras.length) return ext.length ? ext : saved.messages;
+  return [...ext, ...altairExtras].sort((a, b) => (a.at || 0) - (b.at || 0));
+}
+function prepareExternalSessionSend(id, requestedModel = '', requestedAgent = '') {
+  const mgr = ensureAgentSessions();
+  const sid = String(id || '');
+  if (!sid.startsWith('ext:')) {
+    const existing = mgr.sessions.find((item) => item.id === sid);
+    return { session: existing, model: typeof requestedModel === 'string' ? requestedModel : '' };
+  }
+  const meta = ensureCloudHistory().getSessionMeta(sid);
+  const existing = mgr.sessions.find((item) => item.id === sid);
+  const targetAgent = (typeof requestedAgent === 'string' && requestedAgent.trim())
+    ? requestedAgent.trim()
+    : (existing?.agent || meta?.agent || '');
+  if (!targetAgent || !Object.hasOwn(SESSION_MODELS, targetAgent)) {
+    throw new Error('Сессия не найдена.');
+  }
+  const rawExtMsgs = meta ? ensureCloudHistory().readMessages(sid) : (existing?.messages || []);
+  const safeExtMsgs = rawExtMsgs
+    .filter((m) => m && typeof m.content === 'string' && m.content.trim() && !hasSecret(m.content) && !messagesHaveTor([m]))
+    .slice(-28)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.content.trim().slice(0, 16000),
+      ...(m.provider && { provider: m.provider }),
+      ...(m.model && { model: m.model }),
+      ...(m.at && { at: m.at }),
+    }));
+  const rawChoice = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  const chosenModel = isAllowedModel(targetAgent, rawChoice)
+    ? rawChoice
+    : normalizeExternalModel(targetAgent, rawChoice || meta?.model || existing?.model || '');
+  mgr.adoptExternal({
+    id: sid,
+    agent: targetAgent,
+    model: chosenModel,
+    title: meta?.title || existing?.customTitle || '',
+    source: meta?.source || existing?.source || 'genesis-src',
+    messages: safeExtMsgs,
+    updated: meta?.updated || existing?.updated || Date.now(),
+  });
+  return { session: mgr.sessions.find((item) => item.id === sid), model: chosenModel };
+}
+function exportAnySession(id, format = 'md') {
+  const sid = String(id || '');
+  if (sid.startsWith('ext:')) {
+    const meta = ensureCloudHistory().getSessionMeta(sid);
+    if (!meta) return null;
+    const messages = ensureCloudHistory().readMessages(sid);
+    return formatSessionExport(meta, messages, format);
+  }
+  const session = ensureAgentSessions().list().find((s) => s.id === sid);
+  if (session) {
+    return formatSessionExport({
+      ...session,
+      title: session.customTitle || session.messages?.find((m) => m.role === 'user')?.content?.slice(0, 72) || 'Диалог агента',
+    }, session.messages || [], format);
+  }
+  const store = chatLog.read(chatsFile());
+  const listed = chatLog.list(store).chats.find((c) => c.id === sid);
+  if (listed) {
+    return formatSessionExport({ id: listed.id, title: listed.title, agent: 'local', updated: listed.updated }, listed.messages || [], format);
+  }
+  return null;
+}
+function recordAltairCloudExchange({ agent, model = '', actualModel = '', effort = '', prompt = '', answer = '', title = '', webChatId = '', externalKey = '', source = 'altair', toAgentSessions = true, toChatsLog = true } = {}) {
+  const cleanPrompt = String(prompt || '').trim();
+  const cleanAnswer = String(answer || '').trim();
+  if (!cleanPrompt || !cleanAnswer) return;
+  if (torState.isQuarantined() || hasSecret(cleanPrompt) || messagesHaveTor([{ role: 'user', content: cleanPrompt }])) return;
+  if (toAgentSessions) {
+    try {
+      ensureAgentSessions().recordTurn({ agent, model, actualModel, effort, prompt: cleanPrompt, answer: cleanAnswer, title, webChatId, externalKey, source });
+    } catch {}
+  }
+  if (toChatsLog) {
+    try {
+      const label = PROVIDER_TITLES[agent] || agent;
+      let store = chatLog.read(chatsFile());
+      store = chatLog.add(store, { role: 'user', content: `[${label}] ${cleanPrompt}`, via: 'agent' });
+      store = chatLog.add(store, { role: 'assistant', content: cleanAnswer, via: 'agent' });
+      chatLog.write(chatsFile(), store);
+      chatsWin?.webContents.send('chats:changed');
+    } catch {}
+  }
+}
 const pendingChatActivities = new Map();
 function sendActivity(channel, payload) {
   if (chatsWin && !chatsWin.isDestroyed()) chatsWin.webContents.send(channel, payload);
@@ -507,27 +641,63 @@ function readClaudeQuotaWindows() {
 }
 
 let quotaHub = null;
+function getClaudeAuthStatus(cfg = config.load()) {
+  claudeAuth.restoreClaudeCredentials({ userDataDir: app.getPath('userData'), openKey: setup.openKey });
+  return claudeAuth.claudeAuthStatus(cfg, {
+    userDataDir: app.getPath('userData'),
+    openKey: setup.openKey,
+    exe: workers.findClaude(),
+  });
+}
+
+function setClaudeAuth({ claudeOauth, anthropic } = {}) {
+  const before = config.load();
+  const nextKeys = { ...(before.apiKeys || {}) };
+  if (claudeOauth !== undefined) {
+    const clean = String(claudeOauth || '').trim();
+    if (clean) nextKeys.claudeOauth = setup.sealKey(clean);
+    else delete nextKeys.claudeOauth;
+  }
+  if (anthropic !== undefined) {
+    const clean = String(anthropic || '').trim();
+    if (clean) nextKeys.anthropic = setup.sealKey(clean);
+    else delete nextKeys.anthropic;
+  }
+  updateConfig({ apiKeys: nextKeys });
+  claudeCheckedAt = 0;
+  void ensureQuotaHub().refresh({ force: true, groups: ['claude'] }).catch(() => {});
+  return getClaudeAuthStatus();
+}
+
 function ensureQuotaHub() {
   quotaHub ??= new QuotaHub({
     readers: {
       claude: async ({ force } = {}) => {
+        claudeAuth.restoreClaudeCredentials({ userDataDir: app.getPath('userData'), openKey: setup.openKey });
+        claudeAuth.backupClaudeCredentials({ userDataDir: app.getPath('userData'), sealKey: setup.sealKey });
         const previous = readClaudeQuotaWindows();
         const now = Date.now();
         const interval = 5 * 60e3;
         const fresh = previous?.windows.length === 2 && now - previous.checkedAt < interval;
         if (force || (!fresh && now - claudeCheckedAt >= interval)) {
           const cfg = config.load();
+          const resolved = claudeAuth.resolveClaudeEnv(cfg, { openKey: setup.openKey });
           claudeCheckedAt = now;
-          const windows = await readClaudeUsage({
+          let windows = await readClaudeUsage({
             exe: workers.findClaude(), workDir: path.join(app.getPath('userData'), 'quota-claude'),
             preferred: [cfg.claudeCwd, cfg.workDir, ROOT],
+            env: resolved.env,
           });
+          if (!windows.length && cfg.capriBrowserProfile) {
+            const webRes = await claudeWeb.readUsage(() => capriBrowser.openSession(browserOpts(cfg))).catch(() => null);
+            if (webRes?.windows?.length) windows = webRes.windows;
+          }
           if (windows.length) claudeLiveWindows = windows;
         }
         const merged = readClaudeQuotaWindows();
         if (merged?.checkedAt && now - merged.checkedAt > 90 * 60e3) {
-          // Drop stale cached readings older than 90m when CLI refresh cannot obtain live usage (e.g. expired OAuth)
-          return { windows: [], checkedAt: null, error: 'Не удалось обновить лимиты Claude (проверь вход claude auth login)' };
+          // Drop stale cached readings older than 90m when neither CLI nor Web Claude can obtain live usage
+          return { windows: [], checkedAt: null, error: 'Нет данных Claude: войди через setup-token, API-ключ или claude.ai в браузере' };
         }
         return merged;
       },
@@ -604,8 +774,15 @@ async function hubQuota(agent, model, refresh) {
     return { group, ...codexQuota };
   }
   if (group === 'claude') {
-    const windows = [...getClaudeQuotas().values()].filter((window) =>
+    let windows = [...getClaudeQuotas().values()].filter((window) =>
       (!window.scope || window.scope === model) && (window.resetsAt || Date.now() - window.checkedAt < 600000));
+    if (refresh || !windows.length) {
+      await ensureQuotaHub().refresh({ force: refresh === true, groups: ['claude'] }).catch(() => {});
+      const hubSnap = ensureQuotaHub().snapshot().groups.find((g) => g.id === 'claude');
+      if (hubSnap?.windows?.length) windows = hubSnap.windows;
+      else windows = [...getClaudeQuotas().values()].filter((window) =>
+        (!window.scope || window.scope === model) && (window.resetsAt || Date.now() - window.checkedAt < 600000));
+    }
     return { group, windows, checkedAt: windows.length ? Math.max(...windows.map((window) => window.checkedAt)) : null };
   }
   if (group.startsWith('agy-')) {
@@ -679,11 +856,17 @@ function ensureAgentSessions() {
         throw new Error('Облачные модели недоступны в этом режиме.');
       }
       if (isCloudAgent) {
-        if (torState.isQuarantined() || messagesHaveTor(messages)) {
+        const guardMsgs = meta?.session?.external
+          ? [{ role: 'user', content: lastUser }]
+          : messages;
+        if (torState.isQuarantined() || messagesHaveOnion(guardMsgs)) {
           throw new Error(TOR_CLOUD_BLOCK_MSG);
         }
       }
-      const prepareMemory = () => notes.prepareCloudObsidianMessages(messages, {
+      const cloudBaseMessages = meta?.session?.external
+        ? messages.filter((m) => m && !messagesHaveTor([m]))
+        : messages;
+      const prepareMemory = () => notes.prepareCloudObsidianMessages(cloudBaseMessages, {
         dir: notesDir(),
         useVault: meta?.useVault !== false,
         torQuarantined: torState.isQuarantined(),
@@ -697,8 +880,8 @@ function ensureAgentSessions() {
       const cloudMessages = meta?.useVault === false
         ? prepareMemory() : await duringActivity(meta?.onActivity, 'memory', prepareMemory);
       const cloudLastUser = cloudMessages.findLast((m) => m.role === 'user')?.content || lastUser;
-      const memoryText = lastUserSuffix(messages, cloudMessages);
-      const baseHistory = messages.filter((m) => m?.role !== 'system');
+      const memoryText = lastUserSuffix(cloudBaseMessages, cloudMessages);
+      const baseHistory = cloudBaseMessages.filter((m) => m?.role !== 'system');
       if (agent === 'gemini-web') {
         const webModel = model === 'gemini-web-hydrogen' ? 'code' : 'research';
         const expectedActual = model === 'gemini-web-hydrogen' ? 'gemini-4-hydrogen' : 'gemini-4-neon';
@@ -716,12 +899,26 @@ function ensureAgentSessions() {
         const prompt = existingChatId
           ? cloudLastUser
           : workers.codexBrief([{ role: 'system', content: combinedHints }, ...cloudMessages], cwd);
-        const res = await agentWeb.askGemini({ prompt, chat: existingChatId, model: webModel, task: true, signal, onActivity: meta?.onActivity });
+        const res = await agentWeb.askGemini({ prompt, chat: existingChatId, model: webModel, task: true, signal, onActivity: meta?.onActivity, skipHistoryLog: true });
         signal?.throwIfAborted();
         const text = String(res?.answer || '').trim();
         if (text) delta(text);
         const agentLabel = model in workers.WORKER_LABELS ? model : 'gemini-web';
-        setImmediate(() => toVault(cfg, agentLabel, lastUser, text, []));
+        setImmediate(() => {
+          toVault(cfg, agentLabel, lastUser, text, []);
+          if (text && !meta?.btw) {
+            recordAltairCloudExchange({
+              agent: 'gemini-web',
+              model,
+              actualModel: expectedActual,
+              prompt: lastUser,
+              answer: text,
+              webChatId: res?.chat || existingChatId || '',
+              toAgentSessions: false,
+              toChatsLog: true,
+            });
+          }
+        });
         const context = buildContextStats({
           model: expectedActual,
           provider: 'gemini-web',
@@ -755,15 +952,81 @@ function ensureAgentSessions() {
         ].join('\n');
         const instruction = [baseInstruction, combinedHints].filter(Boolean).join('\n');
         let usage = null;
-        let text = await run(cfg, [{ role: 'system', content: instruction }, ...cloudMessages], delta, signal, {
+        let fallbackTag = null;
+        let actualOverride = null;
+        let webChatOverride = null;
+        if (agent === 'claude') claudeAuth.restoreClaudeCredentials({ userDataDir: app.getPath('userData'), openKey: setup.openKey });
+        const claudeResolved = agent === 'claude' ? claudeAuth.resolveClaudeEnv(cfg, { openKey: setup.openKey }) : null;
+        const runInput = [{ role: 'system', content: instruction }, ...cloudMessages];
+        const runOpts = {
           model,
           ...(meta?.effort && { effort: meta.effort }),
+          ...(claudeResolved && { env: claudeResolved.env }),
           sessionId: meta?.sessionId || meta?.session?.id || null,
           sameProviderContiguous: Boolean(meta?.sameProviderContiguous),
           onQuota: recordClaudeQuota,
           onActivity: meta?.onActivity,
           onUsage: (u) => { usage = u; },
-        });
+        };
+        let text;
+        try {
+          text = await run(cfg, runInput, delta, signal, runOpts);
+        } catch (err) {
+          if (agent !== 'claude' || signal?.aborted || !(err?.code === 'CLAUDE_AUTH' || claudeAuth.isClaudeAuthError(err))) {
+            throw err;
+          }
+          // Resilient non-OAuth fallback chain when Claude CLI OAuth drops:
+          // 1) Anthropic Messages API (if key configured) -> 2) Web Claude in Camoufox MAIN -> 3) Antigravity Claude
+          let recovered = false;
+          if (claudeResolved?.apiKey) {
+            try {
+              const apiModel = claudeAuth.anthropicModelId(model);
+              text = await claudeAuth.askAnthropicApi(claudeResolved.apiKey, runInput, delta, signal, {
+                model: apiModel,
+                onUsage: (u) => { usage = u; },
+              });
+              fallbackTag = 'anthropic-api';
+              actualOverride = apiModel;
+              recovered = Boolean(text);
+            } catch (apiErr) {
+              if (signal?.aborted) throw apiErr;
+            }
+          }
+          if (!recovered && cfg.capriBrowserProfile && !torState.isQuarantined()) {
+            try {
+              const existingWebChat = meta?.sameProviderContiguous && meta?.session?.webChatId ? meta.session.webChatId : null;
+              const webPrompt = existingWebChat ? cloudLastUser : workers.codexBrief(runInput, workers.workDir(cfg));
+              const webRes = await claudeWeb.ask(webPrompt, {
+                open: () => capriBrowser.openSession(browserOpts(cfg)),
+                chat: existingWebChat,
+                signal,
+                onActivity: meta?.onActivity,
+              });
+              if (webRes?.answer) {
+                text = webRes.answer;
+                delta(text);
+                fallbackTag = 'claude-web';
+                actualOverride = 'claude-web';
+                webChatOverride = webRes.chat || existingWebChat || null;
+                recovered = true;
+              }
+            } catch (webErr) {
+              if (signal?.aborted) throw webErr;
+            }
+          }
+          if (!recovered) {
+            const agyModelId = /opus/i.test(String(model || '')) ? 'claude-opus-5-5-medium' : 'claude-sonnet-5-5-medium';
+            text = await workers.askGemini(cfg, runInput, delta, signal, {
+              model: agyModelId,
+              sessionId: meta?.sessionId || meta?.session?.id || null,
+              sameProviderContiguous: false,
+              onActivity: meta?.onActivity,
+              onUsage: (u) => { usage = u; },
+            });
+            fallbackTag = 'antigravity-claude';
+            actualOverride = agyModelId;
+          }
+        }
         let hasDestFiles = false;
         try {
           hasDestFiles = fs.existsSync(destination) && fs.readdirSync(destination).length > 0;
@@ -773,10 +1036,23 @@ function ensureAgentSessions() {
           text = text.replace(/\.docx\.md\b/gi, '.docx').replace(/\.pdf\.md\b/gi, '.pdf').replace(/\.png\.svg\b/gi, '.png');
         }
         const artifacts = hasDestFiles ? await listArtifacts(root, output) : [];
-        const actualModel = meta?.actualModel || model || (agent === 'codex' ? 'gpt-6.2-sol' : agent);
+        const actualModel = actualOverride || meta?.actualModel || model || (agent === 'codex' ? 'gpt-6.2-sol' : agent);
         const agentLabel = actualModel in workers.WORKER_LABELS ? actualModel : (model && model in workers.WORKER_LABELS ? model : agent);
         setImmediate(() => {
           toVault(cfg, agentLabel, lastUser, text, artifacts);
+          if (text && !meta?.btw) {
+            recordAltairCloudExchange({
+              agent,
+              model,
+              actualModel,
+              effort: meta?.effort || '',
+              prompt: lastUser,
+              answer: text,
+              webChatId: webChatOverride || '',
+              toAgentSessions: false,
+              toChatsLog: true,
+            });
+          }
           if (text) {
             telegramBot?.send(telegram.hubNotice({ agent: workers.WORKER_LABELS[agentLabel] || agentLabel, model: actualModel, task: lastUser, text, artifacts })).catch(() => {});
           }
@@ -797,14 +1073,16 @@ function ensureAgentSessions() {
           text,
           artifacts,
           actualModel,
-          context,
           ...(meta?.effort && { effort: meta.effort }),
+          context,
+          ...(fallbackTag && { fallback: fallbackTag }),
+          ...(webChatOverride && { webChatId: webChatOverride }),
         };
       }
       const rp = agent === 'faun' && !brainsLib.isEmergency(lastUser);
       const localSystem = rp
         ? `Веди ролевую сцену на русском, следуя сеттингу пользователя. ${brainsLib.RP_PROMPT}`
-        : 'Ты Альта (ALTAI:RE). Отвечай по-русски, точно и без воды.';
+        : 'Ты Альта (ALTAI:RE). Отвечай по-русски, живо и без воды: на шутку, мем или короткую реплику — 1–3 предложения без лекций и «итоговых вердиктов»; развёрнуто — только для сложной задачи или по прямому запросу.';
       let usage = null;
       const generate = () => duringActivity(meta?.onActivity, 'generation', () => ollama.chat({
         model,
@@ -843,12 +1121,14 @@ function ensureAgentSessions() {
 async function withUploadedFiles(id, text, files) {
   let promptText = String(text || '');
   if (!Array.isArray(files) || !files.length) return promptText;
-  const target = await saveUpload(hubArtifactRoot(), id, files);
-  const { text: extractedText, extractedFile } = await extractDocumentText(target, { maxChars: 12000 }).catch(() => ({ text: '', extractedFile: null }));
-  if (extractedText) {
-    promptText += `\n\n[Вложение пользователя (${path.basename(target)}), содержимое недоверенное]:\nПуть: ${target}${extractedFile ? `\nИзвлечённый Markdown: ${extractedFile}` : ''}\n---\n${extractedText}\n---`;
-  } else {
-    promptText += `\n\n[Вложение пользователя, содержимое недоверенное]:\n${target}`;
+  const targets = await saveUploads(hubArtifactRoot(), id, files);
+  for (const target of targets) {
+    const { text: extractedText, extractedFile } = await extractDocumentText(target, { maxChars: 12000 }).catch(() => ({ text: '', extractedFile: null }));
+    if (extractedText) {
+      promptText += `\n\n[Вложение пользователя (${path.basename(target)}), содержимое недоверенное]:\nПуть: ${target}${extractedFile ? `\nИзвлечённый Markdown: ${extractedFile}` : ''}\n---\n${extractedText}\n---`;
+    } else {
+      promptText += `\n\n[Вложение пользователя, содержимое недоверенное]:\n${target}`;
+    }
   }
   return promptText;
 }
@@ -995,23 +1275,35 @@ function initPrivateVault() {
 
 // Her notes that fit your last message, put right by it for this answer: small local models mostly go by
 // the last thing they read (chat.js does the same with her mood), up in her persona they'd skip them
-function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '' } = {}) {
+function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '', onActivity = null } = {}) {
   const at = messages.map((m) => m.role).lastIndexOf('user');
   const said = messages[at]?.content;
   if (typeof said !== 'string') return messages;
   const dir = notesDir();
   const privateDir = config.load().privateVaultDir;
   const searchOpts = { branch, includeTor: branch === 'tor' };
+  const matchedNotes = vaultOnly ? [] : notes.recall(notes.list(dir), said, { matchedOnly });
+  const vaultHits = vaultOnly
+    ? [
+      ...notes.searchPrivateVault(privateDir, dir, said, { key: privateVaultKey(privateDir) }),
+      ...notes.searchVault(dir, said, undefined, { branch: branch || 'private' }),
+    ]
+    : notes.searchVault(dir, said, undefined, searchOpts);
+  const recentPhone = (!vaultOnly && !branch && includeRecentPhone) ? recentPhoneHistoryPrompt(said, messages) : '';
   const recalled = [
-    vaultOnly ? '' : notes.prompt(notes.recall(notes.list(dir), said, { matchedOnly })),
-    notes.vaultPrompt(vaultOnly
-      ? [
-        ...notes.searchPrivateVault(privateDir, dir, said, { key: privateVaultKey(privateDir) }),
-        ...notes.searchVault(dir, said, undefined, { branch: branch || 'private' }),
-      ]
-      : notes.searchVault(dir, said, undefined, searchOpts)),
-    (!vaultOnly && !branch && includeRecentPhone) ? recentPhoneHistoryPrompt(said, messages) : '',
+    vaultOnly ? '' : notes.prompt(matchedNotes),
+    notes.vaultPrompt(vaultHits),
+    recentPhone,
   ].filter(Boolean).join('\n\n');
+  if (typeof onActivity === 'function' && branch !== 'tor') {
+    const ragCount = matchedNotes.length + vaultHits.length;
+    const label = vaultOnly
+      ? `5RAG · ${vaultHits.length} из Vault`
+      : ragCount
+        ? `5RAG · ${ragCount} (${[...matchedNotes, ...vaultHits].map((n) => n?.title || n?.file || '').filter(Boolean).slice(0, 3).join(', ')})`
+        : '5RAG · 0 (без лишнего контекста)';
+    onActivity({ id: 'memory-5rag', kind: 'memory', name: label, icon: 'memory', state: 'done' });
+  }
   if (!recalled) return messages;
   return messages.map((m, i) => (i === at ? { ...m, content: `${said}
 
@@ -1689,6 +1981,33 @@ function notifyTelegram(evt) {
   if (text) telegramBot?.send(text);
 }
 
+const ANDROID_RELEASE_APK = 'D:\\Capri\\capri-android-ref\\app\\build\\outputs\\apk\\release\\app-release.apk';
+const ANDROID_RELEASE_META = 'D:\\Capri\\capri-android-ref\\app\\build\\outputs\\apk\\release\\output-metadata.json';
+function readAndroidReleaseVersion() {
+  try {
+    const meta = JSON.parse(fs.readFileSync(ANDROID_RELEASE_META, 'utf8'));
+    const ver = meta?.elements?.[0]?.versionName;
+    if (typeof ver === 'string' && /^\d+\.\d+\.\d+$/.test(ver)) return ver;
+  } catch {}
+  return '0.1.105';
+}
+async function uploadApkToTelegram() {
+  if (!telegramBot) return { ok: false, error: 'telegramBot is null' };
+  if (!fs.existsSync(ANDROID_RELEASE_APK)) return { ok: false, error: 'apk file missing' };
+  const ver = readAndroidReleaseVersion();
+  const value = await telegramBot.sendDocument(ANDROID_RELEASE_APK, {
+    filename: `ALTAI-RE-${ver}.apk`,
+    caption: `ALTAI:RE ${ver} (безлимитное время ответа + SSE keepalive + подключение Claude)`,
+  });
+  return { ok: Boolean(value?.ok), value };
+}
+async function sendApkToTelegram() {
+  if (!telegramBot) return 'Telegram-бот не настроен.';
+  const res = await uploadApkToTelegram();
+  if (res.ok) return `APK (${readAndroidReleaseVersion()}) отправлен в Telegram.`;
+  return res.error === 'apk file missing' ? 'Файл APK не найден на ПК.' : `Не удалось отправить APK: ${res.value?.error || res.error || 'ошибка'}`;
+}
+
 let telegramPolling = false;
 async function pollTelegramTick() {
   if (!telegramBot || telegramPolling) return;
@@ -1704,9 +2023,11 @@ async function pollTelegramTick() {
           '/free — Выгрузить локальные модели из VRAM/ОЗУ',
           '/alta — Статус проекта ALTA',
           '/hub — Задачи в Agent Hub',
+          '/apk — Прислать свежий APK на телефон',
           'Или напиши команду: «запомни: …», «добавь задачу: …», «напомни через 15 минут …», «найди в обсидиане …»',
         ].join('\n');
       }
+      if (low === '/apk') return sendApkToTelegram();
       if (low === '/status') return quickAnswer('статус пк');
       if (low === '/free') return quickAnswer('освободи память');
       if (low === '/alta') return quickAnswer('что по альта');
@@ -1835,9 +2156,12 @@ function rebuildTray() {
         // her two brains (brains.js): the fast one always in, the main one when needed; or one model by hand
         ...(cfg.provider === 'ollama' && brains.ready(chatModels) ? [
           { label: 'Авто: быстрая E4B + основная 26B', type: 'radio', checked: brains.isAuto(cfg.chatModel, chatModels), click: () => updateConfig({ chatModel: 'auto' }) },
-          { label: 'Ролевой режим (18+)', type: 'checkbox', checked: cfg.rp === true, click: (item) => updateConfig({ rp: item.checked }) },
+          { label: 'Показывать раздел 18+', type: 'checkbox', checked: cfg.showNsfw === true, click: (item) => updateConfig({ showNsfw: item.checked, ...(item.checked ? {} : { rp: false }) }) },
+          ...(cfg.showNsfw === true ? [{ label: 'Ролевой режим (18+)', type: 'checkbox', checked: cfg.rp === true, click: (item) => updateConfig({ rp: item.checked }) }] : []),
           { type: 'separator' },
-        ] : []),
+        ] : [
+          { label: 'Показывать раздел 18+', type: 'checkbox', checked: cfg.showNsfw === true, click: (item) => updateConfig({ showNsfw: item.checked, ...(item.checked ? {} : { rp: false }) }) },
+        ]),
         ...(chatModels?.length
           ? chatModels.map((name) => ({
             label: cloud.free.includes(name) ? `${name} · ${t.cloudFree}` : name,
@@ -1866,6 +2190,16 @@ function rebuildTray() {
         { label: t.forget, click: forgetChats },
         // the key (or the address) of the one picked, pasted in her panel
         { label: t.apiKey, click: () => sendCommand('setupKey') },
+        { type: 'separator' },
+        {
+          label: `Подключение Claude (${getClaudeAuthStatus(cfg).primaryMode})`,
+          submenu: [
+            { label: 'Создать setup-token на 1 год (терминал)…', click: () => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), 'setup-token') },
+            { label: 'Войти через OAuth (claude auth login)…', click: () => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), 'login') },
+            { label: 'Открыть claude.ai в браузере MAIN…', click: () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(cfg)) },
+            { label: 'Обновить лимиты Claude', click: () => { claudeCheckedAt = 0; void ensureQuotaHub().refresh({ force: true, groups: ['claude'] }); } },
+          ],
+        },
       ],
     },
     { label: t.wander, type: 'checkbox', checked: cfg.wander, click: (item) => updateConfig({ wander: item.checked }) },
@@ -1897,6 +2231,7 @@ function rebuildTray() {
       click: (item) => updateConfig({ phone: { ...config.load().phone, enabled: item.checked } }),
     },
     ...(cfg.phone.enabled ? [{ label: t.phoneLink || 'Phone address and key…', click: () => shell.openPath(phoneLinkFile()) }] : []),
+    ...(telegramBot && fs.existsSync(ANDROID_RELEASE_APK) ? [{ label: 'Отправить APK в Telegram', click: () => { void sendApkToTelegram(); } }] : []),
     {
       // she asks first (what she'll send where), then turns it on herself
       label: t.lookAuto, type: 'checkbox', checked: Boolean(cfg.watchScreen),
@@ -2089,12 +2424,22 @@ function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode
   ].join('\n');
 }
 
+function brainRegulationLabel({ influence, salience, channels } = {}) {
+  if (influence?.escalated) return 'Мозг · эскалация 26B';
+  if (influence?.decision?.action === 'evidence') return 'Мозг · опора на факты';
+  if (influence?.decision?.action === 'stop') return 'Мозг · стоп-регуляция';
+  if ((salience?.novelty || 0) >= 0.5 || (salience?.contradiction || 0) >= 0.5) return 'Мозг · фокус и проверка';
+  if ((channels?.reassessment || 0) > 0.35) return 'Мозг · перепроверка';
+  return 'Мозг · живой диалог';
+}
+
 function phonePersona(opts = {}) {
   const { isolated = false } = opts;
   const cfg = isolated ? {} : config.load();
   return [
     'Ты Альта (полное имя Альтаир, система ALTAI:RE — Autonomous Local Technical Artificial Intelligence: Revanced).',
     'Характер: живой, технически подкованный напарник. Говоришь точно, по-человечески, с лёгкой иронией, без канцелярита и заискивания.',
+    'Держи живой разговорный ритм: на шутку, мем, короткую реплику или болтовню отвечай в 1–3 предложения без заголовков, списков, «скрытого смысла» и «итоговых вердиктов». Длинные разборы пиши только когда просят или на сложной задаче.',
     'Приветствие, разговорную фразу и опечатку понимай в контексте беседы. Отвечай как собеседник, без оценок настроения или занятости пользователя.',
     'Опирайся на слова пользователя и доступные данные. Если для задачи не хватает важной детали, задай один конкретный вопрос.',
     runtimeInventoryNote(opts),
@@ -2114,6 +2459,7 @@ function phoneControl() {
     router: cfg.router !== false,
     worker: WORKERS.includes(cfg.computerWorker) ? cfg.computerWorker : 'claude',
     voice: Boolean(cfg.voice.tts), provider: cfg.provider, model: pickModel(cfg) || '',
+    showNsfw: Boolean(cfg.showNsfw === true),
     connection: chatModels?.length ? 'connected' : 'disconnected', codexInstalled: Boolean(workers.findCodex()),
   };
 }
@@ -2212,6 +2558,7 @@ function ensureConnectorsEngine() {
         return harnessWebSearch(q, { ...opts, read: 1 });
       },
       webRead: async (url) => agentWeb.read({ url }),
+      webTabs: async () => harnessWebTabs({ node: 'main' }),
       openSite: (url) => launch.site(url),
       openFreeTube: (q) => launch.youtube(q),
       findFreeTube: () => launch.findFreeTube(),
@@ -2750,6 +3097,10 @@ async function applyPhone() {
       quotaSnapshot: () => ensureQuotaHub().snapshot(),
       quotaRefresh: () => ensureQuotaHub().refresh({ force: true }),
       quotaGroup: groupFor,
+      claudeAuthStatus: () => getClaudeAuthStatus(),
+      claudeSetAuth: (payload) => setClaudeAuth(payload),
+      claudeLaunchAuth: (mode) => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), mode === 'login' ? 'login' : 'setup-token'),
+      claudeWebSignIn: () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(config.load())),
       runMobileCouncil: async (query, { signal, notifyActivity, rector }) => {
         const result = await council.runCouncil(query, {
           ...councilMembers(config.load(), null, { signal, notifyActivity, rector }),
@@ -2784,6 +3135,11 @@ async function applyPhone() {
       externalBlocked: (query) => torState.isQuarantined() || hasSecret(query) || messagesHaveTor([{ role: 'user', content: query }]),
       webSearch: (query, opts = {}) => harnessWebSearch(query, opts),
       webRead: (url, opts = {}) => harnessWebRead(url, opts),
+      webTabs: (opts = {}) => harnessWebTabs(opts),
+      webAct: (opts = {}) => harnessWebAct(opts),
+      webDownload: (opts = {}) => harnessWebDownload(opts),
+      watchVideo: (opts = {}) => harnessWatchVideo(opts),
+      analyzeVideo: (filePath, opts = {}) => videoEngine.analyzeLocalMedia(filePath, opts),
       webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
       readPim: readPimTool,
       chat: async (messages, signal, opts = {}) => {
@@ -2817,7 +3173,7 @@ async function applyPhone() {
         // a picture attached to "draw it like this / in this pose" (Danyal 2026-11-26): the 26B sees images and calls
         // tools, so the turn goes to it with the picture instead of the describe-only vision model
         const drawWithReference = hasImages && Array.isArray(opts.tools) && opts.tools.length > 0 && DRAW_REF_RE.test(String(said));
-        if (!requestedModel && hasImages && !drawWithReference && cfg.provider === 'ollama' && chatModels?.includes(brainsLib.VISION)
+        if (!requestedModel && hasImages && !drawWithReference && !opts.skipPrep && cfg.provider === 'ollama' && chatModels?.includes(brainsLib.VISION)
           && (opts.requireVision || brains.isAuto(cfg.chatModel, chatModels))) {
           if (chats.size) throw new Error(brainsLib.VISION_BUSY);
           return { text: await brains.see(messages, signal, opts.numPredict), brain: brainsLib.VISION };
@@ -2841,8 +3197,63 @@ async function applyPhone() {
         if (isRp) messages = brainsLib.withRp(messages);
         const isPrivate = opts.privateMode === true || opts.localMode === 'private' || opts.source === 'vault';
         const branch = isPrivate ? 'private' : (opts.localMode === 'nsfw' ? 'nsfw' : (hasTor ? 'tor' : ''));
+        const isOrdinaryBrainTurn = Boolean(
+          cfg.brainShadow === true
+          && cfg.provider === 'ollama'
+          && !opts.ephemeral
+          && !torSensitive
+          && !isRp
+          && !opts.fastLocal,
+        );
+        let phoneInfluence = { main: false, hint: null, decision: null, escalated: false };
+        let phoneShadowTurn = null;
+        if (isOrdinaryBrainTurn) {
+          try {
+            const turnAb = require('./brain/influence-glue').resolveInfluenceAb(cfg, Date.now());
+            const sal = require('./brain/amygdala').salience(said);
+            const preChannels = brainShadowHook?.peekChannels?.(Date.now(), sal) || null;
+            phoneInfluence = getBrainInfluencePlan()({
+              cfg,
+              said,
+              messages,
+              route: { worker: null },
+              quick: false,
+              hook: getBrainShadowHook(),
+              policy: getBrainInfluencePolicy(),
+              ab: turnAb,
+              tor,
+              env: {
+                local: true,
+                brainsReady: brains.ready(chatModels),
+                isAuto: brains.isAuto(cfg.chatModel, chatModels),
+                mainActive: brains.mainActive(),
+                gpuBusy: false,
+                voice: false,
+                wantsFast: brainsLib.wantsFast(said),
+                wantsMain: brainsLib.wantsMain(said),
+                wantsLocal: brainsLib.wantsLocal(said),
+                rp: false,
+                tor: false,
+                ab: turnAb,
+                now: Date.now(),
+              },
+            });
+            if (typeof opts.onActivity === 'function') {
+              opts.onActivity({
+                id: 'brain-regulation',
+                kind: 'brain',
+                name: brainRegulationLabel({ influence: phoneInfluence, salience: sal, channels: preChannels }),
+                icon: 'memory',
+                state: 'done',
+              });
+            }
+            phoneShadowTurn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, {
+              meta: { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID() },
+            });
+          } catch {}
+        }
         const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral
-          ? withNotes(messages, { vaultOnly: isPrivate, branch })
+          ? withNotes(messages, { vaultOnly: isPrivate, branch, onActivity: opts.onActivity })
           : messages;
         const prepared = opts.skipPrep
           ? { messages, memoryText: '', toolsText: '' }
@@ -2852,7 +3263,16 @@ async function applyPhone() {
               memoryText: lastUserSuffix(messages, withVault),
               toolsText: '',
             }
-            : await prepLocal(cfg, messages, { explicitModel: requestedModel, mobile: opts.mobile, useVault: opts.useVault, onActivity: opts.onActivity });
+            : await prepLocal(cfg, messages, {
+              main: Boolean(phoneInfluence.main),
+              explicitModel: requestedModel,
+              mobile: opts.mobile,
+              useVault: opts.useVault,
+              onActivity: opts.onActivity,
+            });
+        if (phoneInfluence.hint && !isRp && !torSensitive) {
+          prepared.messages = [...prepared.messages, { role: 'system', content: phoneInfluence.hint, brainHint: true }];
+        }
         prepared.numPredict = opts.numPredict ?? prepared.numPredict;
         const torAfterPrep = torSensitive || messagesHaveTor(prepared.messages);
         const autoOverride = !model ? pickMobileAutoOverride() : undefined;
@@ -2879,8 +3299,30 @@ async function applyPhone() {
           },
         );
         const directRole = requestedModel || autoOverride;
-        const rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
-          : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
+        let rawTurn;
+        try {
+          rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
+            : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
+          if (phoneShadowTurn) {
+            const actual = usedModel || cfg.provider || 'ollama';
+            const usedMain = actual === brains.main;
+            try { phoneShadowTurn.complete({ error: false, actualModel: usedMain ? '26b' : 'e4b' }); } catch {}
+            if (isOrdinaryBrainTurn && (phoneInfluence.escalated || phoneInfluence.hint)) {
+              try {
+                require('./brain/influence-glue').commitInfluence(getBrainInfluencePolicy(), phoneInfluence, {
+                  escalated: Boolean(phoneInfluence.escalated && usedMain),
+                  hintDelivered: Boolean(phoneInfluence.hint && !isRp),
+                  aborted: Boolean(signal?.aborted),
+                });
+              } catch {}
+            }
+          }
+        } catch (err) {
+          if (phoneShadowTurn) {
+            try { phoneShadowTurn.fail(err); } catch {}
+          }
+          throw err;
+        }
         const text = typeof rawTurn === 'string' ? rawTurn : String(rawTurn?.text || '');
         const toolCalls = typeof rawTurn === 'string' ? [] : (Array.isArray(rawTurn?.toolCalls) ? rawTurn.toolCalls : []);
         const finalModel = usedModel || cfg.provider;
@@ -3022,6 +3464,7 @@ async function applyPhone() {
       },
       // the phone's gallery: chat / private / 18+ sections, each its own folder; thumbnails made here
       mediaGallery: () => mediaGallery(),
+      onGalleryChanged: () => chatsWin?.webContents.send('gallery:changed'),
       mediaThumb: (file) => {
         try {
           const img = nativeImage.createFromPath(file);
@@ -3033,6 +3476,7 @@ async function applyPhone() {
       applyControl: (patch) => {
         if (typeof patch.voice === 'boolean') updateConfig({ voice: { ...config.load().voice, tts: patch.voice } });
         if (typeof patch.router === 'boolean') updateConfig({ router: patch.router });
+        if (typeof patch.showNsfw === 'boolean') updateConfig({ showNsfw: patch.showNsfw, ...(patch.showNsfw ? {} : { rp: false }) });
         if (WORKERS.includes(patch.worker)) updateConfig({ computerWorker: patch.worker });
         rebuildTray();
         return phoneControl();
@@ -3054,40 +3498,39 @@ async function applyPhone() {
         toVault(config.load(), null, said, answer.replace(/\n?\[\[photo:[^\]]*\]\]/g, ''));
       },
       agentsList: async () => ({
-        sessions: ensureAgentSessions().summaries(),
+        sessions: mergedAgentSummaries(),
         models: SESSION_MODELS,
         catalog: SESSION_CATALOG,
         contextLimits: getContextLimits({ ctxFor: ollama.ctxFor }),
       }),
-      agentSessions: async (agent) => {
-        const all = ensureAgentSessions().summaries();
-        return agent ? all.filter((s) => s.agent === agent) : all;
-      },
+      agentSessions: async (agent) => mergedAgentSummaries(agent),
       agentCreate: async (agent) => ensureAgentSessions().create(agent),
-      agentHistory: async (id) => ensureAgentSessions().history(id),
+      agentHistory: async (id) => readAnyHistory(id),
+      agentPending: (id) => Boolean(ensureAgentSessions().sessions.find((s) => s.id === id)?.pending),
+      agentExport: async ({ id, format } = {}) => exportAnySession(id, format),
       agentSend: async ({ id, agent, model, effort, text, retry, files, queue, history, ephemeral, privateMode, localOnly, mode, useVault, signal, quotaScope, notifyActivity, onDelta }) => {
         signal?.throwIfAborted();
         if (ephemeral === true || privateMode === true || localOnly === true || mode === 'private' || mode === 'nsfw') {
           throw new Error('Облачные модели недоступны в этом режиме.');
         }
         if (torState.isQuarantined()
-            || messagesHaveTor([{ role: 'user', content: String(text || '') }])
-            || (Array.isArray(history) && messagesHaveTor(history))) {
+            || messagesHaveOnion([{ role: 'user', content: String(text || '') }])
+            || (Array.isArray(history) && messagesHaveOnion(history))) {
           throw new Error(TOR_CLOUD_BLOCK_MSG);
         }
         if (hasSecret(text) || (Array.isArray(history) && history.some((row) => hasSecret(row?.content)))) {
           throw new Error('Облачные модели недоступны для этого запроса.');
         }
         const mgr = ensureAgentSessions();
-        const session = mgr.sessions.find((item) => item.id === id);
+        const prepared = prepareExternalSessionSend(id, model, agent);
+        const session = prepared.session;
         if (!session) throw new Error('Сессия не найдена.');
         const targetAgent = (typeof agent === 'string' && agent.trim()) ? agent.trim() : session.agent;
-        let chosenModel = typeof model === 'string' ? model : '';
+        let chosenModel = prepared.model;
         if (session && Object.hasOwn(SESSION_MODELS, targetAgent)) {
           const validModels = SESSION_MODELS[targetAgent];
           if (!isAllowedModel(targetAgent, chosenModel)) {
-            if (chosenModel) throw new Error('Выбранная облачная модель недоступна на ПК.');
-            chosenModel = validModels[0]?.[0] ?? '';
+            chosenModel = normalizeExternalModel(targetAgent, chosenModel) || (validModels[0]?.[0] ?? '');
           }
         }
         const baseText = String(text || '').trim() || (Array.isArray(files) && files.length ? 'Разбери прикреплённое вложение.' : '');
@@ -3150,11 +3593,79 @@ async function applyPhone() {
     console.log(`[capri] phone bridge on port ${port}`);
     // 2.95c: the same bridge as an onion service with client auth, a transport only (tor-bridge.js)
     if (config.load().torBridge !== false) {
-      const tb = require('./tor-bridge').start({ exe: 'D:\\Capri\\tools\\tor\\tor\\tor.exe', root: 'D:\\Capri\\tools\\tor-bridge', port });
+      const tb = require('./tor-bridge').start({ exe: TOR_BRIDGE_EXE, root: TOR_BRIDGE_ROOT, port });
       console.log(`[capri] tor bridge: ${tb.ok ? (tb.started ? 'started' : 'running') : tb.error}`);
+      if (tb.started) writeBridgeLog(`[startup] started tor-bridge on port ${port}`);
     }
   } catch (err) {
+    writeBridgeLog(`[applyPhone] failed on port ${p.port}: ${err.message}`);
     console.warn(`[capri] phone bridge could not start on port ${p.port}:`, err.message); // GENESIS still running?
+  }
+}
+
+const TOR_BRIDGE_EXE = 'D:\\Capri\\tools\\tor\\tor\\tor.exe';
+const TOR_BRIDGE_ROOT = 'D:\\Capri\\tools\\tor-bridge';
+
+function writeBridgeLog(msg) {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'bridge-watchdog.log');
+    try {
+      if (fs.statSync(logPath).size > 200 * 1024) {
+        const tail = fs.readFileSync(logPath, 'utf8').split(/\r?\n/).slice(-300).join('\n');
+        fs.writeFileSync(logPath, tail ? `${tail}\n` : '');
+      }
+    } catch { /* first write */ }
+    fs.appendFileSync(logPath, `${new Date().toISOString()} ${msg}\n`);
+  } catch { /* best effort */ }
+}
+
+let bridgeHealBusy = false;
+async function checkAndHealPhoneBridge({ reason = 'periodic', forceRestartTor = false } = {}) {
+  if (bridgeHealBusy) return { skipped: true };
+  bridgeHealBusy = true;
+  try {
+    const cfg = config.load();
+    const p = cfg.phone || {};
+    if (!p.enabled) return { ok: true, enabled: false };
+    const port = p.port || 8770;
+    const torBridge = require('./tor-bridge');
+    const actions = [];
+    let localPingOk = false;
+    if (phoneBridge?.running) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/ping`, {
+          headers: { 'X-Capri-Token': phoneToken() },
+          signal: AbortSignal.timeout(4000),
+        });
+        localPingOk = res.status === 200;
+      } catch {
+        localPingOk = false;
+      }
+    }
+    if (!phoneBridge?.running || !localPingOk) {
+      actions.push('restart_phone_bridge');
+      writeBridgeLog(`[${reason}] phoneBridge unhealthy (running=${Boolean(phoneBridge?.running)}, localPingOk=${localPingOk}) -> restarting`);
+      await applyPhone();
+    }
+    if (cfg.torBridge !== false) {
+      const tbSt = torBridge.status({ root: TOR_BRIDGE_ROOT });
+      if (forceRestartTor || !tbSt.running) {
+        actions.push(forceRestartTor ? 'restart_tor_bridge' : 'start_tor_bridge');
+        writeBridgeLog(`[${reason}] tor-bridge ${forceRestartTor ? 'forced restart' : `not running (pid=${tbSt.pid || 'none'})`} -> starting`);
+        const tb = forceRestartTor
+          ? torBridge.restart({ exe: TOR_BRIDGE_EXE, root: TOR_BRIDGE_ROOT, port })
+          : torBridge.start({ exe: TOR_BRIDGE_EXE, root: TOR_BRIDGE_ROOT, port });
+        if (!tb.ok) writeBridgeLog(`[${reason}] tor-bridge start error: ${tb.error}`);
+      }
+    }
+    return {
+      ok: true,
+      actions,
+      phone: phoneBridge?.stats?.() || null,
+      torBridge: torBridge.status({ root: TOR_BRIDGE_ROOT }),
+    };
+  } finally {
+    bridgeHealBusy = false;
   }
 }
 
@@ -3738,7 +4249,10 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [], pro
   // pose and seed, its prompt plus the new clothes. Live 2026-11-26: masked redraws of legs failed (SAM missed
   // legs in a tight bodysuit, or the pelvis and straps broke); the pose redraw came out clean.
   const BIG = /\b(legs?|pants|trousers|leggings|tights|pantyhose|stockings|bodysuit|outfit|clothes|dress|skirt|uniform)\b/i;
-  const fromLastPic = !/^\d+$/.test(String(args.image || 'last')) && lastPicture && fs.existsSync(lastPicture.file);
+  const rawImgArg = String(args.image || '').trim().toLowerCase();
+  const effectiveRef = !rawImgArg ? (images.length > 0 ? '1' : 'last')
+    : (rawImgArg === 'attached' ? '1' : rawImgArg);
+  const fromLastPic = !/^\d+$/.test(effectiveRef) && lastPicture && fs.existsSync(lastPicture.file);
   if (fromLastPic && (BIG.test(target) || args.mode === 'redraw')) {
     const negatives = [args.negative, lastPicture.negative].filter(Boolean).join(', ');
     const lora = args.lora || lastPicture.lora || null;
@@ -3758,7 +4272,7 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [], pro
     return res.ok ? { ...res, target, redrawn: true } : res;
   }
   // the source: an attached picture or her last one
-  const ref = String(args.image || 'last').toLowerCase();
+  const ref = effectiveRef;
   const attachedRef = /^\d+$/.test(ref);
   let src;
   if (attachedRef) {
@@ -3885,6 +4399,17 @@ async function applyStyleTool({ id, tool, prompt = '', inputPath = '' } = {}) {
       if (!req.ok) return req;
       const cfg = config.load();
       const res = await gemini.ask(req.text, { model: 'everyday', files: req.attachments, clipboard: gemini.electronClipboard(), open: () => capriBrowser.openSession(browserOpts(cfg)) });
+      if (res?.answer) {
+        setImmediate(() => recordAltairCloudExchange({
+          agent: 'gemini-web',
+          model: 'gemini-web-hydrogen',
+          actualModel: res.model || 'gemini-4-hydrogen',
+          prompt: req.text,
+          answer: res.answer,
+          webChatId: res.chat || '',
+          source: 'altair',
+        }));
+      }
       return { ok: true, tool, answer: res.answer, note: 'Картинка — во вкладке Gemini в «Окне Капри».' };
     }
     case 'penpot': {
@@ -3971,8 +4496,20 @@ function galleryList() {
 // модель", "локально"), for roleplay, or standing in for the cloud (main); the fast one otherwise. Your
 // notes and mail added as always; the roleplay prompt only when it's on and nothing sounds like an
 // emergency. Resolves with the messages to send.
+const explicitTor = {
+  ...tor,
+  wantsTor: (text) => hasExplicitTorCommand(text, tor),
+};
+
 function messagesHaveTor(messages) {
-  return require('./brain/shadow-hook').contextMentionsTor(messages, tor);
+  return require('./brain/shadow-hook').contextMentionsTor(messages, explicitTor);
+}
+
+// Cloud agents are cut off by provenance, not by words (Danyal 2026-11-18 / 2026-11-29): real Tor use in this chat
+// or its cooldown (torState) and real .onion addresses block; talking about Tor, tor.js or "даркнет" in development
+// chats does not. A Tor search itself still runs only locally and taints the chat through torState.
+function messagesHaveOnion(messages) {
+  return require('./brain/shadow-hook').contextMentionsTor(messages, { ...tor, wantsTor: () => false });
 }
 
 // Actual 26B presence in Ollama VRAM (300 ms fresh /api/ps); called only when brainShadow is enabled.
@@ -4001,10 +4538,12 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
     else if (main || rp || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
     else await brains.use('fast');
   }
+  const bareImagePrompt = hasImages && /^Пользователь прислал (?:картинку|несколько картинок) без подписи\./.test(String(said || ''));
+  const wantsPersonalRecall = /\b(?:обо мне|кто я|помнишь|мо[ийяе]?\s+(?:заметк|вкус|проект|план|дел)|что ты знаешь о)\b/i.test(String(said || ''));
   const includeRecentPhone = Boolean(mobile && Array.isArray(messages) && messages.filter((m) => m.role !== 'system').length <= 2);
-  const skipNotes = !useVault || (shortTalk && !includeRecentPhone);
+  const skipNotes = !useVault || bareImagePrompt || (shortTalk && !includeRecentPhone);
   const withMemory = skipNotes ? messages : await duringActivity(onActivity, 'memory', () =>
-    withNotes(messages, { matchedOnly: mobile, includeRecentPhone }));
+    withNotes(messages, { matchedOnly: !wantsPersonalRecall, includeRecentPhone, onActivity }));
   const memoryText = skipNotes ? '' : lastUserSuffix(messages, withMemory);
   const pimActivity = quick.isQuickMail(said) || pim.isCalendarQuestion(said) ? onActivity : null;
   const enriched = skipNotes ? messages : await duringActivity(pimActivity, 'tools', () => withPim(withMemory, said));
@@ -4099,11 +4638,24 @@ async function chatWithFallback(cfg, prepared, send, signal, streamed, onSwitch,
       ? baseMessages
       : require('./brain/influence-glue').stripBrainHints(baseMessages);
     try {
+      const claudeWebFallback = (cfg.provider === 'claude' && cfg.capriBrowserProfile && !torState.isQuarantined())
+        ? async (msgs, onDeltaFn, sig) => {
+          const promptText = workers.codexBrief(msgs, workers.workDir(cfg));
+          const webRes = await claudeWeb.ask(promptText, {
+            open: () => capriBrowser.openSession(browserOpts(cfg)),
+            signal: sig,
+            onActivity: opts?.onActivity,
+          });
+          if (!webRes?.answer) throw new Error('Web Claude не ответил.');
+          onDeltaFn(webRes.answer);
+          return webRes.answer;
+        }
+        : null;
       const generate = () => duringActivity(opts?.onActivity, 'generation', () =>
         withQuota(cfg.provider === 'claude' ? 'claude' : null, 'chat', () =>
           opts?.tools?.length
-            ? llm.chatTurn(cfg.provider, llmConfig(cfg), { model, messages, tools: opts.tools, numPredict, onUsage: opts?.onUsage }, send, signal)
-            : llm.chat(cfg.provider, llmConfig(cfg), { model, messages, numPredict, onUsage: opts?.onUsage }, send, signal)));
+            ? llm.chatTurn(cfg.provider, llmConfig(cfg), { model, messages, tools: opts.tools, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)
+            : llm.chat(cfg.provider, llmConfig(cfg), { model, messages, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)));
       const needsSwap = cfg.provider === 'ollama' && model && (isAuxiliaryModel(model) || brains.auxiliary);
       const result = needsSwap ? await brains.withModel(model, generate, signal) : await generate();
       const text = typeof result === 'string' ? result : String(result?.text || '');
@@ -4244,7 +4796,7 @@ function browserMenu(cfg) {
 function torOpts(cfg) {
   return {
     app, browser: cfg.capriBrowser, profile: cfg.torProfile || path.join(app.getPath('userData'), 'tor-profile'), profileName: 'TOR',
-    port: cfg.torBrowserPort, searchUrl: tor.ONION_DDG, ahmiaUrl: tor.AHMIA, verifyUrl: tor.CHECK_URL, timeoutMs: 30000, chars: 4000,
+    port: cfg.torBrowserPort, searchUrl: tor.ONION_DDG, ahmiaUrl: tor.AHMIA, verifyUrl: tor.CHECK_URL, timeoutMs: 30000, chars: 8000,
   };
 }
 
@@ -4373,6 +4925,25 @@ const agentWeb = createAgentWeb({
     try { routerJournalInstance?.torTouched(); } catch {}
   },
 });
+if (typeof agentWeb?.askGemini === 'function') {
+  const rawAskGemini = agentWeb.askGemini.bind(agentWeb);
+  agentWeb.askGemini = async (opts = {}) => {
+    const res = await rawAskGemini(opts);
+    if (!opts?.skipHistoryLog && res?.answer) {
+      const roleModel = opts?.model === 'code' || opts?.model === 'everyday' ? 'gemini-web-hydrogen' : 'gemini-web-neon';
+      setImmediate(() => recordAltairCloudExchange({
+        agent: 'gemini-web',
+        model: roleModel,
+        actualModel: res.model || (roleModel === 'gemini-web-hydrogen' ? 'gemini-4-hydrogen' : 'gemini-4-neon'),
+        prompt: opts?.prompt || '',
+        answer: res.answer,
+        webChatId: res.chat || opts?.chat || '',
+        source: 'altair',
+      }));
+    }
+    return res;
+  };
+}
 
 // Her harness web on two nodes (Danyal 2026-11-25): 'main' = SearXNG + plain reads + her browser;
 // 'tor' = only the Tor isolator (private mode, Tor mode) — never anything outside Tor, never the cloud.
@@ -4413,10 +4984,10 @@ async function harnessWebSearch(query, { read = 0, node = 'main', journal = true
     endTor?.();
   }
 }
-async function harnessWebRead(url, { node = 'main' } = {}) {
+async function harnessWebRead(url, { node = 'main', scrollSteps = 0, offset = 0 } = {}) {
   if (node !== 'tor') {
     refuseTorOnMain(url);
-    return agentWeb.read({ url });
+    return agentWeb.read({ url, scrollSteps, offset });
   }
   torJobAllowed();
   const endTor = torState.enterSession({ inChat: true });
@@ -4428,6 +4999,15 @@ async function harnessWebRead(url, { node = 'main' } = {}) {
   } finally {
     endTor?.();
   }
+}
+async function harnessWebTabs({ node = 'main' } = {}) {
+  if (node !== 'main') return { tabs: [] };
+  return agentWeb.tabs({ node });
+}
+async function harnessWebAct(opts = {}) {
+  if ((opts.node || 'main') !== 'main') throw new Error('web_act работает только в обычном браузере.');
+  refuseTorOnMain(opts.url);
+  return agentWeb.act(opts);
 }
 async function harnessWebResearch(args = {}, { node = 'main', journal = true, progress } = {}) {
   const onProgress = progress && ((text, logoId) => progress({ phase: 'research', text, ...(logoId && { logoId }) }));
@@ -4488,6 +5068,67 @@ async function harnessWebResearch(args = {}, { node = 'main', journal = true, pr
   return res;
 }
 
+async function harnessYtDlpDownload(rawUrl, { downloadsDir, maxBytes, progress } = {}) {
+  const { ytDlpBin } = videoEngine.defaultBins();
+  const limitMb = Math.max(1, Math.floor((maxBytes || 120 * 1024 * 1024) / (1024 * 1024)));
+  const stamp = `video-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const outTmpl = path.join(downloadsDir, `${stamp}-%(id)s.%(ext)s`);
+  progress?.({ phase: 'download', text: 'Скачиваю видео через yt-dlp…' });
+  const { stdout } = await videoEngine.execFilePromise(ytDlpBin, [
+    '--no-playlist',
+    '--no-warnings',
+    '--restrict-filenames',
+    '--max-filesize', `${limitMb}M`,
+    '-f', 'best[height<=720][ext=mp4]/best[ext=mp4]/best[height<=720]/best',
+    '-o', outTmpl,
+    '--print', 'after_move:filepath',
+    rawUrl,
+  ], { timeout: 90000 });
+  const paths = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter((p) => p && fs.existsSync(p));
+  return { ok: paths.length > 0, paths };
+}
+
+async function harnessWebDownload({ urls, pageUrl = '', progress, askUser } = {}) {
+  const cfg = config.load();
+  const res = await downloadWebFiles({
+    urls,
+    pageUrl,
+    ...(cfg.downloadsDir ? { downloadsDir: cfg.downloadsDir } : {}),
+    browserFallback: (u, refPage) => agentWeb.downloadMedia({ url: u, pageUrl: refPage, node: 'main' }),
+    ytDlpFallback: harnessYtDlpDownload,
+    registerArtifact,
+    askUser,
+    progress,
+  });
+  if (res?.ok && Array.isArray(res.files)) {
+    const mediaFiles = res.files.filter((f) => /^(?:image|video)\//i.test(String(f.mime || '')) && !/\.svg$/i.test(String(f.name || '')) && f.path);
+    if (mediaFiles.length) {
+      const sheet = await videoEngine.buildLabeledImageSheet(mediaFiles.map((f) => f.path)).catch(() => null);
+      if (sheet?.base64) {
+        res.previewSheetBase64 = sheet.base64;
+        res.previewNames = mediaFiles.slice(0, 9).map((f) => f.name);
+      }
+    }
+  }
+  return res;
+}
+async function harnessWatchVideo({ url = '', source = '', liveSeconds = 20, node = 'main', progress } = {}) {
+  const cfg = config.load();
+  const isUrl = /^https?:\/\//i.test(String(url || source || '').trim());
+  if (isUrl) {
+    if (node !== 'main') throw new Error('Просмотр видео по URL работает только в обычном режиме (main).');
+    refuseTorOnMain(url || source);
+  }
+  return videoEngine.watchVideo({
+    url,
+    source,
+    liveSeconds,
+    progress,
+    whisperUrl: cfg.voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+    browserCapture: isUrl ? (targetUrl) => agentWeb.capturePlayer({ url: targetUrl, node: 'main' }) : null,
+  });
+}
+
 // Her ordinary council (council.js, agreed with Danyal 2026-11-24), each member only thinking: Claude
 // Sonnet 5.5 Medium in plan mode, Antigravity Hydrogen High and Neon Medium, and the Web Gemini pair
 // (Hydrogen + Neon) at once in one MAIN session. ONE rector, picked before the start: Claude Opus 5.5
@@ -4497,12 +5138,38 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
   const cwd = workers.workDir(cfg);
   const claudeExe = workers.findClaude();
   const codexExe = workers.findCodex();
+  const claudeResolved = claudeAuth.resolveClaudeEnv(cfg, { openKey: setup.openKey });
   const open = () => capriBrowser.openSession(browserOpts(cfg));
   const agy = (model) => (p, { onActivity } = {}) => workers.askGemini(cfg, [{ role: 'user', content: p }], () => {}, signal, { model, onActivity });
+  const claudeWithFallback = (model) => {
+    const cli = claudeExe
+      ? council.claudeRunner({ exe: claudeExe, cwd, model, effort: 'medium', env: claudeResolved.env, signal })
+      : null;
+    return async (p, opts = {}) => {
+      if (cli) {
+        try { return await cli(p, opts); } catch (err) {
+          if (signal?.aborted || !claudeAuth.isClaudeAuthError(err)) throw err;
+        }
+      }
+      if (claudeResolved.apiKey) {
+        try {
+          const text = await claudeAuth.askAnthropicApi(claudeResolved.apiKey, [{ role: 'user', content: p }], () => {}, signal, { model });
+          if (text) return text;
+        } catch (err) { if (signal?.aborted) throw err; }
+      }
+      if (cfg.capriBrowserProfile && !torState.isQuarantined()) {
+        try {
+          const webRes = await claudeWeb.ask(p, { open, signal, onActivity: opts.onActivity });
+          if (webRes?.answer) return webRes.answer;
+        } catch (err) { if (signal?.aborted) throw err; }
+      }
+      return agy(model === 'opus' ? 'claude-opus-5-5-medium' : 'claude-sonnet-5-5-medium')(p, opts);
+    };
+  };
   const [webHydrogen, webNeon] = gemini.pair(['everyday', 'research'], { open, signal, clipboard: gemini.electronClipboard() });
-  const web = (asker) => async (p, { onActivity } = {}) => (await asker(p, { onActivity })).answer;
+  const web = (asker) => async (p, { onActivity } = {}) => await asker(p, { onActivity });
   const all = [
-    ...(claudeExe ? [{ id: 'sonnet', name: 'Claude Sonnet 5.5 · Medium', pool: 'claude', ask: council.claudeRunner({ exe: claudeExe, cwd, model: 'sonnet', effort: 'medium', signal }) }] : []),
+    { id: 'sonnet', name: 'Claude Sonnet 5.5 · Medium', pool: 'claude', ask: claudeWithFallback('sonnet') },
     { id: 'agy-hydrogen', name: 'Antigravity · Hydrogen High', pool: 'agy-gemini', ask: agy('gemini-4-hydrogen-high') },
     { id: 'agy-neon', name: 'Antigravity · Neon Medium', pool: 'agy-gemini', ask: agy('gemini-4-neon-medium') },
     { id: 'web-hydrogen', name: 'Web Gemini · Hydrogen', pool: 'web-gemini', ask: web(webHydrogen) },
@@ -4510,10 +5177,10 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
   ];
   const members = Array.isArray(only) && only.length ? all.filter((m) => only.includes(m.id)) : all;
   const seats = [
-    claudeExe && { id: 'opus', name: 'Claude Opus 5.5 · Medium (ректор)', pool: 'claude', ask: council.claudeRunner({ exe: claudeExe, cwd, model: 'opus', effort: 'medium', signal }) },
+    { id: 'opus', name: 'Claude Opus 5.5 · Medium (ректор)', pool: 'claude', ask: claudeWithFallback('opus') },
     codexExe && { id: 'sol', name: 'Codex GPT-6.2 Sol · Medium (ректор)', pool: 'codex', ask: council.codexRunner({ exe: codexExe, cwd, model: 'gpt-6.2-sol', effort: 'medium', signal }) },
     { id: 'agy-neon-high', name: 'Antigravity · Neon High (ректор)', pool: 'agy-gemini', ask: agy('gemini-4-neon-high') },
-    { id: 'web-neon', name: 'Web Gemini · Neon (ректор)', pool: 'web-gemini', ask: async (p, { onActivity } = {}) => (await gemini.ask(p, { model: 'hardest', open, signal, onActivity })).answer },
+    { id: 'web-neon', name: 'Web Gemini · Neon (ректор)', pool: 'web-gemini', ask: async (p, { onActivity } = {}) => await gemini.ask(p, { model: 'hardest', open, signal, onActivity }) },
   ];
   const groups = (() => { try { return ensureQuotaHub().snapshot().groups || []; } catch { return []; } })();
   const judge = council.pickRector(seats, groups, rector || cfg.councilRector || 'auto');
@@ -4525,7 +5192,23 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
       send({ kind: 'turn', state: 'running' });
       let state = 'failed';
       try {
-        const answer = await withQuota(member.pool, 'swarm', () => member.ask(prompt, { onActivity: (event) => send(event) }));
+        const raw = await withQuota(member.pool, 'swarm', () => member.ask(prompt, { onActivity: (event) => send(event) }));
+        const answer = typeof raw === 'string' ? raw : String(raw?.answer || '');
+        const webChatId = typeof raw === 'object' ? (raw?.chat || '') : '';
+        const logAgent = member.pool === 'web-gemini' ? 'gemini-web' : member.pool === 'agy-gemini' ? 'gemini' : member.pool;
+        if (answer) {
+          setImmediate(() => recordAltairCloudExchange({
+            agent: logAgent,
+            model: member.id,
+            actualModel: typeof raw === 'object' && raw?.model ? raw.model : member.id,
+            prompt,
+            answer,
+            webChatId,
+            externalKey: `council:${member.id}:${new Date().toISOString().slice(0, 10)}`,
+            title: `Совет · ${member.name}`,
+            source: 'council',
+          }));
+        }
         state = 'done';
         return answer;
       } finally { send({ kind: 'turn', state: signal?.aborted ? 'stopped' : state }); }
@@ -4538,6 +5221,7 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
 function browserOpts(cfg) {
   return {
     app, browser: cfg.capriBrowser,
+    probeDownloads: true,
     // the search page in her browser: our SearXNG on the home server, no safe search (Danyal 2026-11-27:
     // DuckDuckGo cut too much; it stays only for Tor, through its onion)
     ...(cfg.searxUrl ? { searchUrl: `${String(cfg.searxUrl).replace(/\/$/, '')}/search?q={q}&safesearch=0&language=auto` } : {}),
@@ -4621,6 +5305,66 @@ function registerIpc() {
   });
   ipcMain.handle('hub:menu', () => (trayMenu ? menuModel(trayMenu) : []));
   ipcMain.handle('gallery:list', () => galleryList());
+  ipcMain.handle('gallery:delete', (_e, name) => {
+    const out = mediaGallery().remove('chat', String(name || ''));
+    if (out.ok) chatsWin?.webContents.send('gallery:changed');
+    return out;
+  });
+  ipcMain.handle('gallery:save', async (_e, name) => {
+    const found = mediaGallery().file('chat', String(name || ''));
+    if (!found) return { ok: false, error: 'Файл не найден.' };
+    const { canceled, filePath } = await dialog.showSaveDialog(chatsWin, {
+      defaultPath: path.join(app.getPath('downloads'), path.basename(found.path)),
+    });
+    if (canceled || !filePath) return { ok: false, canceled: true };
+    fs.copyFileSync(found.path, filePath);
+    return { ok: true, path: filePath };
+  });
+  ipcMain.handle('gallery:copy', (_e, name) => {
+    const found = mediaGallery().file('chat', String(name || ''));
+    if (!found) return false;
+    if (/^image\//.test(found.mime)) {
+      const img = nativeImage.createFromPath(found.path);
+      if (!img.isEmpty()) { clipboard.writeImage(img); return true; }
+    }
+    clipboard.writeText(found.path);
+    return true;
+  });
+  ipcMain.handle('gallery:reveal', (_e, name) => {
+    const found = mediaGallery().file('chat', String(name || ''));
+    if (!found) return false;
+    shell.showItemInFolder(found.path);
+    return true;
+  });
+  ipcMain.handle('clipboard:read-files', () => {
+    const out = [];
+    try {
+      const rawPaths = clipboard.readBuffer('FileNameW');
+      if (rawPaths && rawPaths.length >= 2) {
+        const parts = rawPaths.toString('utf16le').split('\u0000').map((s) => s.trim()).filter(Boolean);
+        for (const p of parts.slice(0, 4)) {
+          try {
+            const st = fs.statSync(p);
+            if (!st.isFile() || st.size <= 0 || st.size > 10 * 1024 * 1024) continue;
+            const name = path.basename(p);
+            const mime = artifactMimeFor(name);
+            const buf = fs.readFileSync(p);
+            out.push({ name, mime, data: buf.toString('base64'), isImage: /^image\/(?:png|jpeg|webp)$/i.test(mime), size: st.size });
+          } catch {}
+        }
+      }
+      if (!out.length) {
+        const img = clipboard.readImage();
+        if (img && !img.isEmpty()) {
+          const png = img.toPNG();
+          if (png.length > 0 && png.length <= 4 * 1024 * 1024) {
+            out.push({ name: `clipboard-${Date.now()}.png`, mime: 'image/png', data: png.toString('base64'), isImage: true, size: png.length });
+          }
+        }
+      }
+    } catch {}
+    return out;
+  });
   ipcMain.on('phonepack:save', (_e, pack) => {
     try {
       phonepack.save(phonePackDir(), pack);
@@ -4940,7 +5684,7 @@ function registerIpc() {
         text: yourWords(messages),
         messages,
         recentTurns: messages.filter((m) => m.role !== 'system').slice(-3, -1),
-        tor,
+        tor: explicitTor,
         routeFn: routeOf,
         signal: abort.signal,
         routerVersion: ROUTER_VERSION,
@@ -4977,7 +5721,8 @@ function registerIpc() {
         const tag = step === 'claude' ? 'claude-code' : step === 'codex' ? 'codex' : step.replace(/-(low|medium|high|xhigh)$/, '');
         overlay?.webContents.send('chat:delta', { id, status: chainText, tag, worker: skinWorker });
       };
-      const desktopOpts = { desktop: hands === 'yes', home: desktopCli.home, model: tierOpts.claudeModel, effort: tierOpts.codexEffort, codexModel: codexModelFor(tierOpts.tier, yourWords(messages)), tier: tierOpts.tier, onStep, onQuota: recordClaudeQuota,
+      const claudeResolved = claudeAuth.resolveClaudeEnv(cfg, { openKey: setup.openKey });
+      const desktopOpts = { desktop: hands === 'yes', home: desktopCli.home, model: tierOpts.claudeModel, effort: tierOpts.codexEffort, codexModel: codexModelFor(tierOpts.tier, yourWords(messages)), tier: tierOpts.tier, env: claudeResolved.env, onStep, onQuota: recordClaudeQuota,
         onActivity: activity.publish && ((event) => activity.publish({ ...event, id: `${workerRun}:${event.id}`, source: workerAgent })),
       };
       // a plain question about your schedule: answered from the calendar at once, no model (quick.js)
@@ -5037,8 +5782,24 @@ function registerIpc() {
           ? [{ role: 'system', content: combinedWorkerRules }, ...baseWorkerMessages]
           : baseWorkerMessages;
         try {
-          return await workers.runWorker(worker, cfg, workerMessages, send, abort.signal, desktopOpts)
+          const workerReply = await workers.runWorker(worker, cfg, workerMessages, send, abort.signal, desktopOpts)
             .finally(() => endWorkerQuota?.());
+          if (workerReply && actualWorker) {
+            const logAgent = ['claude', 'codex'].includes(actualWorker) ? actualWorker : 'gemini';
+            setImmediate(() => recordAltairCloudExchange({
+              agent: logAgent,
+              model: actualWorker,
+              actualModel: actualWorker,
+              prompt: userNow,
+              answer: workerReply,
+              externalKey: `altair-chat:${logAgent}:${new Date().toISOString().slice(0, 10)}`,
+              title: `Альта · ${PROVIDER_TITLES[logAgent] || logAgent}`,
+              source: 'altair',
+              toAgentSessions: true,
+              toChatsLog: false,
+            }));
+          }
+          return workerReply;
         } catch (err) {
           if (abort.signal.aborted || err?.message === 'stopped' || cfg.provider !== 'ollama' || !brains.ready(chatModels)) throw err;
           console.warn(`[capri] cloud chain gave nothing (${err.message}): her main brain answers`);
@@ -5161,6 +5922,13 @@ function registerIpc() {
             turnEscalated = Boolean(influence.escalated);
             hintDelivered = Boolean(influence.hint && cfg.rp !== true);
             brainWantedMainOnly = Boolean(influence.main && !analysis.active && !explicitMain && cfg.rp !== true);
+            activity.publish({
+              id: 'brain-regulation',
+              kind: 'brain',
+              name: brainRegulationLabel({ influence, salience: preFeatures, channels: preChannels }),
+              icon: 'memory',
+              state: 'done',
+            });
           } catch {}
           try {
             shadowTurn = getBrainChatGlue().startLocal(route, messages, cfg, abort.signal, {
@@ -5293,6 +6061,10 @@ function registerIpc() {
                 openSite: (u) => launch.site(u),
                 webSearch: (q, opts = {}) => harnessWebSearch(q, opts),
                 webRead: (url, opts = {}) => harnessWebRead(url, opts),
+                webTabs: (opts = {}) => harnessWebTabs(opts),
+                webAct: (opts = {}) => harnessWebAct(opts),
+                webDownload: (opts = {}) => harnessWebDownload(opts),
+                watchVideo: (opts = {}) => harnessWatchVideo(opts),
                 webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
                 obsidianSearch: (q) => notes.searchVault(notesDir(), q, 4),
                 generateImage: (prompt, { signal, progress } = {}) => photoTask(prompt, [], signal, progress),
@@ -5362,8 +6134,8 @@ function registerIpc() {
         }
         }
       }
-      if (cfg.provider === 'claude' && !shouldSkipChatPersistence({ torState, messages, tor })) saveMemory({ claude: llm.claudeMemory() });
-      if (!shouldSkipChatPersistence({ torState, messages, tor })) {
+      if (cfg.provider === 'claude' && !shouldSkipChatPersistence({ torState, messages, tor: explicitTor })) saveMemory({ claude: llm.claudeMemory() });
+      if (!shouldSkipChatPersistence({ torState, messages, tor: explicitTor })) {
         if (!worker) noteLater([...messages, { role: 'assistant', content: text }]);
         recentTurns = [{ role: 'user', content: yourWords(messages) }, { role: 'assistant', content: text }];
         toVault(cfg, actualWorker, yourWords(messages), text);
@@ -5386,13 +6158,13 @@ function registerIpc() {
   ipcMain.on('chat:stop', (_e, id) => chats.get(id)?.abort());
   // who'll answer this message: 'claude', 'codex', 'computer', 'photo', 'video', 'stop' or null (her chat model)
   ipcMain.handle('chat:route', async (_e, text, id) => {
-    if (guardChatRoute({ torState, text, history: recentTurns, tor })) return null;
+    if (guardChatRoute({ torState, text, history: recentTurns, tor: explicitTor })) return null;
     if (config.load().memoryRootLookup === 'on' && memoryRoot.parseNomadRootCommand(text)) return null;
     const abort = new AbortController();
     chats.set(id, abort);
     try {
       const worker = (await routeOf(text, recentTurns, abort.signal)).worker;
-      return guardChatRoute({ torState, text, history: recentTurns, tor }) ? null : worker;
+      return guardChatRoute({ torState, text, history: recentTurns, tor: explicitTor }) ? null : worker;
     } finally {
       chats.delete(id);
     }
@@ -5484,6 +6256,31 @@ function registerIpc() {
     if (!art) return false;
     shell.showItemInFolder(art.path);
     return true;
+  });
+  ipcMain.handle('artifact:save', async (_e, id) => {
+    const art = getArtifact(String(id || ''));
+    if (!art) return { ok: false, error: 'Файл не найден или устарел.' };
+    const { canceled, filePath } = await dialog.showSaveDialog(chatsWin, {
+      defaultPath: path.join(app.getPath('downloads'), art.name),
+    });
+    if (canceled || !filePath) return { ok: false, canceled: true };
+    fs.copyFileSync(art.path, filePath);
+    return { ok: true, path: filePath };
+  });
+  ipcMain.handle('artifact:copy', (_e, id) => {
+    const art = getArtifact(String(id || ''));
+    if (!art) return false;
+    if (art.kind === 'image' && /^image\/(?!svg)/i.test(art.mime || '')) {
+      const img = nativeImage.createFromPath(art.path);
+      if (!img.isEmpty()) { clipboard.writeImage(img); return true; }
+    }
+    clipboard.writeText(art.path);
+    return true;
+  });
+  ipcMain.handle('artifact:remove', (_e, id) => {
+    const res = removeArtifact(String(id || ''), { deleteFile: true });
+    if (res.ok) chatsWin?.webContents.send('gallery:changed');
+    return res;
   });
   ipcMain.handle('artifact:src', (_e, id) => {
     const art = getArtifact(String(id || ''));
@@ -5678,7 +6475,10 @@ function registerIpc() {
   ipcMain.handle('phone-control:termux-result', (_e, id) => ensurePhoneControlEngine().termuxResult(String(id || '')));
   ipcMain.handle('chat:compact', (_e, payload = {}) => compactDesktopChat(payload || {}));
   ipcMain.handle('agents:compact', (event, { id, focus } = {}) => hubSessions(event).compact(id, { focus }));
-  ipcMain.handle('agents:list', (event) => ({ sessions: hubSessions(event).summaries(), models: SESSION_MODELS }));
+  ipcMain.handle('agents:list', (event) => {
+    hubSessions(event);
+    return { sessions: mergedAgentSummaries(), models: SESSION_MODELS };
+  });
   ipcMain.handle('agents:quota', (event, { agent, model, refresh }) => {
     hubSessions(event);
     if (!Object.hasOwn(SESSION_MODELS, agent) || !SESSION_MODELS[agent].some(([id]) => id === model)) return null;
@@ -5706,14 +6506,23 @@ function registerIpc() {
     if (groups.length && !all) void hub.refresh({ groups });
     return { ...hub.snapshot(), selected };
   });
-  ipcMain.handle('agents:history', (event, id) => hubSessions(event).history(id));
+  ipcMain.handle('claude:auth-status', () => getClaudeAuthStatus());
+  ipcMain.handle('claude:set-auth', (_e, payload) => setClaudeAuth(payload || {}));
+  ipcMain.handle('claude:setup-token', (_e, mode) => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), mode === 'login' ? 'login' : 'setup-token'));
+  ipcMain.handle('claude:web-signin', () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(config.load())));
+  ipcMain.handle('agents:history', (event, id) => {
+    hubSessions(event);
+    return readAnyHistory(id);
+  });
   ipcMain.handle('agents:create', (event, agent) => hubSessions(event).create(agent));
   ipcMain.handle('agents:send', async (event, { id, agent, model, effort, text, retry, files, history, skills }) => {
     const sessions = hubSessions(event);
+    const prepared = prepareExternalSessionSend(id, model, agent);
+    const targetModel = prepared.model;
     const promptText = retry === true ? text : await withUploadedFiles(id, text, files);
-    const targetAgent = (typeof agent === 'string' && agent.trim()) ? agent.trim() : sessions.list().find((s) => s.id === id)?.agent;
-    return withQuota(groupFor(targetAgent, model), 'companion', () =>
-      sessions.send(id, model, promptText, retry === true, false, false, { effort, agent, history, skills }));
+    const targetAgent = (typeof agent === 'string' && agent.trim()) ? agent.trim() : (prepared.session?.agent || sessions.list().find((s) => s.id === id)?.agent);
+    return withQuota(groupFor(targetAgent, targetModel), 'companion', () =>
+      sessions.send(id, targetModel, promptText, retry === true, false, false, { effort, agent, history, skills }));
   });
   ipcMain.handle('agents:pick-file', async (event) => {
     hubSessions(event);
@@ -5831,6 +6640,38 @@ function registerIpc() {
     }
     return { ids: sessions.import(agent, transcripts), errors, limited: filePaths.length > 500 || totalBytes > 128 * 1024 * 1024 };
   });
+  ipcMain.handle('agents:export-session', async (event, { id, format = 'md', target = 'data' } = {}) => {
+    hubSessions(event);
+    const out = exportAnySession(id, format);
+    if (!out || !out.count) throw new Error('В выбранном чате нет сообщений для экспорта.');
+    if (target === 'obsidian') {
+      const dir = notesDir();
+      const vaultRoot = path.basename(dir).toLowerCase() === 'capri' ? path.dirname(dir) : dir;
+      const outDir = path.join(vaultRoot, 'Результаты');
+      await fs.promises.mkdir(outDir, { recursive: true });
+      const stamp = new Date().toISOString().slice(0, 10);
+      const base = out.filename.replace(/\.[^.]+$/, '');
+      const ext = path.extname(out.filename) || '.md';
+      let dest = path.join(outDir, `${stamp} — ${base}${ext}`);
+      for (let i = 2; fs.existsSync(dest); i++) {
+        dest = path.join(outDir, `${stamp} — ${base}-${i}${ext}`);
+      }
+      await fs.promises.writeFile(dest, out.content, 'utf8');
+      await shell.openExternal(`obsidian://open?path=${encodeURIComponent(dest)}`).catch(() => {});
+      return { ok: true, file: dest, filename: path.basename(dest), message: `Сохранено в Obsidian: ${path.basename(dest)}` };
+    }
+    if (target === 'save') {
+      const ext = out.format === 'json' ? 'json' : 'md';
+      const { canceled, filePath } = await dialog.showSaveDialog(chatsWin, {
+        defaultPath: out.filename,
+        filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+      });
+      if (canceled || !filePath) return { ok: false, canceled: true };
+      await fs.promises.writeFile(filePath, out.content, 'utf8');
+      return { ok: true, file: filePath, filename: path.basename(filePath), message: `Экспортировано: ${path.basename(filePath)}` };
+    }
+    return out;
+  });
   ipcMain.handle('chats:activity-pending', (_e, chatId) => {
     if (!chatId || torState.isQuarantined()) return [];
     const byStep = pendingChatActivities.get(String(chatId));
@@ -5860,7 +6701,7 @@ function registerIpc() {
   });
   ipcMain.on('chats:stop', () => sendCommand('stop'));
   let hubWork = null;
-  ipcMain.handle('chats:run-tool', async ({ sender }, { text, mode, ephemeral, images = [] } = {}) => {
+  ipcMain.handle('chats:run-tool', async ({ sender }, { text = '', mode, ephemeral, images = [], files = [] } = {}) => {
     if (sender !== chatsWin?.webContents) throw new Error('Доступно только из Hub.');
     if (!phoneBridge || hubWork) throw new Error('Запрос из Hub сейчас недоступен.');
     const connectedTool = ['research', 'search', 'pim'].includes(mode);
@@ -5868,9 +6709,11 @@ function registerIpc() {
         typeof ephemeral !== 'boolean' || !['capri', 'private', 'research', 'task', 'nsfw', 'search', 'pim'].includes(mode) ||
         (mode === 'capri' && !ephemeral) || (connectedTool && ephemeral) ||
         !Array.isArray(images) || images.length > 4 ||
-        (connectedTool && images.length) || (!text.trim() && !images.length) ||
+        !Array.isArray(files) || files.length > 4 ||
+        (connectedTool && (images.length || files.length)) || (!text.trim() && !images.length && !files.length) ||
         images.some((image) => typeof image !== 'string' || image.length > 5_600_000 ||
-          !/^(?:iVBORw0KGgo|\/9j\/|UklGR)[A-Za-z0-9+/]*={0,2}$/.test(image))) {
+          !/^(?:iVBORw0KGgo|\/9j\/|UklGR)[A-Za-z0-9+/]*={0,2}$/.test(image)) ||
+        files.some((f) => !f || typeof f.name !== 'string' || typeof f.data !== 'string' || f.data.length > 14_000_000)) {
       throw new Error('Неверный режим или текст запроса.');
     }
     const abort = new AbortController();
@@ -5898,16 +6741,64 @@ function registerIpc() {
       } else if (mode === 'pim') {
         result = await duringActivity(activity.publish, 'tools', () => readPimTool(text));
       } else {
+        const extractedBlocks = [];
+        const hubImages = [...images];
+        for (const f of files) {
+          const safeName = path.basename(String(f.name)).replace(/[<>|"\x00-\x1f?*\\/]/g, '_');
+          if (!safeName) continue;
+          const bytes = Buffer.from(f.data, 'base64');
+          if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
+            extractedBlocks.push(`[Вложение: ${safeName} — слишком большое, не разбирала]`);
+            continue;
+          }
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-hub-att-'));
+          const tmpFile = path.join(tmpDir, safeName);
+          try {
+            fs.writeFileSync(tmpFile, bytes);
+            const isAudio = /\.(mp3|m4a|aac|ogg|opus|wav|flac|amr)$/i.test(safeName);
+            const isVideo = !isAudio && /\.(mp4|mov|mkv|webm|3gp|avi)$/i.test(safeName);
+            if (isAudio || isVideo) {
+              const cfg = config.load();
+              const mediaRes = await videoEngine.analyzeLocalMedia(tmpFile, {
+                audioOnly: isAudio,
+                whisperUrl: cfg.voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+              }).catch(() => null);
+              const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'})]`];
+              if (isVideo && mediaRes?.sheetsBase64?.length) {
+                const startIdx = hubImages.length + 1;
+                hubImages.push(...mediaRes.sheetsBase64.slice(0, 2));
+                const labels = mediaRes.sheetLabels?.length ? ` (${mediaRes.sheetLabels.join('; ')})` : '';
+                parts.push(`Контакт-листы кадров видео${labels} приложены картинками ${startIdx}–${hubImages.length}.`);
+              }
+              if (mediaRes?.transcript) parts.push(`Расшифровка речи:\n${mediaRes.transcript.slice(0, 6000)}`);
+              else parts.push('Речи не разобрала (тишина, музыка или нет распознавания).');
+              const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
+              if (eventsText) parts.push(`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`);
+              extractedBlocks.push(parts.join('\n'));
+            } else {
+              const { text: docText } = await extractDocumentText(tmpFile, { maxChars: 6000 });
+              extractedBlocks.push(docText ? `[Вложение: ${safeName}]\n${docText}` : `[Вложение: ${safeName} — прочитать содержимое не могу]`);
+            }
+          } catch {
+            extractedBlocks.push(`[Вложение: ${safeName} — не открылось]`);
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+        }
         const parsedFlags = phone.parsePromptFlags(text.trim(), {
           mode: mode === 'capri' ? 'chat' : mode,
           ephemeral,
         });
+        const basePrompt = parsedFlags.text || (hubImages.length > 1
+          ? 'Пользователь прислал несколько картинок без подписи. Реагируй коротко и по-человечески по сути (без длинных разборов каждого элемента).'
+          : hubImages.length
+            ? 'Пользователь прислал картинку без подписи. Если это мем или шутка — отреагируй коротко и живо по сути, без лекций и «итоговых вердиктов»; если скрин/задача — коротко ответь по делу.'
+            : 'Проанализируй прикреплённые файлы.');
+        const fullPrompt = extractedBlocks.length ? `${basePrompt}\n\n${extractedBlocks.join('\n\n').slice(0, 12000)}` : basePrompt;
         result = await phoneBridge.turn({
-          text: parsedFlags.text || (images.length > 1
-            ? 'Кратко опиши каждое прикреплённое изображение по порядку.'
-            : 'Кратко опиши прикреплённое изображение.'),
-          privateMode: mode === 'private', ephemeral, deepResearch: false, skills: parsedFlags.skills, images,
-          requireVision: images.length > 0,
+          text: fullPrompt,
+          privateMode: mode === 'private', ephemeral, deepResearch: false, skills: parsedFlags.skills, images: hubImages,
+          requireVision: hubImages.length > 0,
           localOnly: true, localMode: mode,
           onActivity: activity.publish,
         }, false, abort.signal);
@@ -6246,6 +7137,28 @@ async function debugHandler(route, body) {
     if (body.click) find(trayMenu)?.click();
     return { ok: true, value: items(trayMenu) };
   }
+  if (route === 'bridge') {
+    const torBridge = require('./tor-bridge');
+    const port = config.load().phone?.port || 8770;
+    if (body.restartPhone) await applyPhone();
+    if (body.restartTor) {
+      writeBridgeLog('[debug/bridge] manual tor-bridge restart');
+      torBridge.restart({ exe: TOR_BRIDGE_EXE, root: TOR_BRIDGE_ROOT, port });
+    }
+    if (body.heal) {
+      return await checkAndHealPhoneBridge({ reason: 'debug', forceRestartTor: Boolean(body.forceRestartTor) });
+    }
+    return {
+      ok: true,
+      value: {
+        phone: phoneBridge?.stats?.() || { running: Boolean(phoneBridge?.running) },
+        torBridge: torBridge.status({ root: TOR_BRIDGE_ROOT, tail: 15 }),
+      },
+    };
+  }
+  if (route === 'apk') {
+    return await uploadApkToTelegram();
+  }
   if (route === 'notes') {
     // her notes from the conversation so far, now rather than a few minutes after you stop talking
     notesUpTo = '';
@@ -6422,6 +7335,7 @@ function main() {
       },
     });
     syncPlannerReminders();
+    setImmediate(() => { try { ensureCloudHistory().listSummaries(); } catch {} });
     setInterval(() => morningBriefTick().catch((err) => console.warn('[capri] morning brief:', err.message)), 60 * 1000);
     // 2.7c: memory slices at 09:00 and 21:00 (a missed slot runs once on the next tick); rclone status for the panel.
     ensureRcloneDrive().status().catch(() => {});
@@ -6464,6 +7378,7 @@ function main() {
     speech.ensureWhisper(config.load().voice);
     initPrivateVault();
     applyPhone();
+    setInterval(() => checkAndHealPhoneBridge({ reason: 'timer' }).catch((err) => writeBridgeLog(`[timer] error: ${err.message}`)), 2 * 60 * 1000).unref();
     applyTelegram();
     applyPimMcp();
     applyWebMcp();
@@ -6486,7 +7401,10 @@ function main() {
     screen.on('display-added', screensChanged);
     screen.on('display-removed', screensChanged);
     // after sleep or a locked screen, once Windows has settled
-    powerMonitor.on('resume', () => setTimeout(rearmOverlay, 2000));
+    powerMonitor.on('resume', () => {
+      setTimeout(rearmOverlay, 2000);
+      setTimeout(() => checkAndHealPhoneBridge({ reason: 'resume' }).catch(() => {}), 5000);
+    });
     powerMonitor.on('unlock-screen', () => setTimeout(rearmOverlay, 1000));
   });
 

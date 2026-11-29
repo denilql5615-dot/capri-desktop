@@ -30,6 +30,27 @@ test('Antigravity reports a file only after the actual tool succeeds', () => {
   assert.deepEqual(agyActivity(update('ACTIVE'), cwd), { id: 'agy-2', kind: 'tool', state: 'running', name: 'write_file' });
   assert.deepEqual(agyActivity(update('DONE'), cwd), { id: 'agy-2', kind: 'file', state: 'done', name: 'write_file', files: ['notes.md'] });
   assert.equal(agyActivity(update('ERROR'), cwd).files, undefined);
+
+  // Reasoning step vs generation step & read_file / search_web metadata
+  assert.deepEqual(agyActivity({
+    event: 'step_update',
+    step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response' },
+  }, cwd), { id: 'agy-1', state: 'running', kind: 'thinking', label: 'Анализирует и планирует…' });
+  assert.deepEqual(agyActivity({
+    event: 'step_update',
+    step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', duration_seconds: 3.1, usage: { thinking_tokens: 80 } },
+  }, cwd), { id: 'agy-1', state: 'done', kind: 'thinking', label: 'Думал · 3 с' });
+  assert.deepEqual(agyActivity({
+    event: 'step_update',
+    step_update: { step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Привет' },
+  }, cwd), { id: 'agy-3', state: 'running', kind: 'phase', name: 'generation' });
+  assert.deepEqual(agyActivity({
+    event: 'step_update',
+    step_update: {
+      step_index: 4, state: 'DONE', step_type: 'tool', tool_name: 'read_file',
+      tool_info: { parameters: { Path: path.join(cwd, 'notes.md'), StartLine: 1, EndLine: 20 }, output: '20 lines' },
+    },
+  }, cwd), { id: 'agy-4', state: 'done', kind: 'tool', name: 'read_file', files: ['notes.md'], detail: { target: 'notes.md:L1-20', output: '20 lines' } });
 });
 
 test('Claude: tool results carry a cut output, text blocks become messages, thinking stays a state', () => {

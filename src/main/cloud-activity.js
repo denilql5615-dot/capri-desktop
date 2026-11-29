@@ -154,21 +154,58 @@ function agyActivity(message, cwd) {
   if (!state) return null;
   const id = `agy-${step.step_index}`;
   if (step.step_type === 'agent_response') {
-    return state === 'done' && step.usage?.thinking_tokens > 0
-      ? { id, state, kind: 'thinking' } : { id, state, kind: 'phase', name: 'generation' };
+    const hasDelta = typeof step.text_delta === 'string' && step.text_delta.length > 0;
+    if (hasDelta) {
+      return { id, state, kind: 'phase', name: 'generation' };
+    }
+    if (state === 'running') {
+      return { id, state, kind: 'thinking', label: 'Анализирует и планирует…' };
+    }
+    const sec = Number(step.duration_seconds);
+    const label = Number.isFinite(sec) && sec >= 0.5 ? `Думал · ${Math.max(1, Math.round(sec))} с` : undefined;
+    return { id, state, kind: 'thinking', ...(label && { label }) };
   }
   if (step.step_type !== 'tool' || !validId(step.tool_name)) return null;
   const name = step.tool_name;
-  if (state === 'done' && ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch'].includes(name)) {
-    const input = step.tool_info?.parameters;
-    const file = workspaceFile(input?.TargetFile ?? input?.Path, cwd);
-    if (file) return { id, state, kind: 'file', name, files: [file] };
+  const input = step.tool_info?.parameters || {};
+  const output = safeText(step.tool_info?.output, 2000, { tail: true });
+  if (['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch'].includes(name)) {
+    if (state === 'done') {
+      const file = workspaceFile(input.TargetFile ?? input.Path, cwd);
+      if (file) return { id, state, kind: 'file', name, files: [file], ...(output && { detail: { output } }) };
+    }
+    return { id, state, kind: 'tool', name };
   }
   if (name === 'run_command') {
-    const line = step.tool_info?.parameters?.CommandLine;
-    return { id, state, kind: 'command', name: commandName(line) || name, ...commandDetail(line) };
+    const line = input.CommandLine;
+    return { id, state, kind: 'command', name: commandName(line) || name, ...commandDetail(line, state === 'done' ? step.tool_info?.output : '') };
   }
-  return { id, state, kind: 'tool', name };
+  if (['search_web', 'grep_search', 'find_by_name'].includes(name)) {
+    const query = input.query || input.Query || input.Pattern || input.SearchPath || '';
+    const detail = {
+      ...(safeText(query, 300) && { input: safeText(query, 300) }),
+      ...(output && { output }),
+    };
+    return { id, state, kind: 'search', name, ...(Object.keys(detail).length && { detail }) };
+  }
+  const rawFile = input.Path ?? input.TargetFile ?? input.AbsolutePath ?? input.DirectoryPath ?? input.file_path ?? '';
+  const relFile = workspaceFile(rawFile, cwd) || (typeof rawFile === 'string' && rawFile && !privateFile.test(rawFile) ? path.basename(rawFile) : null);
+  const query = input.Url ?? input.url ?? input.Role ?? input.Description ?? input.Prompt ?? '';
+  const lineRange = Number.isInteger(input.StartLine) && Number.isInteger(input.EndLine) ? `${input.StartLine}-${input.EndLine}` : '';
+  const targetStr = [relFile, lineRange ? `L${lineRange}` : ''].filter(Boolean).join(':');
+  const detail = {
+    ...(targetStr && { target: safeText(targetStr, 300) }),
+    ...(safeText(query, 300) && { input: safeText(query, 300) }),
+    ...(output && { output }),
+  };
+  return {
+    id,
+    state,
+    kind: 'tool',
+    name,
+    ...(relFile && { files: [relFile] }),
+    ...(Object.keys(detail).length && { detail }),
+  };
 }
 
 module.exports = { codexActivity, claudeActivity, agyActivity };

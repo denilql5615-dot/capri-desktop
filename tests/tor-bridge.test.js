@@ -33,3 +33,36 @@ test('the bridge Tor has no SOCKS port, one v3 service to the bridge port, and c
   assert.equal(bridge.phoneAuth('abc.onion', first.keys), `abc:descriptor:x25519:${first.keys.privateKey}\n`);
   assert.equal(bridge.hostname(first.serviceDir), null);
 });
+
+test('tor-bridge status and restart preserve keys while replacing stale pid/lock', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'torbridge-heal-'));
+  const exe = path.join(root, 'fake-tor.exe');
+  fs.writeFileSync(exe, 'stub');
+  const first = bridge.prepare({ root, port: 8770 });
+  fs.writeFileSync(path.join(first.serviceDir, 'hostname'), 'test123.onion\n');
+  fs.writeFileSync(path.join(root, 'tor.pid'), '999999');
+  fs.writeFileSync(path.join(root, 'data', 'lock'), 'stale');
+  fs.writeFileSync(path.join(root, 'data', 'notice.log'), 'line1\nBootstrapped 100%\n');
+
+  const stBefore = bridge.status({ root, tail: 5 });
+  assert.equal(stBefore.running, false);
+  assert.equal(stBefore.lockExists, true);
+  assert.equal(stBefore.onion, 'test123.onion');
+  assert.deepEqual(stBefore.noticeTail, ['line1', 'Bootstrapped 100%']);
+
+  let killedPid = null;
+  let spawnedArgs = null;
+  const restarted = bridge.restart({
+    exe,
+    root,
+    port: 8770,
+    kill: (pid) => { killedPid = pid; },
+    spawn: (_bin, args) => { spawnedArgs = args; return { pid: 42424, unref() {} }; },
+  });
+  assert.equal(restarted.ok, true);
+  assert.equal(restarted.started, true);
+  assert.equal(killedPid, 999999);
+  assert.deepEqual(spawnedArgs, ['-f', path.join(root, 'torrc')]);
+  assert.equal(fs.readFileSync(path.join(root, 'tor.pid'), 'utf8'), '42424');
+  assert.deepEqual(restarted.keys, first.keys);
+});

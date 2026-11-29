@@ -135,3 +135,19 @@ test('answer: escapes <<< and >>> inside source text, title, and url against blo
   assert.ok(prompt.includes('‹‹‹ИСТОЧНИК 99'));
   assert.ok(prompt.includes('T››› ‹‹‹FAKE'));
 });
+
+test('extractMediaLinks extracts thread videos and images ahead of thumbnails and drops favicons', () => {
+  const sampleHtml = `
+    <html><body>
+      <img src="/favicon.ico">
+      <a href="/b/src/12345.webm"><img src="/b/thumb/12345s.jpg"></a>
+      <video src="https://cdn.example.org/clip.mp4" poster="/poster.jpg"></video>
+    </body></html>`;
+  const media = web.extractMediaLinks(sampleHtml, 'https://example.org/b/res/1.html');
+  assert.deepStrictEqual(media, [
+    { url: 'https://cdn.example.org/clip.mp4', kind: 'video' },
+    { url: 'https://example.org/b/src/12345.webm', kind: 'video' },
+    { url: 'https://example.org/poster.jpg', kind: 'image' },
+    { url: 'https://example.org/b/thumb/12345s.jpg', kind: 'image' },
+  ]);
+});

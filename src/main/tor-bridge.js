@@ -87,14 +87,57 @@ function start({ exe, root, port = 8770, spawn = require('node:child_process').s
   const info = prepare({ root, port });
   const lock = path.join(root, 'data', 'lock');
   if (isRunning ? isRunning() : fs.existsSync(lock) && alive(path.join(root, 'tor.pid'))) return { ok: true, started: false, ...info };
+  try { if (fs.existsSync(lock) && !alive(path.join(root, 'tor.pid'))) fs.unlinkSync(lock); } catch { /* best effort */ }
   const child = spawn(exe, ['-f', info.conf], { detached: true, stdio: 'ignore', windowsHide: true });
   try { fs.writeFileSync(path.join(root, 'tor.pid'), String(child.pid)); } catch { /* best effort */ }
   child.unref?.();
   return { ok: true, started: true, ...info };
 }
 
-function alive(pidFile) {
-  try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0); return true; } catch { return false; }
+function readPid(pidFile) {
+  try {
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
 }
 
-module.exports = { base32, clientKeys, torrc, prepare, hostname, phoneAuth, start };
+function alive(pidFile) {
+  const pid = readPid(pidFile);
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** Kills any existing bridge tor.exe tracked by tor.pid and starts a fresh process keeping the same onion keys. */
+function restart({ exe, root, port = 8770, spawn = require('node:child_process').spawn, kill = (pid) => process.kill(pid, 'SIGTERM') }) {
+  const pidFile = path.join(root, 'tor.pid');
+  const pid = readPid(pidFile);
+  if (pid) {
+    try { kill(pid); } catch { /* already gone */ }
+  }
+  const lock = path.join(root, 'data', 'lock');
+  try { if (fs.existsSync(lock)) fs.unlinkSync(lock); } catch { /* tor may still exit briefly */ }
+  return start({ exe, root, port, spawn, isRunning: () => false });
+}
+
+/** Diagnostic snapshot of the bridge tor process and recent notice.log lines (never exposes keys). */
+function status({ root, tail = 10 } = {}) {
+  const pidFile = path.join(root, 'tor.pid');
+  const pid = readPid(pidFile);
+  const running = alive(pidFile);
+  const lockExists = fs.existsSync(path.join(root, 'data', 'lock'));
+  const onion = hostname(path.join(root, 'service'));
+  let noticeTail = [];
+  let noticeUpdatedAt = null;
+  const noticePath = path.join(root, 'data', 'notice.log');
+  try {
+    const st = fs.statSync(noticePath);
+    noticeUpdatedAt = st.mtime.toISOString();
+    const lines = fs.readFileSync(noticePath, 'utf8').split(/\r?\n/).filter(Boolean);
+    noticeTail = lines.slice(-Math.max(1, Math.min(30, tail)));
+  } catch { /* no log yet */ }
+  return { pid, running, lockExists, onion, noticeUpdatedAt, noticeTail };
+}
+
+module.exports = { base32, clientKeys, torrc, prepare, hostname, phoneAuth, start, restart, status };

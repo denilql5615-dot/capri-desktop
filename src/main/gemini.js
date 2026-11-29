@@ -131,7 +131,7 @@ async function inlineFiles(files, { extract, read = (f) => fs.readFileSync(f, 'u
   return parts.join('\n\n');
 }
 
-async function askIn(page, prompt, { chat = null, model = null, task = null, files = [], clipboard = null, extract = null, timeoutMs = 300000, pollMs = 1500, requireSignIn = true, stableTicks = 2, signal, onActivity, onSent } = {}) {
+async function askIn(page, prompt, { chat = null, model = null, task = null, files = [], clipboard = null, extract = null, timeoutMs = 0, pollMs = 1500, requireSignIn = true, stableTicks = 2, signal, onActivity, onSent } = {}) {
   signal?.throwIfAborted();
   const text = String(prompt || '').trim();
   if (!text) throw new Error('пустой вопрос');
@@ -321,7 +321,7 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
   let same = 0;
   let seen = false;
   let endVerification;
-  while (Date.now() - started < timeoutMs) {
+  while (!timeoutMs || Date.now() - started < timeoutMs) {
     await pause(pollMs);
     const s = await state();
     await checkStop(s.busy && (seen || s.asked > before.asked));

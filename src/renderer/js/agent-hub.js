@@ -29,6 +29,7 @@ const streams = new Map();
 const status = new Map();
 const submitting = new Set();
 let agent = 'claude';
+let showNsfw = false;
 let sessions = [];
 let models = {};
 let revision = 0;
@@ -84,11 +85,33 @@ function updateAgentSendButton() {
   $('send').disabled = !session;
 }
 
+function refreshClaudeAuthUi() {
+  const box = $('claude-auth');
+  const sum = $('claude-auth-summary');
+  if (!box || !sum) return;
+  box.hidden = agent !== 'claude';
+  if (agent !== 'claude' || typeof host.claudeAuthStatus !== 'function') return;
+  host.claudeAuthStatus().then((st) => {
+    if (!st || agent !== 'claude') return;
+    const labelsMap = {
+      'setup-token': 'setup-token (1 год)',
+      'api-key': 'Anthropic API',
+      oauth: 'OAuth (CLI)',
+      web: 'Web claude.ai (резерв)',
+      antigravity: 'Antigravity (резерв)',
+    };
+    const parts = (st.activeModes || []).map((m) => labelsMap[m] || m);
+    sum.textContent = `Подключение Claude · ${labelsMap[st.primaryMode] || st.primaryMode}`;
+    sum.title = `Активные пути: ${parts.join(' → ')}`;
+  }).catch(() => {});
+}
+
 function loadQuota() {
   const model = $('model').value;
   quotaStrip.select(agent, model);
-  $('quota').hidden = agent !== 'gemini';
+  $('quota').hidden = agent !== 'gemini' && agent !== 'claude';
   $('quota-edit').hidden = agent !== 'gemini';
+  refreshClaudeAuthUi();
   // Argon shares the Neon/Hydrogen pool (5 hours + week) since 2026-11-24
   $('quota-short-label').hidden = false;
   $('quota-short').required = true;
@@ -114,6 +137,8 @@ function render() {
   const busy = session?.busy || submitting.has(id);
   const visible = sessions.filter((item) => item.agent === agent);
   for (const provider of $('providers').children) {
+    const isNsfwProvider = provider.dataset.agent === 'faun';
+    provider.hidden = isNsfwProvider && !showNsfw;
     const active = provider.dataset.agent === agent;
     provider.classList.toggle('is-primary', active);
     provider.setAttribute('aria-pressed', String(active));
@@ -154,6 +179,7 @@ function render() {
   }
   updateAgentSendButton();
   $('retry').hidden = !session || busy || !session.canRetry;
+  if ($('export-chat')) $('export-chat').hidden = !session || busy;
   $('status').textContent = status.get(id) || '';
   renderLines();
 }
@@ -798,6 +824,32 @@ $('quota-form').onsubmit = async (event) => {
     $('status').textContent = err.message;
   }
 };
+if ($('claude-auth-form')) {
+  $('claude-auth-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const claudeOauth = $('claude-oauth')?.value.trim();
+    const anthropic = $('claude-apikey')?.value.trim();
+    if (!claudeOauth && !anthropic) {
+      $('status').textContent = 'Вставь setup-token или Anthropic API-ключ.';
+      return;
+    }
+    try {
+      await host.claudeSetAuth({
+        ...(claudeOauth && { claudeOauth }),
+        ...(anthropic && { anthropic }),
+      });
+      $('claude-auth-form').reset();
+      $('claude-auth').open = false;
+      refreshClaudeAuthUi();
+      $('status').textContent = 'Параметры подключения Claude сохранены (зашифрованы).';
+    } catch (err) {
+      $('status').textContent = err.message;
+    }
+  };
+  $('claude-launch-token').onclick = () => host.claudeSetupToken?.('setup-token');
+  $('claude-launch-login').onclick = () => host.claudeSetupToken?.('login');
+  $('claude-web-signin').onclick = () => host.claudeWebSignIn?.();
+}
 $('input').oninput = () => {
   drafts.set(current()?.id, $('input').value);
   updateAgentSendButton();
@@ -914,15 +966,44 @@ if (agentsPlate) {
     }
   });
 }
-$('input').addEventListener('paste', (e) => {
+$('input').addEventListener('paste', async (e) => {
   const file = e.clipboardData?.files?.[0];
   if (file) {
     e.preventDefault();
     attachBrowserFile(file);
+    return;
+  }
+  const plainText = e.clipboardData?.getData('text/plain') || '';
+  if (!plainText && typeof host?.readClipboardFiles === 'function') {
+    const nativeFiles = await host.readClipboardFiles().catch(() => []);
+    const first = nativeFiles?.[0];
+    const id = current()?.id;
+    if (first?.data && id) {
+      e.preventDefault();
+      if (first.size > 2 * 1024 * 1024) {
+        $('status').textContent = 'Файл должен быть меньше 2 МБ.';
+        return;
+      }
+      attachments.set(id, { name: first.name, data: first.data });
+      render();
+      $('input').focus();
+    }
   }
 });
 
 if ($('mic')) $('mic').onclick = toggleVoiceRecording;
+if ($('export-chat')) {
+  $('export-chat').onclick = async () => {
+    const id = current()?.id;
+    if (!id || typeof host?.agentsExportSession !== 'function') return;
+    try {
+      const res = await host.agentsExportSession({ id, format: 'md', target: 'save' });
+      if (res?.message) $('status').textContent = res.message;
+    } catch (err) {
+      $('status').textContent = err.message;
+    }
+  };
+}
 if ($('free-vram')) {
   $('free-vram').onclick = async () => {
     try {
@@ -955,6 +1036,19 @@ if ($('attach')) {
     }
   };
 }
+
+function applyAgentShowNsfw(cfg) {
+  showNsfw = Boolean(cfg?.showNsfw === true);
+  if (!showNsfw && agent === 'faun') {
+    agent = 'claude';
+    loadHistory();
+    loadQuota();
+    agentSlashMenu?.refresh();
+  }
+  render();
+}
+if (typeof host?.getConfig === 'function') host.getConfig().then(applyAgentShowNsfw).catch(() => {});
+if (typeof host?.onConfig === 'function') host.onConfig(applyAgentShowNsfw);
 
 host.onAgentsUpdate(({ id, delta }) => {
   if (typeof delta === 'string') {

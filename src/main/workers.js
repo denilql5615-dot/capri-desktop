@@ -13,6 +13,7 @@ const { spawn, execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { PROTON_MAIL } = require('./desktop');
 const { claudeActivity, codexActivity, agyActivity } = require('./cloud-activity');
+const { isClaudeAuthError } = require('./claude-auth');
 
 // how speech-to-text spells them too; a letter just before is another word ("телеклод")
 const CLAUDE_RE = /(?<![а-яёa-z])(клод|клауд|клоуд|claude|антропик|anthropic)/i;
@@ -48,7 +49,7 @@ function agyModel(text, tier = 'routine') {
   if (/^(осс|oss|gpt-oss)$/.test(name || '')) return 'gpt-oss-120b-medium';
   return AGY_BY_TIER[t][0];
 }
-const TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 0;
 
 // What's on this PC to make things with, so they don't spend a minute looking (Codex reads AGENTS.md,
 // Claude Code CLAUDE.md). Written once; yours to edit after that.
@@ -262,17 +263,54 @@ const exists = (file) => {
 };
 const onPath = (name) => (process.env.PATH || '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, name));
 
-/** Claude Code's executable (its native installer puts it in ~/.local/bin, often not on PATH), or null. */
+function findBinariesInTree(rootDir, exe, maxDepth = 3) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && entry.name.toLowerCase() === exe.toLowerCase()) found.push(full);
+      else if (entry.isDirectory() && depth < maxDepth) walk(full, depth + 1);
+    }
+  };
+  walk(rootDir, 0);
+  return found.sort((a, b) => {
+    try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
+  });
+}
+
+function claudeDesktopCodeRoots(appData, localAppData) {
+  const roots = [path.join(appData, 'Claude', 'claude-code')];
+  try {
+    for (const entry of fs.readdirSync(path.join(localAppData, 'Claude-Data'), { withFileTypes: true })) {
+      if (entry.isDirectory()) roots.push(path.join(localAppData, 'Claude-Data', entry.name, 'claude-code'));
+    }
+  } catch {}
+  try {
+    for (const entry of fs.readdirSync(path.join(localAppData, 'Packages'), { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.startsWith('Claude_')) {
+        roots.push(path.join(localAppData, 'Packages', entry.name, 'LocalCache', 'Roaming', 'Claude', 'claude-code'));
+      }
+    }
+  } catch {}
+  return roots;
+}
+
+/** Claude Code's executable (its native installer puts it in ~/.local/bin, or Claude Desktop keeps it under Claude-Data), or null. */
 function findClaude() {
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const desktopBuilds = claudeDesktopCodeRoots(appData, localAppData).flatMap((root) => findBinariesInTree(root, exe, 3));
   return [
     process.env.CAPRI_CLAUDE_PATH,
     path.join(home, '.local', 'bin', exe),
     path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exe),
     path.join(localAppData, 'Programs', 'claude', exe),
+    ...desktopBuilds,
     ...onPath(exe),
   ].find((c) => c && exists(c)) || null;
 }
@@ -355,9 +393,9 @@ const UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', CAPRI_WORKER_SUBP
 // Claude: one-shot `claude -p` in her folder; edits there go through without asking (acceptEdits),
 // anything needing a yes (a command) is refused, and it says so. With `desktop`, agent-desktop is the one
 // command it may run.
-function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = null, model = null, effort = null, onQuota, onUsage, onActivity } = {}, find = findClaude) {
+function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = null, model = null, effort = null, env: extraEnv = null, timeoutMs = DEFAULT_TIMEOUT_MS, onQuota, onUsage, onActivity } = {}, find = findClaude) {
   const exe = find();
-  if (!exe) return Promise.reject(new Error('Claude Code не найден на этом ПК: поставь его и войди.'));
+  if (!exe) return Promise.reject(Object.assign(new Error('Claude Code не найден на этом ПК: поставь его или подключи setup-token / API / Web Claude.'), { code: 'CLAUDE_AUTH' }));
   const cwd = workDir(cfg);
   const since = Date.now();
   const personaFile = path.join(os.tmpdir(), `capri-worker-${randomUUID()}.txt`);
@@ -371,15 +409,16 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
     ...(desktop ? ['--allowedTools', 'Bash(agent-desktop:*)', 'Bash(agent-desktop.exe:*)'] : [])];
   // agent-desktop on its PATH, found by name, so the one allowed command is just that; and her own home for
   // it (`home`): it refuses one whose files others could read
+  const baseEnv = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   const env = desktop
-    ? { ...process.env, ...UTF8_ENV, PATH: `${AGENT_DESKTOP_DIR}${path.delimiter}${process.env.PATH || ''}`, ...(home && { AGENT_DESKTOP_HOME: home }) }
-    : { ...process.env, ...UTF8_ENV };
+    ? { ...baseEnv, ...UTF8_ENV, PATH: `${AGENT_DESKTOP_DIR}${path.delimiter}${baseEnv.PATH || ''}`, ...(home && { AGENT_DESKTOP_HOME: home }) }
+    : { ...baseEnv, ...UTF8_ENV };
   const activity = onActivity && claudeActivity(cwd, onActivity);
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const kill = () => killTree(child);
     signal.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     let all = '';
     let result = null;
@@ -425,9 +464,9 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
       clearTimeout(timer);
       if (signal.aborted) return reject(new Error('stopped'));
       const finalOut = String(result?.result || all || '').trim();
-      if (result?.is_error || /you've hit your .*limit|rate.?limit|quota exceeded|failed to authenticate|oauth session expired/i.test(finalOut)) {
-        if (/failed to authenticate|oauth session expired/i.test(finalOut)) {
-          return reject(new Error('Claude требует повторного входа на ПК: выполни «claude auth login» в терминале.'));
+      if (result?.is_error || /you've hit your .*limit|rate.?limit|quota exceeded/i.test(finalOut) || isClaudeAuthError(finalOut) || isClaudeAuthError(errors)) {
+        if (isClaudeAuthError(finalOut) || isClaudeAuthError(errors)) {
+          return reject(Object.assign(new Error('Claude требует повторного входа на ПК или настройки setup-token / API-ключа.'), { code: 'CLAUDE_AUTH' }));
         }
         return reject(new Error(finalOut || 'Claude Code не справился'));
       }
@@ -442,7 +481,7 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
 
 // Codex: `codex exec` in its workspace-write sandbox. With `desktop` (a computer task, after your yes in
 // main.js handsFor): out of the sandbox, which can't see your windows, with agent-desktop to drive them.
-function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null, effort: picked = null, model = null, onUsage, onActivity } = {}, find = findCodex, spawnImpl = spawn) {
+function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null, effort: picked = null, model = null, timeoutMs = DEFAULT_TIMEOUT_MS, onUsage, onActivity } = {}, find = findCodex, spawnImpl = spawn) {
   const exe = find();
   if (!exe) return Promise.reject(new Error('Codex не найден на этом ПК: поставь Codex и войди в него.'));
   const cwd = workDir(cfg);
@@ -477,7 +516,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     const agentMessages = [];
     let errors = '';
@@ -598,7 +637,7 @@ const parseAgyEvent = (line, onActivity, cwd) => {
   return null;
 };
 
-function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli) {
+function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const exe = find();
   if (!exe) return Promise.reject(new Error('Gemini CLI не найден: установи @google/gemini-cli и войди.'));
   const cwd = workDir(cfg);
@@ -617,7 +656,7 @@ function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli) {
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let out = '';
     let errors = '';
     child.stdout.setEncoding('utf8');
@@ -685,7 +724,7 @@ function createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl = spawn
     '--model', model,
     '--mode', 'accept-edits',
     '--dangerously-skip-permissions',
-    '--print-timeout', '10m',
+    '--print-timeout', '0',
   ], {
     cwd,
     env,
@@ -753,10 +792,11 @@ function askGemini(cfg, messages, onDelta, signal, {
   tier = 'routine',
   sessionId = null,
   sameProviderContiguous = false,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
   onUsage = null,
   onActivity,
 } = {}, find = findAgy, spawnImpl = spawn) {
-  if (forcedModel === 'gemini-cli-free') return askGeminiCli(cfg, messages, onDelta, signal);
+  if (forcedModel === 'gemini-cli-free') return askGeminiCli(cfg, messages, onDelta, signal, findGeminiCli, { timeoutMs });
   const exe = find();
   if (!exe) return Promise.reject(new Error('Antigravity не найден: поставь agy и войди в Google AI Pro.'));
   const cwd = workDir(cfg);
@@ -776,8 +816,10 @@ function askGemini(cfg, messages, onDelta, signal, {
     let entry = agyPool.get(key);
     if (!entry || entry.closed) {
       if (agyPool.size >= AGY_POOL_MAX) {
-        const oldest = [...agyPool.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
-        if (oldest) disposeAgyEntry(oldest.key);
+        const oldestIdle = [...agyPool.values()]
+          .filter((entryItem) => !entryItem.currentTurn)
+          .sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
+        if (oldestIdle) disposeAgyEntry(oldestIdle.key);
       }
       entry = createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl });
       agyPool.set(key, entry);
@@ -809,14 +851,14 @@ function askGemini(cfg, messages, onDelta, signal, {
         reject(new Error('stopped'));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
         entry.currentTurn = null;
         disposeAgyEntry(key);
         reject(new Error(`${model} не ответила за отведённое время`));
-      }, TIMEOUT_MS);
+      }, timeoutMs) : null;
       const cleanupTurn = () => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
@@ -884,12 +926,12 @@ function askGemini(cfg, messages, onDelta, signal, {
   const fastHome = agyHomeDir(cwd);
   return new Promise((resolve, reject) => {
     const child = spawnImpl(exe, ['--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--disable-slash-commands', '--model', model, '--mode', 'accept-edits', '--dangerously-skip-permissions', '--print-timeout', '10m'], {
+      '--disable-slash-commands', '--model', model, '--mode', 'accept-edits', '--dangerously-skip-permissions', '--print-timeout', '0'], {
       cwd, env: { ...process.env, ...UTF8_ENV, USERPROFILE: fastHome, HOME: fastHome }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     let result = null;
     let errors = '';

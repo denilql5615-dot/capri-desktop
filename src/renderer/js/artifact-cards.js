@@ -116,9 +116,9 @@ function makeActionBtn(label, onClick) {
   return btn;
 }
 
-function renderArtifactCard(art, host) {
+function renderArtifactCard(art, host, { compact = false } = {}) {
   const kind = art.kind || guessKindFromName(art.name);
-  const card = el('div', `artifact-card is-${kind}`);
+  const card = el('div', `artifact-card is-${kind}${compact ? ' is-compact' : ''}`);
   const name = art.name || art.id || 'Файл';
   const size = formatBytes(art.size);
 
@@ -132,6 +132,41 @@ function renderArtifactCard(art, host) {
       img.addEventListener('click', () => host.artifacts.open(art.id));
     }
     card.append(img);
+    if (art.id && (host?.artifacts?.save || host?.artifacts?.copy || host?.artifacts?.remove || host?.artifacts?.reveal)) {
+      const actions = el('div', 'artifact-card__actions');
+      if (host.artifacts.save) actions.append(makeActionBtn('Сохранить', () => host.artifacts.save(art.id)));
+      if (host.artifacts.copy && !/\.svg$/i.test(name)) {
+        const copyBtn = makeActionBtn('Копировать', async () => {
+          const ok = await host.artifacts.copy(art.id);
+          if (ok) {
+            copyBtn.textContent = 'Скопировано';
+            setTimeout(() => { copyBtn.textContent = 'Копировать'; }, 1200);
+          }
+        });
+        actions.append(copyBtn);
+      }
+      if (host.artifacts.reveal) actions.append(makeActionBtn('В папке', () => host.artifacts.reveal(art.id)));
+      if (host.artifacts.remove) {
+        let confirmTimer = null;
+        const delBtn = makeActionBtn('Удалить', async () => {
+          if (delBtn.dataset.confirm !== '1') {
+            delBtn.dataset.confirm = '1';
+            delBtn.textContent = 'Точно удалить?';
+            clearTimeout(confirmTimer);
+            confirmTimer = setTimeout(() => {
+              delBtn.dataset.confirm = '';
+              delBtn.textContent = 'Удалить';
+            }, 2500);
+            return;
+          }
+          clearTimeout(confirmTimer);
+          const res = await host.artifacts.remove(art.id);
+          if (res?.ok) card.remove?.();
+        });
+        actions.append(delBtn);
+      }
+      if (actions.children.length) card.append(actions);
+    }
     resolveSrc(art, host).then((src) => { if (src) img.src = src; }).catch(() => {});
     return card;
   }
@@ -142,6 +177,31 @@ function renderArtifactCard(art, host) {
     video.preload = 'metadata';
     video.playsInline = true;
     card.append(video);
+    if (art.id && (host?.artifacts?.save || host?.artifacts?.reveal || host?.artifacts?.remove)) {
+      const actions = el('div', 'artifact-card__actions');
+      if (host.artifacts.save) actions.append(makeActionBtn('Сохранить', () => host.artifacts.save(art.id)));
+      if (host.artifacts.reveal) actions.append(makeActionBtn('В папке', () => host.artifacts.reveal(art.id)));
+      if (host.artifacts.remove) {
+        let confirmTimer = null;
+        const delBtn = makeActionBtn('Удалить', async () => {
+          if (delBtn.dataset.confirm !== '1') {
+            delBtn.dataset.confirm = '1';
+            delBtn.textContent = 'Точно удалить?';
+            clearTimeout(confirmTimer);
+            confirmTimer = setTimeout(() => {
+              delBtn.dataset.confirm = '';
+              delBtn.textContent = 'Удалить';
+            }, 2500);
+            return;
+          }
+          clearTimeout(confirmTimer);
+          const res = await host.artifacts.remove(art.id);
+          if (res?.ok) card.remove?.();
+        });
+        actions.append(delBtn);
+      }
+      if (actions.children.length) card.append(actions);
+    }
     resolveSrc(art, host).then((src) => { if (src) video.src = src; }).catch(() => {});
     return card;
   }
@@ -225,18 +285,68 @@ function renderLinkChip(link, host) {
   return chip;
 }
 
+const INLINE_FILE_MARK_RE = /\[\[file:([A-Za-z0-9_-]{2,80})\|([^\]\n|]{1,180})\]\]/g;
+
+export function splitMediaSegments(content, artifacts = []) {
+  const src = String(content || '');
+  const list = Array.isArray(artifacts) ? artifacts.filter(Boolean) : [];
+  const byId = new Map();
+  const byName = new Map();
+  for (const art of list) {
+    if (art?.id) byId.set(String(art.id), art);
+    if (art?.name) byName.set(String(art.name).toLowerCase(), art);
+  }
+  const usedIds = new Set();
+  const segments = [];
+  let lastIdx = 0;
+  let pendingMedia = [];
+  const flushMedia = () => {
+    if (pendingMedia.length) {
+      segments.push({ type: 'media', items: pendingMedia });
+      pendingMedia = [];
+    }
+  };
+  for (const m of src.matchAll(INLINE_FILE_MARK_RE)) {
+    const start = m.index ?? 0;
+    const between = src.slice(lastIdx, start);
+    if (pendingMedia.length && !/^[\s,;·|]*$/.test(between)) {
+      flushMedia();
+    }
+    const cleanText = between.replace(/\n{3,}/g, '\n\n').trim();
+    if (cleanText && !(pendingMedia.length && /^[\s,;·|]*$/.test(between))) {
+      segments.push({ type: 'text', text: cleanText });
+    }
+    const id = m[1];
+    const name = m[2];
+    const resolved = byId.get(id) || byName.get(String(name).toLowerCase()) || { id, name, kind: guessKindFromName(name) };
+    const uniqKey = resolved.id || `${id}:${name}`;
+    if (!usedIds.has(uniqKey)) {
+      usedIds.add(uniqKey);
+      pendingMedia.push(resolved);
+    }
+    lastIdx = start + m[0].length;
+  }
+  const tail = src.slice(lastIdx).replace(/\n{3,}/g, '\n\n').trim();
+  flushMedia();
+  if (tail) segments.push({ type: 'text', text: tail });
+  const remainingArtifacts = list.filter((art) => !usedIds.has(art.id || art.name));
+  return { segments, remainingArtifacts };
+}
+
 export function renderArtifacts(container, artifacts = [], links = [], opts = {}) {
   if (!container) return null;
   const items = Array.isArray(artifacts) ? artifacts.filter(Boolean) : [];
   const refs = Array.isArray(links) ? links.filter(Boolean) : [];
   const host = opts.host || globalThis.window?.host || null;
+  const compact = Boolean(opts.compact) || items.filter((a) => (a.kind || guessKindFromName(a.name)) === 'image').length > 1;
 
   if (!items.length && !refs.length) return null;
 
-  const wrap = el('div', 'artifact-cards');
+  const wrap = el('div', `artifact-cards${compact ? ' is-compact' : ''}`);
   if (items.length) {
-    const grid = el('div', 'artifact-cards__items');
-    for (const art of items) grid.append(renderArtifactCard(art, host));
+    const hasMultiImages = items.filter((a) => (a.kind || guessKindFromName(a.name)) === 'image').length > 1;
+    const grid = el('div', `artifact-cards__items${hasMultiImages ? ' is-grid' : ''}`);
+    for (const art of items) grid.append(renderArtifactCard(art, host, { compact: hasMultiImages && (art.kind || guessKindFromName(art.name)) === 'image' }));
     wrap.append(grid);
   }
   if (refs.length) {

@@ -146,6 +146,29 @@ function getArtifact(id) {
   return { ...entry };
 }
 
+function removeArtifact(id, { deleteFile = false } = {}) {
+  if (typeof id !== 'string' || !id.trim()) return { ok: false, error: 'Некорректный id артефакта.' };
+  pruneExpired();
+  const key = id.trim();
+  const entry = registry.get(key);
+  if (!entry) return { ok: false, error: 'Артефакт не найден или устарел.' };
+  registry.delete(key);
+  if (deleteFile) {
+    try {
+      if (fs.existsSync(entry.path) && fs.statSync(entry.path).isFile()) {
+        fs.unlinkSync(entry.path);
+        const sidecar = entry.path.replace(/\.[^.]+$/, '.json');
+        if (sidecar !== entry.path && fs.existsSync(sidecar) && fs.statSync(sidecar).isFile()) {
+          try { fs.unlinkSync(sidecar); } catch {}
+        }
+      }
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Не удалось удалить файл.' };
+    }
+  }
+  return { ok: true, id: key, path: entry.path };
+}
+
 function knownServiceLabel(parsedUrl) {
   const host = parsedUrl.hostname.toLowerCase();
   const port = parsedUrl.port;
@@ -240,6 +263,7 @@ function extractLinks(text) {
 module.exports = {
   registerArtifact,
   getArtifact,
+  removeArtifact,
   publicArtifact,
   kindOf,
   mimeFor,

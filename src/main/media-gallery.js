@@ -49,6 +49,22 @@ class MediaGallery {
     } catch { return null; }
     return { path: p, mime: MIME[path.extname(n).slice(1).toLowerCase()] || 'application/octet-stream' };
   }
+
+  /** Delete one media file (and its sidecar .json metadata in chat gallery, if present). */
+  remove(scope, name) {
+    const found = this.file(scope, name);
+    if (!found) return { ok: false, error: 'Файл не найден.' };
+    try {
+      fs.unlinkSync(found.path);
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Не удалось удалить файл.' };
+    }
+    if (scope === 'chat') {
+      const metaPath = path.join(path.dirname(found.path), path.basename(found.path).replace(/\.[^.]+$/, '.json'));
+      try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath); } catch {}
+    }
+    return { ok: true, name: path.basename(found.path), path: found.path };
+  }
 }
 
 module.exports = { MediaGallery, SCOPES, MEDIA_RE };

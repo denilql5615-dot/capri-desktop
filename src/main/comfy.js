@@ -925,8 +925,8 @@ class Comfy {
     try {
       return await work();
     } finally {
-      // the GPU back at once; the process goes after a few idle minutes (the next picture starts faster)
-      this.api('/free', { method: 'POST', body: { unload_models: true, free_memory: true } }).catch(() => {});
+      // Wait for ComfyUI to finish unloading models / freeing CUDA memory before Ollama reloads a chat brain.
+      await this.api('/free', { method: 'POST', body: { unload_models: true, free_memory: true }, timeout: 5000 }).catch(() => {});
       const borrowed = this.base !== own;
       this.base = own;
       if (!borrowed) {

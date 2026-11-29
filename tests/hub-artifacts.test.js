@@ -5,9 +5,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { artifactPath, listArtifacts, saveUpload, extractDocumentText } = require('../src/main/hub-artifacts');
+const { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText } = require('../src/main/hub-artifacts');
 
-test('phone uploads preserve same-name files and reject traversal and malformed data', async () => {
+test('phone uploads preserve same-name files, accept external ext: session IDs, and reject traversal/malformed data', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'capri-hub-upload-'));
   const id = randomUUID();
   const name = 'photo.png';
@@ -17,6 +17,14 @@ test('phone uploads preserve same-name files and reject traversal and malformed 
   const second = await saveUpload(root, id, [{ name, data: 'eA==' }]);
   assert.notEqual(first, second);
   assert.deepEqual(await fs.readFile(first), data);
+
+  const extMulti = await saveUploads(root, 'ext:gemini:2b7faa5c-b4a5-45ff-8ff1-60ea2b54c86a', [
+    { name: 'img1.png', data: 'eA==' },
+    { name: 'img2.jpg', data: 'eA==\n' },
+  ]);
+  assert.equal(extMulti.length, 2);
+  assert.ok(extMulti[0].includes('ext_gemini_2b7faa5c-b4a5-45ff-8ff1-60ea2b54c86a'));
+
   await assert.rejects(saveUpload(root, '../escape', [file]), /Недопустимое/);
   await assert.rejects(saveUpload(root, id, [{ ...file, name: '../photo.png' }]), /Недопустимое/);
   await assert.rejects(saveUpload(root, id, [{ ...file, data: 'eA==!' }]), /Недопустимое/);

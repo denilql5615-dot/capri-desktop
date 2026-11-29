@@ -343,7 +343,7 @@ test('bridge: token, chat with the phone note, voice, events, control', async ()
     assert.strictEqual(seen.messages.length, 4); // persona, the first exchange, this message
 
     await post('/chat', { text: '[NO_MEMORY]', files: ['first', 'second'].map(data => ({ mime: 'image/png', data })) });
-    assert.equal(seen.messages.at(-1).content, 'Кратко опиши каждое прикреплённое изображение по порядку.');
+    assert.match(seen.messages.at(-1).content, /^Пользователь прислал несколько картинок без подписи/);
     assert.deepStrictEqual(seen.messages.at(-1).images, ['first', 'second']);
 
     // ten attachments of a message all arrive: 4 pictures + 6 documents (documents were cut to 4)

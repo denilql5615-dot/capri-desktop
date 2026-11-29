@@ -10,6 +10,7 @@ const path = require('node:path');
 const {
   registerArtifact,
   getArtifact,
+  removeArtifact,
   publicArtifact,
   kindOf,
   mimeFor,
@@ -168,6 +169,25 @@ test('PhoneBridge GET /files/:id serves files with security headers, CSP for svg
     assert.equal(rangeRes.status, 206);
     assert.equal(rangeRes.headers['content-range'], 'bytes 2-5/16');
     assert.equal(rangeRes.body.toString('utf8'), '2345');
+
+    const delRes = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        path: vidArt.url,
+        method: 'DELETE',
+        headers: { 'x-capri-token': 'test-token' },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(fs.existsSync(vidPath), false);
+    assert.equal(getArtifact(vidArt.id), null);
+    assert.equal(removeArtifact('missing').ok, false);
   } finally {
     await bridge.stop();
   }

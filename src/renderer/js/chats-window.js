@@ -5,7 +5,7 @@
 // text, never as markup: it can hold anything, a page's text she read out included.
 
 import { appendHubText } from './hub-links.js';
-import { renderArtifacts, guessKindFromName } from './artifact-cards.js';
+import { renderArtifacts, guessKindFromName, splitMediaSegments } from './artifact-cards.js';
 import { openStylesLibrary } from './styles-library.js';
 import {
   attachSlashMenu,
@@ -86,6 +86,20 @@ let chatMode = 'capri';
 let temporary = false;
 let toolBusy = false;
 let toolStopping = false;
+let showNsfw = false;
+let sourceFilter = 'local'; // 'local' | 'gemini' | 'gemini-web' | 'claude' | 'codex'
+let cloudSessions = [];
+let currentCloudId = null;
+let cloudMessages = [];
+let cloudHistoryTicket = 0;
+const sourceButtons = document.querySelectorAll('[data-chat-source]');
+const exportBtn = $('.log__export');
+const CLOUD_SOURCE_LABELS = {
+  gemini: 'Antigravity',
+  'gemini-web': 'Web Gemini',
+  claude: 'Claude',
+  codex: 'Codex',
+};
 const drafts = new Map();
 const toolTurns = new Map();
 const modeItems = document.querySelectorAll('[data-chat-mode]:not([data-chat-mode="agents"])');
@@ -95,6 +109,7 @@ const connectedItems = document.querySelectorAll('[data-plus-action="search"], [
 const imageInput = $('.log__images');
 const imageList = $('.log__image-list');
 let attachedImages = [];
+let attachedFiles = [];
 let imageSelection = 0;
 const toolKey = () => temporary ? `${chatMode}-temporary` : chatMode;
 const usesTool = () => chatMode !== 'capri' || temporary;
@@ -203,11 +218,54 @@ function marked(text, query) {
 }
 
 const query = () => search.value.trim().toLowerCase();
-const matches = (chat, q) => !q || chat.messages.some((m) => m.content.toLowerCase().includes(q));
+const matches = (chat, q) => !q || (chat.title || '').toLowerCase().includes(q)
+  || (Array.isArray(chat.messages) && chat.messages.some((m) => String(m.content || '').toLowerCase().includes(q)));
+
+function sourceBadge(item) {
+  if (item.source === 'genesis-src') return 'genesis-src';
+  if (item.source === 'altair' || item.source === 'council') return item.source === 'council' ? 'Совет' : 'Альта';
+  return 'Hub';
+}
 
 function renderList() {
   const q = query();
-  const shown = chats.filter((chat) => matches(chat, q));
+  for (const b of sourceButtons) {
+    const active = b.dataset.chatSource === sourceFilter;
+    b.classList.toggle('is-primary', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+  if (sourceFilter !== 'local') {
+    const pool = cloudSessions.filter((s) => s.agent === sourceFilter);
+    const shown = pool.filter((s) => !q
+      || String(s.title || '').toLowerCase().includes(q)
+      || String(s.model || '').toLowerCase().includes(q)
+      || String(s.source || '').toLowerCase().includes(q));
+    listEl.replaceChildren(...shown.map((s) => {
+      const item = el('li', `chats__item${s.id === currentCloudId ? ' is-current' : ''}`);
+      const when = el('div', 'chats__when');
+      const countText = Number.isFinite(s.count) ? `${s.count} сообщ.` : '';
+      when.append(el('span', '', `${s.updated ? day(s.updated) : ''} · ${sourceBadge(s)}`), el('span', 'chats__n', countText));
+      const title = el('div', 'chats__title');
+      title.append(marked(s.title || 'Новый разговор', q));
+      item.append(when, title);
+      item.tabIndex = 0;
+      item.setAttribute('role', 'button');
+      item.setAttribute('aria-pressed', String(s.id === currentCloudId));
+      item.addEventListener('click', () => openCloudChat(s.id));
+      item.addEventListener('keydown', (event) => {
+        if (!['Enter', ' '].includes(event.key)) return;
+        event.preventDefault();
+        openCloudChat(s.id);
+      });
+      return item;
+    }));
+    emptyEl.hidden = shown.length > 0;
+    emptyEl.textContent = pool.length ? t.none : `Нет чатов ${CLOUD_SOURCE_LABELS[sourceFilter] || sourceFilter}.`;
+    $('.hud__count').textContent = pool.length ? String(pool.length) : '';
+    return;
+  }
+  const visibleLocal = chats.filter((chat) => showNsfw || chat.mode !== 'nsfw');
+  const shown = visibleLocal.filter((chat) => matches(chat, q));
   listEl.replaceChildren(...shown.map((chat) => {
     const item = el('li', `chats__item${chat.id === current ? ' is-current' : ''}${chat.id === live ? ' is-live' : ''}`);
     const when = el('div', 'chats__when');
@@ -227,8 +285,29 @@ function renderList() {
     return item;
   }));
   emptyEl.hidden = shown.length > 0;
-  emptyEl.textContent = chats.length ? t.none : t.empty;
-  $('.hud__count').textContent = chats.length ? String(chats.length) : '';
+  emptyEl.textContent = visibleLocal.length ? t.none : t.empty;
+  $('.hud__count').textContent = visibleLocal.length ? String(visibleLocal.length) : '';
+}
+
+async function loadCloudSessions() {
+  if (typeof host?.agentsList !== 'function') return;
+  const data = await host.agentsList().catch(() => null);
+  if (Array.isArray(data?.sessions)) {
+    cloudSessions = data.sessions;
+    if (sourceFilter !== 'local') renderList();
+  }
+}
+
+async function openCloudChat(id) {
+  currentCloudId = id;
+  cloudMessages = [];
+  renderList();
+  renderLog();
+  const ticket = ++cloudHistoryTicket;
+  const rows = await host.agentsHistory?.(id).catch(() => []);
+  if (ticket !== cloudHistoryTicket || currentCloudId !== id) return;
+  cloudMessages = Array.isArray(rows) ? rows : [];
+  renderLog();
 }
 
 function line(role, content, at, q, isolated = false, meta = null) {
@@ -245,35 +324,78 @@ function line(role, content, at, q, isolated = false, meta = null) {
   }
   // a picture she sent ("скинь фото"): its mark becomes the picture under her words
   const photos = [...content.matchAll(PHOTO_MARK)].map((m) => m[1]);
-  const fileMarkers = [...content.matchAll(FILE_MARK)].map((m) => ({
-    id: m[1],
-    name: m[2],
-    kind: guessKindFromName(m[2]),
-  }));
-  const text = el('p', 'line__text');
-  if (isolated) text.append(marked(content, q));
-  else appendHubText(text, content.replace(PHOTO_MARK, '').replace(FILE_MARK, '').trim(), (part) => marked(part, q));
-  item.append(who, text);
+  const contentWithoutPhotoMarks = content.replace(PHOTO_MARK, '');
+  const metaArtifacts = Array.isArray(meta?.artifacts) ? meta.artifacts : [];
+  const { segments, remainingArtifacts } = isolated
+    ? { segments: [{ type: 'text', text: content }], remainingArtifacts: [] }
+    : splitMediaSegments(contentWithoutPhotoMarks, metaArtifacts);
+  const hasInlineMedia = !isolated && segments.some((s) => s.type === 'media');
+  item.append(who);
+  if (isolated) {
+    const text = el('p', 'line__text');
+    text.append(marked(content, q));
+    item.append(text);
+  } else if (hasInlineMedia) {
+    for (const seg of segments) {
+      if (seg.type === 'text') {
+        const text = el('p', 'line__text');
+        appendHubText(text, seg.text, (part) => marked(part, q));
+        item.append(text);
+      } else if (seg.type === 'media' && seg.items.length) {
+        renderArtifacts(item, seg.items, [], { host, compact: true });
+      }
+    }
+  } else {
+    const text = el('p', 'line__text');
+    appendHubText(text, contentWithoutPhotoMarks.replace(FILE_MARK, '').trim(), (part) => marked(part, q));
+    item.append(text);
+  }
   for (const name of isolated ? [] : photos) {
     const clip = /\.(?:webm|mp4)$/i.test(name); // a clip she sent ("скинь видео"): looped, silent
+    const wrap = el('div', 'artifact-card is-image');
     const img = el(clip ? 'video' : 'img', 'line__photo');
     img.src = `capri://gallery/${name}`;
     if (clip) Object.assign(img, { muted: true, loop: true, autoplay: true, playsInline: true });
     else img.alt = '';
-    item.append(img);
-  }
-  if (!isolated) {
-    const byId = new Map();
-    for (const art of (Array.isArray(meta?.artifacts) ? meta.artifacts : [])) {
-      if (art?.id) byId.set(art.id, art);
+    wrap.append(img);
+    const actions = el('div', 'artifact-card__actions');
+    if (typeof host?.gallerySave === 'function') actions.append(button('Сохранить', 'artifact-card__btn', () => host.gallerySave(name)));
+    if (!clip && typeof host?.galleryCopy === 'function') {
+      const copyPhoto = button('Копировать', 'artifact-card__btn', async () => {
+        if (await host.galleryCopy(name)) {
+          copyPhoto.textContent = t.copied;
+          setTimeout(() => { copyPhoto.textContent = 'Копировать'; }, 1200);
+        }
+      });
+      actions.append(copyPhoto);
     }
-    for (const art of fileMarkers) {
-      if (!byId.has(art.id)) byId.set(art.id, art);
+    if (typeof host?.galleryReveal === 'function') actions.append(button('В папке', 'artifact-card__btn', () => host.galleryReveal(name)));
+    if (typeof host?.galleryDelete === 'function') {
+      let timer = null;
+      const delPhoto = button(t.del, 'artifact-card__btn', async () => {
+        if (delPhoto.dataset.confirm !== '1') {
+          delPhoto.dataset.confirm = '1';
+          delPhoto.textContent = t.delSure;
+          clearTimeout(timer);
+          timer = setTimeout(() => { delPhoto.dataset.confirm = ''; delPhoto.textContent = t.del; }, 2500);
+          return;
+        }
+        clearTimeout(timer);
+        const res = await host.galleryDelete(name);
+        if (res?.ok) wrap.remove();
+      });
+      actions.append(delPhoto);
     }
-    const artifacts = [...byId.values()];
-    const links = Array.isArray(meta?.links) ? meta.links : [];
-    if (artifacts.length || links.length) renderArtifacts(item, artifacts, links, { host });
+    if (actions.children.length) wrap.append(actions);
+    item.append(wrap);
   }
+  const byId = new Map();
+  for (const art of (hasInlineMedia ? remainingArtifacts : metaArtifacts)) {
+    if (art?.id) byId.set(art.id, art);
+  }
+  const artifacts = [...byId.values()];
+  const links = Array.isArray(meta?.links) ? meta.links : [];
+  if (artifacts.length || links.length) renderArtifacts(item, artifacts, links, { host });
   return item;
 }
 
@@ -281,15 +403,36 @@ const PHOTO_MARK = /\[\[photo:(\d{8}-\d{6}-[0-9a-f]{4}\.(?:png|webm|mp4))\]\]/g;
 const FILE_MARK = /\[\[file:([A-Za-z0-9_-]{4,80})\|([^\]\n|]{1,180})\]\]/g;
 
 function renderLog({ keepScroll = false } = {}) {
-  const separate = usesTool();
-  const chat = separate ? null : chats.find((c) => c.id === current);
   const q = query();
   const atBottom = linesEl.scrollHeight - linesEl.scrollTop - linesEl.clientHeight < 40;
+  if (sourceFilter !== 'local' && currentCloudId) {
+    const session = cloudSessions.find((s) => s.id === currentCloudId);
+    const label = CLOUD_SOURCE_LABELS[session?.agent] || session?.agent || 'Облако';
+    const parts = [label, session?.model, session ? sourceBadge(session) : ''].filter(Boolean);
+    $('.log__when').replaceChildren(el('b', '', session?.title || 'Облачный диалог'), parts.length ? ` · ${parts.join(' · ')}` : '');
+    $('.log__live').hidden = true;
+    delBtn.hidden = true;
+    $('.log__resume').hidden = true;
+    if (exportBtn) exportBtn.hidden = !cloudMessages.length;
+    const lines = cloudMessages.map((m) => line(m.role, m.content || m.text || '', m.at, q, false, m));
+    const isEmpty = lines.length === 0;
+    const logMain = linesEl.closest('.log');
+    if (logMain) logMain.classList.toggle('is-empty', isEmpty);
+    const welcomeEl = $('.log__welcome');
+    if (welcomeEl) welcomeEl.hidden = true;
+    linesEl.replaceChildren(...lines);
+    if (q) linesEl.querySelector('mark')?.scrollIntoView({ block: 'center' });
+    else if (!keepScroll || atBottom) linesEl.scrollTop = linesEl.scrollHeight;
+    return;
+  }
+  const separate = usesTool();
+  const chat = separate ? null : chats.find((c) => c.id === current);
   $('.log__when').replaceChildren(...(chat
     ? [el('b', '', day(chat.started)), ` · ${time(chat.started)} – ${time(chat.updated)} · ${t.messages(chat.count)}`]
     : [separate ? [modeLabel(), temporary ? t.temporary : ''].filter(Boolean).join(' · ') : t.newNote]));
   $('.log__live').hidden = !chat || chat.id !== live;
   delBtn.hidden = !chat;
+  if (exportBtn) exportBtn.hidden = !chat || !(chat.messages?.length);
   sure = false;
   delBtn.textContent = t.del;
   delBtn.classList.remove('is-danger');
@@ -325,18 +468,21 @@ function renderControls() {
   $('.log__mic').disabled = separate;
   $('.log__ask').hidden = separate || !asking;
   for (const mode of modeItems) {
+    const isNsfwMode = mode.dataset.chatMode === 'nsfw';
+    mode.hidden = isNsfwMode && !showNsfw;
     const selected = mode.dataset.chatMode === chatMode;
     mode.classList.toggle('is-selected', selected);
     mode.setAttribute('aria-checked', String(selected));
-    mode.disabled = toolBusy || (temporary && mode.dataset.chatMode === 'research');
+    mode.disabled = toolBusy || (isNsfwMode && !showNsfw) || (temporary && mode.dataset.chatMode === 'research');
   }
   temporaryItem.disabled = toolBusy || connectedTool();
   imageItem.disabled = toolBusy || connectedTool();
   for (const item of connectedItems) item.disabled = toolBusy || temporary || chatMode === 'private';
-  imageList.hidden = !attachedImages.length;
+  const totalAttached = attachedImages.length + attachedFiles.length;
+  imageList.hidden = !totalAttached;
   imageList.disabled = toolBusy;
-  imageList.textContent = attachedImages.map(({ name }) => name).join(', ') + ' ×';
-  imageList.title = lang === 'ru' ? 'Убрать изображения' : 'Remove images';
+  imageList.textContent = [...attachedImages, ...attachedFiles].map(({ name }) => name).join(', ') + ' ×';
+  imageList.title = lang === 'ru' ? 'Убрать вложения' : 'Remove attachments';
   temporaryItem.classList.toggle('is-selected', temporary);
   temporaryItem.setAttribute('aria-checked', String(temporary));
   $('[data-menu="chats-models"] .gem-model-btn__label').textContent =
@@ -387,6 +533,7 @@ function setChatMode(mode, nextTemporary) {
   if (usesTool() && chatMode !== 'research') toolTurns.delete(toolKey());
   else drafts.set(toolKey(), input.value);
   attachedImages = [];
+  attachedFiles = [];
   imageSelection++;
   chatMode = mode;
   temporary = nextTemporary;
@@ -404,46 +551,141 @@ for (const mode of modeItems) {
 }
 temporaryItem.addEventListener('click', () => setChatMode(chatMode, !temporary));
 for (const item of connectedItems) item.addEventListener('click', () => setChatMode(item.dataset.plusAction, false));
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const comma = s.indexOf(',');
+      resolve(comma >= 0 ? s.slice(comma + 1) : '');
+    };
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function applyPreloadedAttachments(encodedItems) {
+  if (!encodedItems?.length || toolBusy || connectedTool()) return;
+  const typedText = input.value;
+  if (chatMode === 'capri' && !temporary) {
+    setChatMode('capri', true);
+    if (typedText && !input.value) input.value = typedText;
+  }
+  const nextImages = [...attachedImages];
+  const nextFiles = [...attachedFiles];
+  for (const item of encodedItems) {
+    if (!item?.data || !item?.name) continue;
+    const isImg = item.isImage || /^image\/(?:png|jpeg|webp)$/i.test(item.mime || '');
+    if (isImg) {
+      if (nextImages.length >= 4) continue;
+      nextImages.push({ name: item.name, data: item.data });
+    } else {
+      if (nextFiles.length >= 4) continue;
+      nextFiles.push({ name: item.name, mime: item.mime || 'application/octet-stream', data: item.data });
+    }
+  }
+  attachedImages = nextImages;
+  attachedFiles = nextFiles;
+  hint(null);
+  renderControls();
+  input.focus();
+}
+
+async function attachBrowserAttachments(rawFiles) {
+  const list = Array.from(rawFiles || []).filter(Boolean);
+  if (!list.length || toolBusy || connectedTool()) return;
+  const imgMimes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+  const imgs = list.filter((f) => imgMimes.has(f.type));
+  const docs = list.filter((f) => !imgMimes.has(f.type));
+  if (attachedImages.length + imgs.length > 4 || imgs.some((f) => f.size > 4 * 1024 * 1024)) {
+    hint(lang === 'ru' ? 'Можно до 4 изображений PNG/JPEG/WebP, каждое до 4 МБ.' : 'Up to 4 PNG/JPEG/WebP images, max 4 MB each.');
+    return;
+  }
+  if (attachedFiles.length + docs.length > 4 || docs.some((f) => f.size > 10 * 1024 * 1024)) {
+    hint(lang === 'ru' ? 'Можно до 4 файлов, каждый до 10 МБ.' : 'Up to 4 files, max 10 MB each.');
+    return;
+  }
+  const typedText = input.value;
+  if (chatMode === 'capri' && !temporary) {
+    setChatMode('capri', true);
+    if (typedText && !input.value) input.value = typedText;
+  }
+  const selection = ++imageSelection;
+  try {
+    const encoded = await Promise.all(list.map(async (file, idx) => {
+      const isImage = imgMimes.has(file.type);
+      const ext = file.type === 'image/png' ? '.png' : file.type === 'image/jpeg' ? '.jpg' : file.type === 'image/webp' ? '.webp' : '';
+      const name = (file.name && file.name !== 'image.png') ? file.name : `clipboard-${Date.now()}-${idx + 1}${ext || '.bin'}`;
+      return { name, mime: file.type || 'application/octet-stream', data: await readFileAsBase64(file), isImage };
+    }));
+    if (selection !== imageSelection || toolBusy) return;
+    await applyPreloadedAttachments(encoded);
+  } catch {
+    if (selection === imageSelection) hint(lang === 'ru' ? 'Не удалось прочитать вложение.' : 'Could not read attachment.');
+  }
+}
+
 imageItem.addEventListener('click', () => imageInput.click());
 imageInput.addEventListener('change', async () => {
   const files = Array.from(imageInput.files);
   imageInput.value = '';
-  if (!files.length || toolBusy || connectedTool()) return;
-  if (files.length > 4 || files.some((file) =>
-    !['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 4 * 1024 * 1024)) {
-    hint(lang === 'ru' ? 'Выбери до четырёх PNG, JPEG или WebP, каждый до 4 МБ.' : 'Select up to four PNG, JPEG or WebP files of up to 4 MB each.');
-    return;
-  }
-  setChatMode(chatMode, true);
-  const selection = ++imageSelection;
-  try {
-    const images = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve({ name: file.name, data: String(reader.result).split(',')[1] });
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    })));
-    if (selection !== imageSelection || toolBusy) return;
-    attachedImages = images;
-    hint(null);
-    renderControls();
-    input.focus();
-  } catch {
-    if (selection === imageSelection) hint(lang === 'ru' ? 'Не удалось прочитать изображения.' : 'Could not read images.');
-  }
+  await attachBrowserAttachments(files);
 });
 imageList.addEventListener('click', () => {
   attachedImages = [];
+  attachedFiles = [];
   imageSelection++;
   renderControls();
 });
+
+input.addEventListener('paste', async (e) => {
+  const clipFiles = [];
+  for (const f of Array.from(e.clipboardData?.files || [])) clipFiles.push(f);
+  if (!clipFiles.length && e.clipboardData?.items) {
+    for (const item of Array.from(e.clipboardData.items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) clipFiles.push(f);
+      }
+    }
+  }
+  if (clipFiles.length) {
+    e.preventDefault();
+    await attachBrowserAttachments(clipFiles);
+    return;
+  }
+  const plainText = e.clipboardData?.getData('text/plain') || '';
+  if (!plainText && typeof host?.readClipboardFiles === 'function') {
+    const nativeFiles = await host.readClipboardFiles().catch(() => []);
+    if (nativeFiles?.length) {
+      e.preventDefault();
+      await applyPreloadedAttachments(nativeFiles);
+    }
+  }
+});
+
+const chatLogPane = $('.log');
+if (chatLogPane) {
+  chatLogPane.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+  });
+  chatLogPane.addEventListener('drop', async (e) => {
+    const dropped = Array.from(e.dataTransfer?.files || []);
+    if (dropped.length) {
+      e.preventDefault();
+      await attachBrowserAttachments(dropped);
+    }
+  });
+}
 
 async function sendPlainMessage(text) {
   if (usesTool()) {
     const research = chatMode === 'research';
     const images = attachedImages.map(({ data }) => data);
-    const content = [text, attachedImages.map(({ name }) => name).join(', ')].filter(Boolean).join('\n');
+    const files = attachedFiles.map(({ name, mime, data }) => ({ name, mime, data }));
+    const content = [text, [...attachedImages, ...attachedFiles].map(({ name }) => name).join(', ')].filter(Boolean).join('\n');
     attachedImages = [];
+    attachedFiles = [];
     imageSelection++;
     const turn = { question: { role: 'user', content, at: Date.now() } };
     toolTurns.set(toolKey(), turn);
@@ -452,7 +694,7 @@ async function sendPlainMessage(text) {
     renderControls();
     renderLog();
     try {
-      const result = await host.chatsRunTool({ text, mode: chatMode, ephemeral: temporary, images });
+      const result = await host.chatsRunTool({ text, mode: chatMode, ephemeral: temporary, images, files });
       if (result.stopped) hint(research ? t.stopped : t.localStopped);
       else {
         turn.answer = {
@@ -497,9 +739,15 @@ function triggerStopActive() {
 
 function triggerNewChat() {
   if (toolBusy) return;
+  if (sourceFilter !== 'local') {
+    sourceFilter = 'local';
+    currentCloudId = null;
+    cloudMessages = [];
+  }
   if (usesTool() && chatMode !== 'research') {
     toolTurns.delete(toolKey());
     attachedImages = [];
+    attachedFiles = [];
     imageSelection++;
     input.value = '';
     contextPct = 0;
@@ -1051,8 +1299,63 @@ host.onChatsState((state) => {
   renderLog({ keepScroll: true });
 });
 
+for (const btn of sourceButtons) {
+  btn.addEventListener('click', () => {
+    const next = btn.dataset.chatSource || 'local';
+    if (next === sourceFilter) return;
+    sourceFilter = next;
+    if (next === 'local') {
+      currentCloudId = null;
+      cloudMessages = [];
+      renderList();
+      renderLog();
+      return;
+    }
+    const matching = cloudSessions.filter((s) => s.agent === next);
+    if (matching.length && !matching.some((s) => s.id === currentCloudId)) {
+      openCloudChat(matching[0].id);
+    } else {
+      currentCloudId = matching[0]?.id || null;
+      cloudMessages = [];
+      renderList();
+      renderLog();
+    }
+    loadCloudSessions();
+  });
+}
+if (exportBtn) {
+  exportBtn.addEventListener('click', async () => {
+    const targetId = sourceFilter !== 'local' ? currentCloudId : current;
+    if (!targetId || typeof host?.agentsExportSession !== 'function') return;
+    try {
+      const res = await host.agentsExportSession({ id: targetId, format: 'md', target: 'save' });
+      if (res?.message) hint(res.message);
+    } catch (err) {
+      hint(err.message || 'Не удалось экспортировать.');
+    }
+  });
+}
+if (typeof host?.onAgentsUpdate === 'function') {
+  host.onAgentsUpdate(({ delta }) => {
+    if (typeof delta !== 'string') loadCloudSessions();
+  });
+}
+
+function applyShowNsfw(cfg) {
+  showNsfw = Boolean(cfg?.showNsfw === true);
+  if (!showNsfw && chatMode === 'nsfw') {
+    setChatMode('capri', temporary);
+  } else {
+    renderControls();
+  }
+  renderList();
+}
+if (typeof host?.getConfig === 'function') host.getConfig().then(applyShowNsfw).catch(() => {});
+if (typeof host?.onConfig === 'function') host.onConfig(applyShowNsfw);
+
 renderControls();
 load();
+loadCloudSessions();
 input.focus();
 import { mountQuotaStrip } from './quota-view.js';
 import { connectAgentActivity } from './agent-activity.js';
