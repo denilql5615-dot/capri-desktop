@@ -8,7 +8,7 @@ const os = require('node:os');
 const { performance } = require('node:perf_hooks');
 const ollama = require('../src/main/ollama');
 
-const models = [
+let models = [
   { name: 'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0', context: 32768, digest: '69f07a8b6cc1' },
   { name: 'capri-e4b-stage9-v2:latest', context: 32768, digest: '5d694681de03' },
   { name: 'capri-qwen36-heretic:latest', context: 32768, digest: '4e242e8f7367' },
@@ -149,7 +149,7 @@ async function complete(base, job, started, signal) {
 
 function selfCheck(dataset) {
   const jobs = prepare(dataset);
-  assert.equal(jobs.length, dataset.cases.length * 8);
+  assert.equal(jobs.length, dataset.cases.length * models.length * styles.length);
   assert.equal(new Set(jobs.map(job => job.key)).size, jobs.length);
   assert.equal(jobs[0].style, styles[0]);
   const firstStage = jobs[0].task.stages?.[0] ?? jobs[0].task;
@@ -172,11 +172,14 @@ function selfCheck(dataset) {
 }
 
 async function main() {
-  const [command, datasetPath, outputPath, resumeFlag, ...extra] = process.argv.slice(2);
-  const resume = resumeFlag === '--resume-qwen38';
+  const [command, datasetPath, ...rest] = process.argv.slice(2);
+  const outputPath = command === '--run' ? rest.shift() : null;
+  const [flag, modelFile, ...extra] = rest;
+  const resume = command === '--run' && flag === '--resume-qwen38' && !modelFile;
+  const customModels = flag === '--models' && modelFile;
   if (!['--self-check', '--run'].includes(command) || !datasetPath || (command === '--run' && !outputPath)
-      || extra.length || (resumeFlag && (!resume || command !== '--run'))) {
-    throw new Error('Usage: node scripts/bench-altair.js --self-check <dataset> or --run <dataset> <results.jsonl> [--resume-qwen38]');
+      || extra.length || (flag && !resume && !customModels)) {
+    throw new Error('Usage: node scripts/bench-altair.js --self-check <dataset> [--models <file>] or --run <dataset> <results.jsonl> [--models <file> | --resume-qwen38]');
   }
   const readDataset = file => JSON.parse(fs.readFileSync(file, 'utf8'));
   const dataset = fs.statSync(datasetPath).isDirectory() ? {
@@ -187,6 +190,16 @@ async function main() {
       .sort((left, right) => left.id.localeCompare(right.id)),
   } : readDataset(datasetPath);
   if (dataset.suite === 'altair-isolated-full-v1') assert.equal(dataset.cases.length, 120);
+  if (customModels) {
+    assert.equal(dataset.suite, 'altair-isolated-pilot-v1', 'Custom models require the isolated pilot');
+    models = readDataset(modelFile);
+    assert(Array.isArray(models) && models.length >= 1 && models.length <= 4, 'Expected one to four pilot models');
+    assert.equal(new Set(models.map(model => model.name)).size, models.length, 'Duplicate pilot model');
+    for (const model of models) {
+      assert(typeof model.name === 'string' && model.name.trim() && /^[a-f0-9]{12,64}$/.test(model.digest)
+        && Number.isInteger(model.context) && model.context >= 2048 && model.context <= 32768, 'Invalid pilot model');
+    }
+  }
   for (const model of models) ollama.setContextFor(model.name, model.context);
   const jobs = selfCheck(dataset);
   if (command === '--self-check') {

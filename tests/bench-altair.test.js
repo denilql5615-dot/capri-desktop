@@ -44,8 +44,10 @@ test('isolated runner keeps staged and streamed turns, resumes a completed datas
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'altair-bench-test-'));
   const input = path.join(directory, 'input.json');
   const output = path.join(directory, 'output.jsonl');
+  const subset = path.join(directory, 'models.json');
+  const subsetOutput = path.join(directory, 'subset.jsonl');
   t.after(async () => {
-    await Promise.all([input, output].map(file => fs.unlink(file).catch(error => {
+    await Promise.all([input, output, subset, subsetOutput].map(file => fs.unlink(file).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     })));
     await fs.rmdir(directory);
@@ -83,4 +85,11 @@ test('isolated runner keeps staged and streamed turns, resumes a completed datas
   assert.equal(new Set(team.slice(1).map(turn => turn.stageModel.name)).size, 4);
   await exec(process.execPath, args, { env });
   assert.equal(requests.length, 56);
+
+  await fs.writeFile(subset, JSON.stringify([{ ...models[0], context: 16384 }]));
+  const pilot = path.join(__dirname, 'fixtures/bench-altair-pilot.json');
+  await exec(process.execPath, [args[0], '--run', pilot, subsetOutput, '--models', subset], { env });
+  const newRequests = requests.slice(56);
+  assert.equal(newRequests.length, 8);
+  assert(newRequests.every(payload => payload.model === models[0].name && payload.options.num_ctx === 16384));
 });
