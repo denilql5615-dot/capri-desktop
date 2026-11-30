@@ -3314,17 +3314,22 @@ async function applyPhone() {
         if (isRp) messages = brainsLib.withRp(messages);
         const isPrivate = opts.privateMode === true || opts.localMode === 'private' || opts.source === 'vault';
         const branch = isPrivate ? 'private' : (opts.localMode === 'nsfw' ? 'nsfw' : (hasTor ? 'tor' : ''));
+        // one brain turn per phone message (phone.js passes brainTurn and closes it through brainTurnEnd):
+        // opened on the first tool round, after the previous held turn gets its verdict from this message
+        const brainTurn = opts.brainTurn && typeof opts.brainTurn === 'object' ? opts.brainTurn : null;
         const isOrdinaryBrainTurn = Boolean(
-          cfg.brainShadow === true
+          brainTurn
+          && cfg.brainShadow === true
           && cfg.provider === 'ollama'
           && !opts.ephemeral
           && !torSensitive
           && !isRp
           && !opts.fastLocal,
         );
-        let phoneInfluence = { main: false, hint: null, decision: null, escalated: false };
-        let phoneShadowTurn = null;
-        if (isOrdinaryBrainTurn) {
+        let phoneInfluence = brainTurn?.influence || { main: false, hint: null, decision: null, escalated: false };
+        if (isOrdinaryBrainTurn && !brainTurn.opened) {
+          brainTurn.opened = true;
+          try { getBrainChatGlue().beforeTurn(messages, cfg); } catch {}
           try {
             const turnAb = require('./brain/influence-glue').resolveInfluenceAb(cfg, Date.now());
             const sal = require('./brain/amygdala').salience(said);
@@ -3364,9 +3369,9 @@ async function applyPhone() {
                 state: 'done',
               });
             }
-            phoneShadowTurn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, {
-              meta: { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID() },
-            });
+            brainTurn.influence = phoneInfluence;
+            brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID() };
+            brainTurn.turn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
           } catch {}
         }
         const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral
@@ -3416,30 +3421,9 @@ async function applyPhone() {
           },
         );
         const directRole = requestedModel || autoOverride;
-        let rawTurn;
-        try {
-          rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
-            : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
-          if (phoneShadowTurn) {
-            const actual = usedModel || cfg.provider || 'ollama';
-            const usedMain = actual === brains.main;
-            try { phoneShadowTurn.complete({ error: false, actualModel: usedMain ? '26b' : 'e4b' }); } catch {}
-            if (isOrdinaryBrainTurn && (phoneInfluence.escalated || phoneInfluence.hint)) {
-              try {
-                require('./brain/influence-glue').commitInfluence(getBrainInfluencePolicy(), phoneInfluence, {
-                  escalated: Boolean(phoneInfluence.escalated && usedMain),
-                  hintDelivered: Boolean(phoneInfluence.hint && !isRp),
-                  aborted: Boolean(signal?.aborted),
-                });
-              } catch {}
-            }
-          }
-        } catch (err) {
-          if (phoneShadowTurn) {
-            try { phoneShadowTurn.fail(err); } catch {}
-          }
-          throw err;
-        }
+        const rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
+          : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
+        if (brainTurn?.turn) brainTurn.usedMain = (usedModel || cfg.provider || 'ollama') === brains.main;
         const text = typeof rawTurn === 'string' ? rawTurn : String(rawTurn?.text || '');
         const toolCalls = typeof rawTurn === 'string' ? [] : (Array.isArray(rawTurn?.toolCalls) ? rawTurn.toolCalls : []);
         const finalModel = usedModel || cfg.provider;
@@ -3458,6 +3442,32 @@ async function applyPhone() {
           actualEvalTokens: usage?.evalTokens,
         });
         return { text, toolCalls, brain: finalModel, context, usage };
+      },
+      // the phone message is over (phone.js, once per message): hold the brain turn for the next message's
+      // verdict, or close it on an error; then the deferred judge runs while the GPU is free
+      brainTurnEnd: (bt, outcome = {}) => {
+        const turn = bt?.turn;
+        if (!turn) return;
+        bt.turn = null;
+        const glue = getBrainChatGlue();
+        if (outcome.ok) {
+          glue.afterSuccess(turn, { ...bt.meta, model: bt.usedMain ? '26b' : 'e4b' });
+          const inf = bt.influence;
+          if (inf && (inf.escalated || inf.hint)) {
+            try {
+              require('./brain/influence-glue').commitInfluence(getBrainInfluencePolicy(), inf, {
+                escalated: Boolean(inf.escalated && bt.usedMain),
+                hintDelivered: Boolean(inf.hint),
+                aborted: false,
+              });
+            } catch {}
+          }
+        } else if (outcome.error) {
+          glue.afterError(turn, outcome.error, { aborted: outcome.aborted === true });
+        } else {
+          try { turn.cancel(); } catch {}
+        }
+        glue.afterTurn(config.load());
       },
       saveObsidianResearch: async ({ query, markdown }) => {
         const dir = notesDir();

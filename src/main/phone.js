@@ -2422,8 +2422,12 @@ class PhoneBridge {
       userMsg,
     ];
     const abort = new AbortController();
+    // one brain turn per message, however many tool rounds it takes (main.js opens it, this closes it)
+    const brainTurn = flags.btw === true ? null : {};
+    const endBrainTurn = (outcome) => { try { this.d.brainTurnEnd?.(brainTurn, outcome); } catch {} };
     try {
       const opts = {
+        ...(brainTurn && { brainTurn }),
         ephemeral: ephemeral || flags.btw === true,
         localOnly: isolated,
         source: privateMode ? 'vault' : undefined,
@@ -2493,7 +2497,11 @@ class PhoneBridge {
         ? harnessRes.links
         : extractLinks(reply);
 
-      if (!reply && !toolImage && !artifacts.length) return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
+      if (!reply && !toolImage && !artifacts.length) {
+        endBrainTurn({ ok: false });
+        return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
+      }
+      endBrainTurn({ ok: true });
       const finalReplyText = reply || 'Готово.';
       if (!isolated && flags.btw !== true && flags.history === undefined) {
         this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: finalReplyText });
@@ -2517,6 +2525,7 @@ class PhoneBridge {
         ...(flags.btw === true && { btw: true }),
       };
     } catch (err) {
+      endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
       return { reply: `Не вышло ответить: ${err.message}`, brain: 'error' };
     }
   }

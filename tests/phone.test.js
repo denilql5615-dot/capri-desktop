@@ -1128,3 +1128,40 @@ test('PhoneBridge /activity keeps background updates live after turn reply in is
     await bridge.stop();
   }
 });
+
+test('brain turn: one per phone message across tool rounds, closed once (ok / error), none for /btw', async () => {
+  const seen = [];
+  const ends = [];
+  let fail = false;
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_messages, _signal, options) => {
+      seen.push(options.brainTurn);
+      return { text: 'ответ', brain: 'e4b' };
+    },
+    brainTurnEnd: (bt, outcome) => ends.push([bt, outcome.ok === true, Boolean(outcome.error)]),
+    toolHarness: {
+      runLoop: async ({ runTurn }) => {
+        await runTurn({ messages: [], tools: [] });
+        if (fail) throw new Error('boom');
+        const res = await runTurn({ messages: [], tools: [] });
+        return { text: res.text, brain: res.brain };
+      },
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  const post = (text) => fetch(`http://127.0.0.1:${port}/chat`, { method: 'POST', headers: { 'x-capri-token': 'k' }, body: JSON.stringify({ text, model: 'e4b' }) }).then((r) => r.json());
+  try {
+    await post('найди что-нибудь');
+    assert.strictEqual(seen.length, 2);
+    assert.ok(seen[0] && seen[0] === seen[1], 'both tool rounds share one brain turn');
+    assert.deepStrictEqual(ends, [[seen[0], true, false]]);
+    fail = true;
+    await post('ещё раз');
+    assert.strictEqual(ends.length, 2);
+    assert.deepStrictEqual(ends[1].slice(1), [false, true]);
+  } finally {
+    bridge.stop();
+  }
+});
