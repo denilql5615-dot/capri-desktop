@@ -1891,12 +1891,38 @@ class ToolHarness {
   }) {
     const mediaRefs = ctx.mediaRefs instanceof Map ? ctx.mediaRefs : new Map();
     const turnCtx = { ...ctx, mediaRefs };
-    const registry = this.getTools(turnCtx);
+    let registry = this.getTools(turnCtx);
+    const benchPolicy = ctx.benchPolicy && typeof ctx.benchPolicy === 'object' ? ctx.benchPolicy : null;
+    if (benchPolicy) {
+      if (benchPolicy.noExternalActions) {
+        registry = [];
+      } else {
+        if (Array.isArray(benchPolicy.allowedTools)) {
+          const allow = new Set(benchPolicy.allowedTools);
+          registry = registry.filter((t) => allow.has(t.name));
+        }
+        if (benchPolicy.disableTerminal) {
+          const blocked = new Set([
+            'terminal_run', 'pc_tool_run', 'phone_action', 'docker_control', 'lora_train',
+            'comfy_generate', 'comfy_inpaint', 'web_act', 'web_download', 'penpot_run',
+            'presenton_create', 'document_create',
+          ]);
+          registry = registry.filter((t) => !blocked.has(t.name));
+        }
+        if (benchPolicy.comfyReadOnly) {
+          const blockedComfy = new Set(['comfy_generate', 'comfy_inpaint', 'lora_train']);
+          registry = registry.filter((t) => !blockedComfy.has(t.name));
+        }
+      }
+    }
     const byName = new Map(registry.map((t) => [t.name, t]));
     const schemas = registry.map((t) => ({
       type: 'function',
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
+    const turnUsages = [];
+    const toolEvents = [];
+    let toolLimitHit = false;
 
     const usedConnectors = Array.isArray(ctx.initialConnectors) ? [...ctx.initialConnectors] : [];
     const artifacts = { images: [], items: [], links: [] };
@@ -1927,7 +1953,7 @@ class ToolHarness {
 
     for (let step = 0; step <= maxSteps; step += 1) {
       signal?.throwIfAborted();
-      const canCallMore = step < maxSteps;
+      const canCallMore = step < maxSteps && !toolLimitHit;
       const compactedMessages = compactFeedToolMessages(loopMessages);
       let turnRes = await runTurn({
         messages: compactedMessages,
@@ -1954,6 +1980,12 @@ class ToolHarness {
         toolCalls = Array.isArray(turnRes?.toolCalls) ? turnRes.toolCalls.filter((tc) => tc?.function?.name) : [];
       }
       lastTurn = turnRes;
+      turnUsages.push({
+        step,
+        brain: turnRes?.brain || null,
+        usage: turnRes?.usage || null,
+        toolCalls: toolCalls.map((tc) => tc?.function?.name).filter(Boolean),
+      });
 
       // A call written as text (Danyal 2026-11-27: after a few pictures the 26B typed
       // {"action": "comfy_generate", "action_input": "{ ... }"} into the chat and nothing was drawn): run it as a call.
@@ -2027,7 +2059,14 @@ class ToolHarness {
           else { lastCallKey = callKey; repeatCount = 1; }
 
           let execRes;
-          if (repeatCount >= (isScrollRead ? 6 : 3)) {
+          if (benchPolicy?.maxToolCalls != null && toolEvents.length >= benchPolicy.maxToolCalls) {
+            toolLimitHit = true;
+            execRes = {
+              ok: false,
+              output: 'Лимит обращений к инструментам в этом сценарии исчерпан. Остановись и ответь пользователю по имеющимся данным.',
+              error: 'Bench tool limit reached',
+            };
+          } else if (repeatCount >= (isScrollRead ? 6 : 3)) {
             execRes = {
               ok: false,
               output: 'Этот же вызов с теми же аргументами повторился 3 раза подряд. Остановись и ответь пользователю по имеющимся данным.',
@@ -2096,6 +2135,14 @@ class ToolHarness {
 
           // --dev only: which tool ran and whether it worked (no arguments, no output: private turns stay private)
           if (process.argv.includes('--dev')) console.log(`[harness] ${fnName} ok=${Boolean(execRes?.ok)}${execRes?.error ? ` error=${String(execRes.error).slice(0, 120)}` : ''}`);
+          toolEvents.push({
+            step,
+            name: fnName,
+            args: coerced.args || {},
+            ok: Boolean(execRes?.ok),
+            error: execRes?.error || null,
+            outputPreview: typeof execRes?.output === 'string' ? execRes.output.slice(0, 400) : '',
+          });
           const finalConnId = execRes?.connectorId || stepConnId;
           const finalIcon = execRes?.icon || stepIcon;
           const finalLogoId = execRes?.logoId || activityLogo(finalConnId, { tool: fnName, args: coerced.args }) || activityItem.logoId;
@@ -2380,6 +2427,8 @@ class ToolHarness {
       brain: lastTurn?.brain,
       context: lastTurn?.context,
       usage: lastTurn?.usage,
+      benchTurns: turnUsages,
+      benchTools: toolEvents,
       connectors: usedConnectors,
       image: artifacts.images.at(-1) || null,
       images: artifacts.images,

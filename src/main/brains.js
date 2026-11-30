@@ -1,6 +1,6 @@
 'use strict';
 
-const { isAuxiliaryModel } = require('./phone-model');
+const { isAuxiliaryModel, isBenchModel } = require('./phone-model');
 
 // Her two local brains, one model family (Gemma 4 Heretic-std, chosen by the 2026-11-16 benchmark):
 // - fast (E4B, ~6 GB): always in memory. Routes messages, answers small talk, looks at the screen,
@@ -141,7 +141,7 @@ class Brains {
     this.visionRunning = true;
     try {
       const loaded = await this.ollama.loadedModels(signal);
-      if (!loaded || loaded.some((name) => !this.isRole(name) && !isAuxiliaryModel(name) && name !== this.selected && name !== model)) {
+      if (!loaded || loaded.some((name) => !this.isRole(name) && !isAuxiliaryModel(name) && !isBenchModel(name) && name !== this.selected && name !== model)) {
         throw new Error('В Ollama занята память другой моделью.');
       }
       for (const name of loaded.filter((name) => name !== model)) {

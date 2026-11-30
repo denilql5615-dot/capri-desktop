@@ -31,7 +31,7 @@ const chatLog = require('./chats');
 const chatTrash = require('./chat-trash');
 const { AgentSessions, MODELS: SESSION_MODELS, CATALOG: SESSION_CATALOG, isAllowedModel } = require('./agent-sessions');
 const { CloudHistoryIndex, PROVIDER_TITLES, formatSessionExport, normalizeExternalModel } = require('./cloud-history');
-const { isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
+const { BENCH_MODELS, isBenchModel, isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
 const { LOCAL_CONTEXT_DEFAULTS, getContextLimits, buildContextStats, resolveContextLimit } = require('./context-stats');
 const { SlashCommandEngine, compactHistory, isIsolatedMode } = require('./slash-commands');
 const { SkillsEngine } = require('./skills-engine');
@@ -139,6 +139,9 @@ ollama.pin(brains.fast);
 ollama.pin(brains.main);
 ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
 ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
+if (DEV && process.env.CAPRI_BENCH_MODELS === '1') {
+  for (const benchModel of Object.values(BENCH_MODELS)) ollama.setContextFor(benchModel, 16384);
+}
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'capri', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
@@ -5077,7 +5080,7 @@ async function chatWithFallback(cfg, prepared, send, signal, streamed, onSwitch,
           opts?.tools?.length
             ? llm.chatTurn(cfg.provider, llmConfig(cfg), { model, messages, tools: opts.tools, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)
             : llm.chat(cfg.provider, llmConfig(cfg), { model, messages, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)));
-      const needsSwap = cfg.provider === 'ollama' && model && (isAuxiliaryModel(model) || brains.auxiliary);
+      const needsSwap = cfg.provider === 'ollama' && model && (isAuxiliaryModel(model) || isBenchModel(model) || brains.auxiliary);
       const result = needsSwap ? await brains.withModel(model, generate, signal) : await generate();
       const text = typeof result === 'string' ? result : String(result?.text || '');
       if (opts?.persistFallback !== false && model !== pickModel(cfg)) updateConfig({ chatModel: model });

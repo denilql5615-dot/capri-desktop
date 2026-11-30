@@ -57,7 +57,7 @@ const PHONE_ASK_TIMEOUT_MS = 2 * 60 * 1000; // her question on the phone: no ans
 const ISOLATED_CHAT_REQUEST_TTL_MS = 2 * 60 * 1000;
 const CHAT_STOPPED = { reply: 'Запрос остановлен.', brain: 'stopped', pose: '' };
 const CHAT_ABORTED = { ...CHAT_STOPPED, brain: 'error' };
-const { PHONE_MODEL_KEYS } = require('./phone-model');
+const { isValidPhoneModelKey } = require('./phone-model');
 const { getContextLimits, buildContextStats } = require('./context-stats');
 const {
   SlashCommandEngine,
@@ -1912,10 +1912,13 @@ class PhoneBridge {
           }
         }
         const flags = parsePromptFlags(rawText, body);
-        if (body.model !== undefined && !PHONE_MODEL_KEYS.includes(body.model)) {
+        if (body.model !== undefined && !isValidPhoneModelKey(body.model)) {
           return this.send(res, 400, { error: 'Выбранная модель недоступна на ПК.' });
         }
         flags.requestedModel = body.model;
+        if (process.argv.includes('--dev') && process.env.CAPRI_BENCH_MODELS === '1' && body.benchPolicy && typeof body.benchPolicy === 'object') {
+          flags.benchPolicy = body.benchPolicy;
+        }
         if (flags.text.startsWith('/')) {
           const parsedSlash = parseSlashInput(flags.text, this.slashEngine().registry());
           if (parsedSlash.chain.length > 0) {
@@ -2499,6 +2502,7 @@ class PhoneBridge {
             attachedImages: Array.isArray(flags.images) ? flags.images : [],
             userText: text,
             initialConnectors: connCtx.usedConnectorIds,
+            ...(flags.benchPolicy && { benchPolicy: flags.benchPolicy }),
             ...(typeof flags.askUser === 'function' && { askUser: flags.askUser }),
           },
           runTurn: ({ messages: turnMsgs, tools, onDelta: turnDelta, signal: turnSignal }) => {
@@ -2558,6 +2562,9 @@ class PhoneBridge {
         ...(pluginCtx.warnings?.length && { warnings: pluginCtx.warnings }),
         ...(flags.btw === true && { btw: true }),
         ...(verdictId && { verdictId }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.usage && { usage: harnessRes.usage }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTurns && { benchTurns: harnessRes.benchTurns }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTools && { benchTools: harnessRes.benchTools }),
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
@@ -2586,7 +2593,7 @@ class PhoneBridge {
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
     const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply, brain, image, artifacts, links, context, connectors, warnings, verdictId } = media ? await this.media(text, media, flags)
+    const { reply, brain, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply(flags, signal);
     if (signal?.aborted) return CHAT_ABORTED;
@@ -2616,6 +2623,9 @@ class PhoneBridge {
       ...(connectors?.length && { connectors }),
       ...(warnings?.length && { warnings }),
       ...(verdictId && { verdictId }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && usage && { usage }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTurns && { benchTurns }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTools && { benchTools }),
     };
     if (voice && brain !== 'error') {
       const data = await this.d.speak(reply).catch(() => null);

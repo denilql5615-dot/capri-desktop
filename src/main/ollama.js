@@ -236,6 +236,12 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
           promptTokens: hasPrompt ? Math.trunc(msg.prompt_eval_count) : null,
           evalTokens: hasEval ? Math.trunc(msg.eval_count) : null,
           numCtx: effectiveCtx,
+          loadDurationNs: Number.isFinite(msg.load_duration) ? msg.load_duration : null,
+          promptEvalDurationNs: Number.isFinite(msg.prompt_eval_duration) ? msg.prompt_eval_duration : null,
+          evalDurationNs: Number.isFinite(msg.eval_duration) ? msg.eval_duration : null,
+          totalDurationNs: Number.isFinite(msg.total_duration) ? msg.total_duration : null,
+          doneReason: msg.done_reason || '',
+          thinkingChars,
         };
         lastUsage = usage;
         try { onUsage?.(usage); } catch {}
