@@ -1410,6 +1410,41 @@ function privateVaultKey(dir) {
   return key;
 }
 
+// Once (decision 2026-11-30, Danyal's yes the same day): branch cards that older builds wrote as plain Obsidian
+// notes (20_Крона/Ветки/<nsfw|private|tor>) move encrypted into the private vault's own branch; the plain file is
+// removed only after its encrypted copy is written. Cloud agents read Obsidian; they must not read these.
+function migratePlainBranchCards() {
+  const privateDir = config.load().privateVaultDir;
+  if (!privateDir) return;
+  const root = path.basename(notesDir()).toLowerCase() === 'capri' ? path.dirname(notesDir()) : notesDir();
+  let moved = 0;
+  for (const [folder, branch] of [['nsfw', 'nsfw'], ['private', 'private'], ['tor', 'private']]) {
+    const dir = path.join(root, '20_Крона', 'Ветки', folder);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.md'))) {
+      const file = path.join(dir, name);
+      const raw = fs.readFileSync(file, 'utf8');
+      const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
+      const head = m ? m[1] : '';
+      const body = (m ? m[2] : raw).trim();
+      if (!body) continue;
+      const field = (k) => {
+        const line = head.split(/\r?\n/).find((l) => l.startsWith(k + ':'));
+        return line ? line.slice(k.length + 1).trim().replace(/^"|"$/g, '') : '';
+      };
+      const title = field('topic') || name.replace(/\.md$/i, '');
+      notes.savePrivateNote(privateDir, notesDir(), title, body, {
+        key: privateVaultKey(privateDir),
+        branch,
+        meta: { source: field('source') || 'branch_memory', topic: title, link: field('link'), quote: field('quote') },
+      });
+      fs.unlinkSync(file);
+      moved += 1;
+    }
+  }
+  if (moved) console.log('[memory] moved ' + moved + ' plain branch card(s) into the encrypted vault');
+}
+
 function initPrivateVault() {
   const cfg = config.load();
   const configured = String(cfg.privateVaultDir || '').trim();
@@ -7684,6 +7719,7 @@ function main() {
     globalShortcut.register('Control+Alt+X', () => sendCommand('stop'));
     speech.ensureWhisper(config.load().voice);
     initPrivateVault();
+    try { migratePlainBranchCards(); } catch (err) { console.warn('[memory] branch migration:', err.message); }
     applyPhone();
     setInterval(() => checkAndHealPhoneBridge({ reason: 'timer' }).catch((err) => writeBridgeLog(`[timer] error: ${err.message}`)), 2 * 60 * 1000).unref();
     applyTelegram();
