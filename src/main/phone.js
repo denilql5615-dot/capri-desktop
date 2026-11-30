@@ -1308,6 +1308,24 @@ class PhoneBridge {
         const result = this.connectorsEngine().saveHealthSummary(body || {});
         return this.send(res, result.ok ? 200 : 400, result);
       }
+      // step 4 (2026-11-30): what the judge offers to move from the private branch into the common memory
+      if (req.method === 'GET' && url.pathname === '/memory/proposals') {
+        try {
+          return this.send(res, 200, { ok: true, proposals: this.d.memoryProposals ? this.d.memoryProposals() : [] });
+        } catch (err) {
+          return this.send(res, 503, { ok: false, error: err?.message || 'Приватный Vault недоступен.' });
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/memory/proposals/decide') {
+        const body = await this.readJson(req, MAX_BODY * 2);
+        if (!this.d.memoryDecide) return this.send(res, 503, { ok: false, error: 'Недоступно на ПК.' });
+        try {
+          const result = this.d.memoryDecide({ id: String(body.id || ''), decision: body.decision, ...(typeof body.text === 'string' && { text: body.text }) });
+          return this.send(res, result.ok ? 200 : 400, result);
+        } catch (err) {
+          return this.send(res, 503, { ok: false, error: err?.message || 'Приватный Vault недоступен.' });
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/memory/save-branch') {
         const body = await this.readJson(req, MAX_BODY * 2);
         if (!this.d.saveBranchMemory) {
@@ -2573,6 +2591,10 @@ class PhoneBridge {
     if (brain !== 'error' && brain !== 'guard' && !isolated && !isBtw && flags.useVault !== false && !/^новый разговор/i.test(text)) {
       this.d.log?.({ said: text, answer: image ? `${reply}\n[[photo:${image}]]` : reply });
       this.d.indexTurnMemory?.({ said: text, answer: reply });
+    } else if (brain !== 'error' && brain !== 'guard' && isolated && !isBtw && flags.ephemeral !== true && flags.useVault !== false) {
+      // private and 18+ keep their own memory (decision 2026-11-30): facts go encrypted into that branch only
+      const scope = scopeOf({ localMode: flags.localMode, privateMode: flags.privateMode === true });
+      if (scope.branch !== 'general') this.d.indexBranchMemory?.({ branch: scope.branch, said: text, answer: reply });
     }
     const finalLinks = Array.isArray(links) && links.length ? links : extractLinks(reply);
     const out = {

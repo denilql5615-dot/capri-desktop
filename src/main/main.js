@@ -1350,6 +1350,43 @@ function privateVaultOpen(stored) {
   throw new Error('Приватный Vault недоступен.');
 }
 
+// step 4 of the decision of 2026-11-30: proposals to move a private fact into the common memory, kept encrypted in
+// the private vault until Danyal approves or rejects each one (memory-export.js)
+let memoryExport = null;
+function getMemoryExport() {
+  if (memoryExport) return memoryExport;
+  const { createMemoryExport } = require('./memory-export');
+  const queueFile = () => path.join(config.load().privateVaultDir, 'Ветки', '_на-вынос.json.enc');
+  memoryExport = createMemoryExport({
+    store: {
+      read() {
+        const file = queueFile();
+        if (!fs.existsSync(file)) return [];
+        const key = privateVaultKey(config.load().privateVaultDir);
+        const rows = JSON.parse(privateVaultCrypto.decryptBuffer(key, fs.readFileSync(file)));
+        return Array.isArray(rows) ? rows : [];
+      },
+      write(rows) {
+        const file = queueFile();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const key = privateVaultKey(config.load().privateVaultDir);
+        fs.writeFileSync(file, privateVaultCrypto.encryptBuffer(key, JSON.stringify(rows)));
+      },
+    },
+    callModel: (req) => ollama.jsonChat({ ...req, model: brains.fast }),
+    writeCommon: ({ title, text }) => notes.indexKnowledgeFacts({
+      dir: notesDir(),
+      facts: [{ topic: title, text }],
+      source: 'branch_export',
+      link: `capri://branch-export/${new Date().toISOString().slice(0, 10)}`,
+    }),
+  });
+  return memoryExport;
+}
+function proposeMemoryExport(args) {
+  getMemoryExport().propose(args).catch(() => {});
+}
+
 function privateVaultKey(dir) {
   const target = String(dir || '').trim();
   if (!target || !path.isAbsolute(target)) throw new Error('Приватный Vault недоступен.');
@@ -3600,6 +3637,33 @@ async function applyPhone() {
           })
           .catch(() => {});
       },
+      // private / 18+ turn: the local model pulls facts out, and they go encrypted into that branch's own store
+      indexBranchMemory: ({ branch, said, answer }) => {
+        if (!['private', 'nsfw'].includes(branch) || !said || !answer || notes.isSmallTalk(said) || hasSecret(said)) return;
+        const cfg = config.load();
+        const model = cfg.provider === 'ollama' ? (brains.mainActive() ? null : brains.fast) : null;
+        if (!model || brains.visionRunning || chats.size) return;
+        const privateDir = cfg.privateVaultDir;
+        const conv = [{ role: 'user', content: said }, { role: 'assistant', content: answer }];
+        void ollama.jsonChat({ model, messages: notes.extractMessages(conv, []), schema: notes.EXTRACT_SCHEMA })
+          .then((raw) => {
+            const facts = notes.parseFacts(raw);
+            if (!facts.length) return;
+            const key = privateVaultKey(privateDir);
+            const today = new Date().toISOString().slice(0, 10);
+            for (const f of facts.slice(0, 5)) {
+              const saved = notes.savePrivateNote(privateDir, notesDir(), f.title, f.text, {
+                key,
+                branch,
+                meta: { source: 'branch_extract', topic: f.title, link: `capri://branch/${branch}/${today}`, quote: f.quote || said.slice(0, 260) },
+              });
+              if (branch === 'private') proposeMemoryExport({ branch, file: saved, title: f.title, text: f.text });
+            }
+          })
+          .catch(() => {});
+      },
+      memoryProposals: () => getMemoryExport().list(),
+      memoryDecide: (args) => getMemoryExport().decide(args),
       saveBranchMemory: ({ branch = 'private', said = '', answer = '', summary = '' }) => {
         const cleanBranch = String(branch || 'private').replace(/[^a-zа-яё0-9_-]+/gi, '').toLowerCase() || 'private';
         const text = String(summary || [said ? `Запрос: ${said}` : '', answer ? `Итог: ${answer}` : ''].filter(Boolean).join('\n')).trim();
