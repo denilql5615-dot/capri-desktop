@@ -106,9 +106,10 @@ test('classifyWebSearch: dark/onion without tor flag or Tor text in query routes
 test('createTorState tracks lastTorAt 10-minute cooldown, live 9340 browser, and per-chat taint reset', () => {
   assert.equal(TOR_COOLDOWN_MS, 5 * 60 * 1000);
   const { cooldownFromConfig } = require('../src/main/tor-guard');
-  assert.equal(cooldownFromConfig({}), 5 * 60 * 1000);
+  // 2026-11-30: no quarantine tail unless torCooldownMin asks for one
+  assert.equal(cooldownFromConfig({}), 0);
   assert.equal(cooldownFromConfig({ torCooldownMin: 1 }), 60 * 1000);
-  assert.equal(cooldownFromConfig({ torCooldownMin: 0 }), 60 * 1000);
+  assert.equal(cooldownFromConfig({ torCooldownMin: 0 }), 0);
   assert.equal(cooldownFromConfig({ torCooldownMin: 99 }), 30 * 60 * 1000);
   let clock = 1_000_000;
   let browserOpen = false;
@@ -157,7 +158,7 @@ test('agentWeb.search with node=main refuses Tor, darknet, and .onion without br
   for (const q of ['найди через тор новости', 'поищи в даркнете форум', 'проверь abc.onion', `глянь ${V3_ONION}`]) {
     const h = makeHarness();
     await assert.rejects(() => h.agentWeb.search({ query: q, node: 'main' }), /node "tor" или "dark"/i);
-    assert.deepEqual(h.events, [['torTouched']]);
+    assert.deepEqual(h.events, []); // an agent's refused request marks nothing in Altair (2026-11-30)
     assert.equal(h.appendCalls.length, 0);
   }
 });
@@ -177,8 +178,7 @@ test('agentWeb.search with node=tor/dark (when allowTorMcp=true) calls torTouche
   const r1 = await hTor.agentWeb.search({ query: 'bitcoin', node: 'tor', read: 1 });
   assert.equal(r1.node, 'tor');
   assert.equal(hTor.appendCalls.length, 0);
-  assert.deepEqual(hTor.events.slice(0, 4), [
-    ['torTouched'],
+  assert.deepEqual(hTor.events.slice(0, 3), [
     ['torReady'],
     ['openSession', 'tor'],
     ['session.search', 'bitcoin', 'default'],
@@ -187,7 +187,7 @@ test('agentWeb.search with node=tor/dark (when allowTorMcp=true) calls torTouche
 
   const hFail = makeHarness({ failTorReady: true, allowTorMcp: true });
   await assert.rejects(() => hFail.agentWeb.search({ query: 'onion', node: 'dark' }), /tor down/);
-  assert.deepEqual(hFail.events, [['torTouched'], ['torReady']]);
+  assert.deepEqual(hFail.events, [['torReady']]);
   assert.equal(hFail.appendCalls.length, 0);
 });
 
@@ -205,19 +205,18 @@ test('agentWeb.read refuses Tor/darknet/.onion on node=main, and calls torTouche
   for (const url of [V3_ONION, 'http://fail.onion/page', 'https://example.org/?q=через+тор', 'https://example.org/darknet']) {
     const h = makeHarness();
     await assert.rejects(() => h.agentWeb.read({ url, node: 'main' }), /node "tor" или "dark"/i);
-    assert.deepEqual(h.events, [['torTouched']]);
+    assert.deepEqual(h.events, []);
     assert.equal(h.appendCalls.length, 0);
   }
 
   const hInvalidTor = makeHarness({ allowTorMcp: true });
   await assert.rejects(() => hInvalidTor.agentWeb.read({ url: 'not-a-url', node: 'tor' }), /нужен адрес/);
-  assert.deepEqual(hInvalidTor.events, [['torTouched']]);
+  assert.deepEqual(hInvalidTor.events, []);
 
   const hOkTor = makeHarness({ allowTorMcp: true });
   const res = await hOkTor.agentWeb.read({ url: V3_ONION, node: 'dark' });
   assert.equal(res.node, 'dark');
-  assert.deepEqual(hOkTor.events.slice(0, 4), [
-    ['torTouched'],
+  assert.deepEqual(hOkTor.events.slice(0, 3), [
     ['torReady'],
     ['openSession', 'tor'],
     ['session.readMany', [V3_ONION]],
@@ -259,42 +258,37 @@ test('agentWeb.askGemini two-circuit filter: circuit (b) blocks commands/.onion/
     const h = makeHarness({ torState: tState });
     await assert.rejects(() => h.agentWeb.askGemini({ prompt: bad }), /Gemini не отправляются/i);
     assert.equal(h.geminiCalls.length, 0);
-    assert.deepEqual(h.events, [['torTouched']]);
-    assert.equal(tState.inCooldown(), true);
+    assert.deepEqual(h.events, []);
+    assert.equal(tState.inCooldown(), false); // the refusal is for this call only
   }
 });
 
-test('agentWeb.askGemini circuit (a): blocks ALL prompts while Tor is active, in cooldown, or tainted in current chat', async () => {
-  let clock = 10_000_000;
+test('agentWeb.askGemini circuit (a): only Tor material in her own chat blocks Gemini, nothing else does', async () => {
   let browserOpen = false;
-  const torState = createTorState({ now: () => clock, isBrowserActive: () => browserOpen });
+  const torState = createTorState({ now: () => 10_000_000, isBrowserActive: () => browserOpen });
   const h = makeHarness({ torState, allowTorMcp: true });
 
-  // After real Tor search, even a completely innocent prompt is refused
+  // an agent's own Tor search is not Altair's chat: Gemini still answers
   await h.agentWeb.search({ query: 'bitcoin', node: 'tor', read: 0 });
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'сравни два алгоритма сортировки' }), /карантин|использовался Tor/i);
-  assert.equal(h.geminiCalls.length, 0);
+  assert.equal((await h.agentWeb.askGemini({ prompt: 'сравни два алгоритма сортировки' })).answer, 'ok');
 
-  // Even after chats:new resets chatTainted, 10-minute cooldown still blocks askGemini
-  torState.resetChat();
-  clock += TOR_COOLDOWN_MS - 10;
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'привет' }), /карантин|использовался Tor/i);
-
-  // Once cooldown expires AND chat was reset, clean prompt is allowed again
-  clock += 10;
-  const ok = await h.agentWeb.askGemini({ prompt: 'привет, как работает Tor?' });
-  assert.equal(ok.answer, 'ok');
-
-  // If 9340 browser opens while clean, circuit (a) blocks again
+  // the Tor browser being open is not Tor material in a chat either
   browserOpen = true;
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'обычный вопрос' }), /карантин|использовался Tor/i);
+  assert.equal((await h.agentWeb.askGemini({ prompt: 'обычный вопрос' })).answer, 'ok');
+  browserOpen = false;
+
+  // Tor results landed in her chat: Gemini is refused until that chat is closed
+  torState.touch({ inChat: true });
+  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'привет' }), /материал из Tor/);
+  torState.resetChat();
+  assert.equal((await h.agentWeb.askGemini({ prompt: 'привет, как работает Tor?' })).answer, 'ok');
 });
 
 test('fixed public Gemini research can run in quarantine without forwarding caller content', async () => {
   const torState = createTorState({ now: () => 10_000_000 });
   torState.touch({ inChat: true });
   const h = makeHarness({ torState });
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'private-marker' }), /карантин/);
+  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'private-marker' }), /материал из Tor/);
   await assert.rejects(() => h.agentWeb.runPublicGeminiResearch({ worker: 'other' }), /Неизвестный/);
   for (const worker of ['hydrogen', 'neon']) {
     const result = await h.agentWeb.runPublicGeminiResearch({ worker, prompt: 'private-marker', chat: 'private-chat', files: ['private-file'] });
@@ -341,7 +335,7 @@ test('capri-web MCP end-to-end propagates agentWeb main-node Tor refusal cleanly
   const res = await client.callTool({ name: 'web_search', arguments: { query: 'курс через тор', node: 'main' } });
   assert.equal(res.isError, true);
   assert.match(res.content[0].text, /node "tor" или "dark"/i);
-  assert.deepEqual(h.events, [['torTouched']]);
+  assert.deepEqual(h.events, []);
   assert.equal(h.appendCalls.length, 0);
 
   const torBlocked = await client.callTool({ name: 'web_search', arguments: { query: 'news', node: 'tor' } });

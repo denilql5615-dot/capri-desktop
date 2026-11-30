@@ -3264,7 +3264,6 @@ async function applyPhone() {
       chat: async (messages, signal, opts = {}) => {
         if (brains.visionRunning) throw new Error(brainsLib.VISION_BUSY);
         const hasTor = messagesHaveTor(messages);
-        if (hasTor) touchTor({ inChat: true });
         const torSensitive = torState.isQuarantined() || hasTor || opts.localOnly === true;
         const user = messages.findLast((m) => m.role === 'user');
         const said = user?.content || '';
@@ -5026,7 +5025,7 @@ function touchTor({ inChat = true } = {}) {
 }
 
 async function torReady(cfg) {
-  touchTor(); // updates lastTorAt + drops whatever the brain shadow was watching (shadow-hook.js)
+  touchTor({ inChat: false }); // opening the Tor node / window is not Tor material in the chat
   if (cfg.tor === false) throw new Error('узел Tor выключен в трее');
   await tor.ensure({ exe: cfg.torExe, torrc: cfg.torrc, logFile: cfg.torLog, socksPort: cfg.torSocksPort });
   tor.ensureProfile(torOpts(cfg).profile, cfg.torSocksPort);
@@ -5177,7 +5176,7 @@ async function harnessWebSearch(query, { read = 0, node = 'main', journal = true
     return agentWeb.search({ query, read, journal, progress });
   }
   torJobAllowed();
-  const endTor = torState.enterSession({ inChat: true });
+  const endTor = torState.enterSession({ inChat: false }); // the phone private branch (turn scope), not her PC chat
   try {
     const dark = tor.wantsDark(query);
     const engine = dark ? 'Ahmia через Tor' : 'DuckDuckGo через Tor';
@@ -5200,7 +5199,7 @@ async function harnessWebRead(url, { node = 'main', scrollSteps = 0, offset = 0 
     return agentWeb.read({ url, scrollSteps, offset });
   }
   torJobAllowed();
-  const endTor = torState.enterSession({ inChat: true });
+  const endTor = torState.enterSession({ inChat: false }); // the phone private branch (turn scope), not her PC chat
   try {
     const real = refangUrl(url);
     const res = await torIsolator.runJob({ mode: 'read', urls: [real], node: /\.onion(?:[/:]|$)/i.test(real) ? 'dark' : 'tor' });
@@ -5224,7 +5223,7 @@ async function harnessWebResearch(args = {}, { node = 'main', journal = true, pr
   if (node === 'tor') {
     const cfg = torJobAllowed();
     const isoNode = tor.wantsDark([args.question, ...(args.queries || [])].join(' ')) ? 'dark' : 'tor';
-    const endTor = torState.enterSession({ inChat: true });
+    const endTor = torState.enterSession({ inChat: false }); // the phone private branch (turn scope), not her PC chat
     try {
       const res = await webResearchLib.research({ ...args, node: 'tor' }, {
         onProgress,
@@ -5836,7 +5835,8 @@ function registerIpc() {
     verifiedNomadSource = null;
     const abort = new AbortController();
     chats.set(id, abort);
-    const contextHasTor = messagesHaveTor(messages);
+    // provenance, not words (2026-11-30): a real .onion address in the chat; Tor results mark the chat itself
+    const contextHasTor = messagesHaveOnion(messages);
     const activity = chatActivity(showActivity === true ? chatLog.read(chatsFile()).current : null, abort.signal, {
       transient: contextHasTor || torState.isQuarantined(),
     });
@@ -5852,9 +5852,6 @@ function registerIpc() {
       };
       const cfg = config.load();
       const turnAb = require('./brain/influence-glue').resolveInfluenceAb(cfg, turnStartedAt);
-      const lastUserMsg = Array.isArray(messages) ? messages.findLast((m) => m?.role === 'user') : null;
-      const lastUserHasTor = lastUserMsg ? messagesHaveTor([lastUserMsg]) : false;
-      if (lastUserHasTor) touchTor({ inChat: true });
       const rootQuestion = yourWords(messages);
       if (cfg.memoryRootLookup === 'on' && memoryRoot.parseNomadRootCommand(rootQuestion)) {
         const rootHit = await memoryRoot.lookupApprovedRoot({

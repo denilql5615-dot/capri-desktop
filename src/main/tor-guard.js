@@ -7,9 +7,12 @@
 // 5 min (Danyal, 2026-11-18): long enough against timing correlation of a Tor session with his Google
 // account in Gemini, short enough not to block Gemini for long; cfg.torCooldownMin overrides (1..30)
 const TOR_COOLDOWN_MS = 5 * 60 * 1000;
+// 2026-11-30: no quarantine tail after Tor by default — Tor counts only while it is really in use (a search,
+// the Tor browser open). torCooldownMin in config brings a tail back (0..30 min).
 const cooldownFromConfig = (cfg) => {
-  const n = Number(cfg?.torCooldownMin);
-  return Number.isFinite(n) ? Math.min(30, Math.max(1, n)) * 60 * 1000 : TOR_COOLDOWN_MS;
+  if (cfg?.torCooldownMin === undefined || cfg?.torCooldownMin === null || cfg?.torCooldownMin === '') return 0;
+  const n = Number(cfg.torCooldownMin);
+  return Number.isFinite(n) ? Math.min(30, Math.max(0, n)) * 60 * 1000 : 0;
 };
 const { contextMentionsTor } = require('./brain/shadow-hook');
 
@@ -280,10 +283,9 @@ function createAgentWeb({
   allowTorMcp = false,
   torIsolator = null,
 }) {
-  const touchTor = ({ extendCooldown = true } = {}) => {
-    if (extendCooldown) torState?.touch({ inChat: true });
-    try { onTorTouched?.(); } catch {}
-  };
+  // 2026-11-30 (no Tor quarantine): an agent's request is refused or served, and never marks Altair's own chat.
+  // Real Tor use by an allowed agent still counts while it runs (enterSession below, not in her chat).
+  const touchTor = () => {};
 
   return {
     async search({ query, node = 'main', read = 3, journal = true, progress } = {}) {
@@ -294,7 +296,7 @@ function createAgentWeb({
       if (viaTor) {
         touchTor();
         if (!allowTorMcp) throw new Error(TOR_MCP_DISABLED_MSG);
-        endSession = torState?.enterSession({ inChat: true }) || null;
+        endSession = torState?.enterSession({ inChat: false }) || null;
         if (cfg.torIsolator === 'on') {
           try {
             if (!torIsolator) throw new Error('Tor-изолятор не подключён');
@@ -387,9 +389,8 @@ function createAgentWeb({
       });
     },
     async askGemini({ prompt, chat, model, files, task, signal, onActivity } = {}) {
-      if (torState && (torState.inCooldown() || torState.isChatTainted())) {
-        touchTor({ extendCooldown: false });
-        throw new Error('Gemini временно недоступен: в этом чате использовался Tor или ещё идёт карантин после Tor (5 минут).');
+      if (torState?.isChatTainted()) {
+        throw new Error('Gemini недоступен: в этот чат пришёл материал из Tor.');
       }
       const fileHit = Array.isArray(files) && files.some((f) => typeof f === 'string' && hasExplicitTorCommand(f, tor));
       if (hasExplicitTorCommand(prompt, tor) || fileHit) {
@@ -485,7 +486,7 @@ function createAgentWeb({
       let s;
       try {
         if (needsTor) {
-          endSession = torState?.enterSession({ inChat: true }) || null;
+          endSession = torState?.enterSession({ inChat: false }) || null;
           if (cfg.torIsolator === 'on') {
             if (!torIsolator) throw new Error('Tor-изолятор не подключён');
             const targetNode = node === 'dark' ? 'dark' : 'tor';
