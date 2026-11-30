@@ -1,4 +1,5 @@
 'use strict';
+const { scopeOf } = require('./turn-scope');
 
 // ALTAI:RE phone bridge (wire-compatible with Bridge.kt & GENESIS):
 //   GET  /ping                    -> { ok, pose, sprites }
@@ -2433,8 +2434,11 @@ class PhoneBridge {
     const brainTurn = flags.btw === true ? null : {};
     const endBrainTurn = (outcome) => { try { return this.d.brainTurnEnd?.(brainTurn, outcome) || null; } catch { return null; } };
     try {
+      // the turn's passport (turn-scope.js): its memory branch and Tor provenance, from the mode only
+      const scope = scopeOf({ localMode: flags.localMode, privateMode, ephemeral: ephemeral || flags.btw === true });
       const opts = {
         ...(brainTurn && { brainTurn }),
+        scope,
         ephemeral: ephemeral || flags.btw === true,
         localOnly: isolated,
         source: privateMode ? 'vault' : undefined,
@@ -2458,6 +2462,7 @@ class PhoneBridge {
           ctx: {
             origin: flags.origin || 'phone',
             mode: skillMode,
+            scope,
             ephemeral: Boolean(ephemeral),
             // Private and 18+ get every tool (Danyal 2026-11-25); the model stays local (localOnly above).
             // The network: private and Tor mode only through the Tor isolator, 18+ the open web, a temporary

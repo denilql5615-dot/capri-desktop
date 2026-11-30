@@ -3386,7 +3386,7 @@ async function applyPhone() {
               startedAt: Date.now(), said, messages, features: sal, channels: preChannels, ab: turnAb,
               mainActive: brains.mainActive(), brainsReady: brains.ready(chatModels), isAuto: brains.isAuto(cfg.chatModel, chatModels),
             };
-            brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID(), origin: 'phone' };
+            brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID(), origin: 'phone', branch: opts.scope?.branch || 'general' };
             brainTurn.turn = brainApi.getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
           } catch (err) {
             if (DEV) console.log(`[brain] phone turn open failed: ${err?.message || err}`);

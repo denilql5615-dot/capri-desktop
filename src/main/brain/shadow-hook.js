@@ -167,6 +167,7 @@ function createShadowHook({
         turnId: typeof meta.turnId === 'string' ? meta.turnId : null,
         origin: meta.origin === 'phone' ? 'phone' : 'pc',
         model: meta.model === '26b' ? '26b' : 'e4b',
+        branch: ['private', 'nsfw'].includes(meta.branch) ? meta.branch : 'general',
         escalated: Boolean(meta.escalated),
         ...info,
       });
