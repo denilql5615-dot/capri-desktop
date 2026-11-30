@@ -1303,6 +1303,8 @@ function recentPhoneHistoryPrompt(said, messages) {
       for (const m of chat.messages.slice(-6)) {
         const text = String(m?.content || '').trim();
         if (!text || text === said.trim() || existing.has(`${m.role}:${text}`)) continue;
+        // a reply that fumbled tools («не вызвала obsidian:query», [[use:…]]) must not spread into the next chat
+        if (m.role !== 'user' && /\[\[use:|[a-z][:.](?:query|search)(?![a-z])|не вызвал|промахнул|не зарегистрирован/i.test(text)) continue;
         const stamp = new Date(m.at || chat.updated || now).toISOString().slice(0, 16).replace('T', ' ');
         rows.push(`- ${m.role === 'user' ? 'USER' : 'ALTA'}: ${text.replace(/\s+/g, ' ').slice(0, 360)} [источник: история чата, дата: ${stamp}]`);
       }
@@ -4726,6 +4728,8 @@ async function isMainBrainLoaded(signal, timeoutMs = 300) {
   }
 }
 
+const CONTINUE_EARLIER_RE = /(?:продолж|как\s+мы\s+(?:говорили|обсуждали|решили)|на\s+ч[её]м\s+(?:мы\s+)?останов|о\s+ч[её]м\s+мы\s+(?:говорили|болтали)|что\s+мы\s+(?:там\s+)?(?:обсуждали|делали|решили)|в\s+прошл\S*\s+(?:чате|разговоре)|верн[её]мся\s+к|давай\s+дальше|прошл\S*\s+раз)/i;
+
 async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = false, useVault = true, skills = [], onActivity } = {}) {
   const said = yourWords(messages);
   const hasImages = Array.isArray(messages) && messages.some((m) => Array.isArray(m?.images) && m.images.length > 0);
@@ -4742,7 +4746,9 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
   }
   const bareImagePrompt = hasImages && /^Пользователь прислал (?:картинку|несколько картинок) без подписи\./.test(String(said || ''));
   const wantsPersonalRecall = /\b(?:обо мне|кто я|помнишь|мо[ийяе]?\s+(?:заметк|вкус|проект|план|дел)|что ты знаешь о)\b/i.test(String(said || ''));
-  const includeRecentPhone = Boolean(mobile && Array.isArray(messages) && messages.filter((m) => m.role !== 'system').length <= 2);
+  // other phone chats only when you pick up an earlier conversation yourself («продолжи», «как мы говорили»):
+  // a new chat used to inherit the last chats' replies, wrong ones included, and wander off into them
+  const includeRecentPhone = Boolean(mobile && CONTINUE_EARLIER_RE.test(String(said || '')));
   const skipNotes = !useVault || bareImagePrompt || (shortTalk && !includeRecentPhone);
   const withMemory = skipNotes ? messages : await duringActivity(onActivity, 'memory', () =>
     withNotes(messages, { matchedOnly: !wantsPersonalRecall, includeRecentPhone, onActivity }));

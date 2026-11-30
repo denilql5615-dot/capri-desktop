@@ -651,8 +651,19 @@ function isSmallTalk(said) {
   if (!cleaned) return true;
   if (stems(raw).size === 0) return true;
   const words = cleaned.split(' ').filter(Boolean);
-  return words.length <= 4 && words.every((w) => SMALL_TALK_WORDS.has(w));
+  if (words.length <= 4 && words.every((w) => SMALL_TALK_WORDS.has(w))) return true;
+  // a casual opener («как ты тама, я так поболтать зашёл», «йоу, чё как»): chat, not a task for her notes
+  return words.length <= 14 && CASUAL_OPENER_RE.test(cleaned) && !TASK_WORD_RE.test(cleaned);
 }
+
+const NOT_LETTER = '(?![а-яёa-z0-9])';
+const CASUAL_OPENER_RE = new RegExp([
+  `^(?:(?:йоу|йо|ку|хай|халоу|хелоу|хэлло|привет\\S*|здаров\\S*|дарова|салам|хей|эй)${NOT_LETTER}`,
+  `(?:ну\\s+)?как\\s+(?:ты|вы|сама?|дела|оно|жизнь|настроени\\S*|поживаешь)${NOT_LETTER}`,
+  `(?:ч[её]|что)\\s+(?:как|нового|делаешь)${NOT_LETTER}`,
+  `(?:я\\s+)?(?:так\\s+)?(?:поболтать|попиздеть|потрещать|поговорить)${NOT_LETTER})`,
+].join('|'));
+const TASK_WORD_RE = /(?:найди|поищи|сделай|напиши|нарисуй|запусти|открой|покажи|проверь|скачай|посчитай|переведи|объясни|расскажи\s+про|думаешь|считаешь|стоитs+ли|посоветуй|подскажи|помоги|сколько|почему|зачем|когда|где|заметк|обсидиан|vault|задач|код|файл|проект)/;
 
 const ISOLATED_MSG_RE = /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i;
 
