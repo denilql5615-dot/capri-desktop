@@ -638,3 +638,33 @@ test('rotation across size limit and UTC+5 day rollover, plus disk failure resil
     await qJournal.close();
   }
 });
+
+test('phone turn: route_path phone and a judge verdict are journaled as such', async () => {
+  const dir = mkDir();
+  const clock = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const routerJournal = createRouterJournal({ dir, now: () => clock, uuid: makeUuid(900), isTorActive: () => false, tor });
+  try {
+    const turnId = '00000000-0000-4000-8000-000000000901';
+    const rec = routerJournal.recordTurn({
+      turnId,
+      tsMs: clock,
+      cfg: { rp: false },
+      route: { worker: null, route_path: 'phone' },
+      said: 'какая погода завтра',
+      messages: [{ role: 'user', content: 'какая погода завтра' }],
+      model: 'e4b',
+      workerClass: 'ordinary',
+      outcome: 'completed',
+    });
+    assert.equal(rec.status, 'queued');
+    assert.notEqual(routerJournal.onVerdict({ turnId, model: 'e4b' }, -1, { source: 'judge' }).status, 'error');
+    await routerJournal.flush();
+    const rows = readAllNdjsonLines(dir).map((r) => r.json);
+    assert.equal(rows.find((r) => r.kind === 'decision').route_path, 'phone');
+    const out = rows.find((r) => r.kind !== 'decision');
+    assert.equal(out.verdict_source, 'judge');
+    assert.equal(out.verdict, -1);
+  } finally {
+    await routerJournal.close();
+  }
+});

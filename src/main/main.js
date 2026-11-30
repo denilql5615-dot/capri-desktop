@@ -3370,6 +3370,10 @@ async function applyPhone() {
               });
             }
             brainTurn.influence = phoneInfluence;
+            brainTurn.router = {
+              startedAt: Date.now(), said, messages, features: sal, channels: preChannels, ab: turnAb,
+              mainActive: brains.mainActive(), brainsReady: brains.ready(chatModels), isAuto: brains.isAuto(cfg.chatModel, chatModels),
+            };
             brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID() };
             brainTurn.turn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
           } catch {}
@@ -3470,7 +3474,38 @@ async function applyPhone() {
         } else {
           try { turn.cancel(); } catch {}
         }
-        glue.afterTurn(config.load());
+        const cfg = config.load();
+        const r = bt.router;
+        if (r && cfg.routerJournal === 'on' && !torState.isQuarantined() && cfg.rp !== true) {
+          try {
+            getRouterJournal().recordTurn({
+              turnId: bt.meta?.turnId,
+              tsMs: r.startedAt,
+              startedAtMs: r.startedAt,
+              cfg,
+              route: { worker: null, route_path: 'phone' },
+              said: r.said,
+              messages: r.messages,
+              voice: false,
+              features: r.features || undefined,
+              channels: r.channels,
+              model: bt.usedMain ? '26b' : 'e4b',
+              workerClass: 'ordinary',
+              stage6Override: bt.influence?.escalated && bt.usedMain ? 1 : 0,
+              mainActive: r.mainActive,
+              brainsReady: r.brainsReady,
+              isAuto: r.isAuto,
+              generationLatencyMs: Math.max(0, Date.now() - r.startedAt),
+              coldSwap26b: Boolean(bt.usedMain && !r.mainActive),
+              outcome: outcome.ok ? 'completed' : (outcome.aborted ? 'cancelled' : 'failed'),
+              mode: r.ab.mode === 'reassessment' ? 'shadow' : 'off',
+              abGroup: r.ab.ab_group,
+              abDay: r.ab.ab_day,
+              influenceMode: r.ab.mode,
+            });
+          } catch {}
+        }
+        glue.afterTurn(cfg);
         return held;
       },
       // 👍/👎 from the phone for the turn it was shown under (POST /brain/verdict)
