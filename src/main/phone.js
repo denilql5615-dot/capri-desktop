@@ -2595,7 +2595,8 @@ class PhoneBridge {
     if (brain !== 'error' && brain !== 'guard' && !isolated && !isBtw && flags.useVault !== false && !/^новый разговор/i.test(text)) {
       this.d.log?.({ said: text, answer: image ? `${reply}\n[[photo:${image}]]` : reply });
       this.d.indexTurnMemory?.({ said: text, answer: reply });
-    } else if (brain !== 'error' && brain !== 'guard' && isolated && !isBtw && flags.ephemeral !== true && flags.useVault !== false) {
+    } else if (brain !== 'error' && brain !== 'guard' && isolated && !isBtw && flags.ephemeral !== true) {
+      // useVault:false (the phone's 18+) is about the common notes; the branch keeps its own memory regardless
       // private and 18+ keep their own memory (decision 2026-11-30): facts go encrypted into that branch only
       const scope = scopeOf({ localMode: flags.localMode, privateMode: flags.privateMode === true });
       if (scope.branch !== 'general') this.d.indexBranchMemory?.({ branch: scope.branch, said: text, answer: reply });

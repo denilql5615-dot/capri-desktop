@@ -1530,14 +1530,15 @@ function initPrivateVault() {
 
 // Her notes that fit your last message, put right by it for this answer: small local models mostly go by
 // the last thing they read (chat.js does the same with her mood), up in her persona they'd skip them
-function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '', onActivity = null } = {}) {
+// commonNotes false: the common notes stay out (the phone's 18+ asks so), the branch's own memory still comes in
+function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '', onActivity = null, commonNotes = true } = {}) {
   const at = messages.map((m) => m.role).lastIndexOf('user');
   const said = messages[at]?.content;
   if (typeof said !== 'string') return messages;
   const dir = notesDir();
   const privateDir = config.load().privateVaultDir;
   const searchOpts = { branch, includeTor: branch === 'tor' };
-  const matchedNotes = vaultOnly ? [] : notes.recall(notes.list(dir), said, { matchedOnly });
+  const matchedNotes = vaultOnly || !commonNotes ? [] : notes.recall(notes.list(dir), said, { matchedOnly });
   // a branch reads its own encrypted store (private-vault, decision 2026-11-30); private never sees 18+ and back
   const vaultBranch = branch === 'nsfw' ? 'nsfw' : (vaultOnly || branch === 'private' || branch === 'tor') ? 'private' : '';
   const branchVault = () => {
@@ -1553,7 +1554,7 @@ function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRe
       ...branchVault(),
       ...notes.searchVault(dir, said, undefined, { branch: branch || 'private' }),
     ]
-    : [...notes.searchVault(dir, said, undefined, searchOpts), ...(vaultBranch ? branchVault() : [])];
+    : [...(commonNotes ? notes.searchVault(dir, said, undefined, searchOpts) : []), ...(vaultBranch ? branchVault() : [])];
   const recentPhone = (!vaultOnly && !branch && includeRecentPhone) ? recentPhoneHistoryPrompt(said, messages) : '';
   const recalled = [
     vaultOnly ? '' : notes.prompt(matchedNotes),
@@ -3536,8 +3537,9 @@ async function applyPhone() {
             if (DEV) console.log(`[brain] phone turn open failed: ${err?.message || err}`);
           }
         }
-        const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral && opts.useVault !== false
-          ? withNotes(messages, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity })
+        // useVault:false (the phone sends it in 18+) turns off the common notes only, never the branch's own memory
+        const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral && (opts.useVault !== false || scopeBranch !== 'general')
+          ? withNotes(messages, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity, commonNotes: opts.useVault !== false })
           : messages;
         const prepared = opts.skipPrep
           ? { messages, memoryText: '', toolsText: '' }
