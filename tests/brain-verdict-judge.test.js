@@ -529,3 +529,33 @@ test('button verdict with turnId counts only for that held turn', async () => {
   await hook.close();
   assert.strictEqual(hook.stats().published, 1);
 });
+
+test('observation journal: every settled turn reported with outcome and source, Tor turns never', async () => {
+  const replies = ['{"v":"PLUS"}', '{"v":"NONE"}'];
+  let idx = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => replies[idx++] || '{"v":"NONE"}' });
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9400), verdictJudge: judge, onSettle: (r) => seen.push(r) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const answer = (q, meta) => {
+    const t = glue.startLocal({ worker: null }, [{ role: 'user', content: q }], cfg, new AbortController().signal, { meta });
+    glue.afterSuccess(t);
+  };
+  answer('вопрос 1', { turnId: 't1', origin: 'phone' });
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg); glue.afterTurn(cfg); await hook.flush(); // judge PLUS
+  answer('вопрос 2', { turnId: 't2' });
+  glue.beforeTurn([{ role: 'user', content: 'расскажи про кошек' }], cfg); glue.afterTurn(cfg); await hook.flush(); // judge NONE
+  const stopped = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос 3' }], cfg, new AbortController().signal, { meta: { turnId: 't3' } });
+  stopped.cancel(); // stopped before an answer
+  answer('вопрос 4', { turnId: 't4' });
+  hook.torTouched(); // Tor: never observed
+  await hook.close();
+
+  assert.deepEqual(seen.map((r) => [r.turnId, r.origin, r.outcome, r.validation, r.verdict, r.verdict_source, r.published]), [
+    ['t1', 'phone', 'completed', 'verified', 1, 'judge', true],
+    ['t2', 'pc', 'completed', 'unverified', null, 'none', false],
+    ['t3', 'pc', 'cancelled', 'unverified', null, 'none', false],
+  ]);
+  for (const r of seen) assert.equal(JSON.stringify(r).includes('вопрос'), false);
+});

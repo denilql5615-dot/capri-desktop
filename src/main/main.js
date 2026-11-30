@@ -3374,7 +3374,7 @@ async function applyPhone() {
               startedAt: Date.now(), said, messages, features: sal, channels: preChannels, ab: turnAb,
               mainActive: brains.mainActive(), brainsReady: brains.ready(chatModels), isAuto: brains.isAuto(cfg.chatModel, chatModels),
             };
-            brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID() };
+            brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID(), origin: 'phone' };
             brainTurn.turn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
           } catch {}
         }
@@ -5434,6 +5434,7 @@ function createTray() {
 // brain shadow observer (src/main/brain/shadow-hook.js): created lazily by chat:send only when
 // cfg.brainShadow is on; module-level so the quit handlers in main() can close it
 let brainShadowHook = null;
+let brainObserveChain = Promise.resolve();
 let brainChatGlue = null;
 let brainInfluencePolicy = null;
 let brainInfluencePlanner = null;
@@ -5715,6 +5716,16 @@ function registerIpc() {
         try {
           if (overlay && !overlay.isDestroyed()) overlay.webContents.send('brain:pending', Boolean(pending));
         } catch {}
+      },
+      // the observation journal: every settled turn (verified or not) as numbers and ids, one file per day
+      onSettle: (rec) => {
+        const day = new Date(rec.at || Date.now()).toISOString().slice(0, 10);
+        const dir = path.join(app.getPath('userData'), 'brain-journal', 'observed');
+        brainObserveChain = brainObserveChain
+          .then(() => fs.promises.mkdir(dir, { recursive: true }))
+          .then(() => fs.promises.appendFile(path.join(dir, `${day}.ndjson`), `${JSON.stringify(rec)}
+`, 'utf8'))
+          .catch(() => {});
       },
       onVerdict: (meta, verdict, info) => {
         try {
