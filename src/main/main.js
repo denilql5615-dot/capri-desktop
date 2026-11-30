@@ -3413,6 +3413,12 @@ async function applyPhone() {
         }
         prepared.numPredict = opts.numPredict ?? prepared.numPredict;
         const torAfterPrep = torSensitive || messagesHaveTor(prepared.messages);
+        if (torAfterPrep && brainTurn?.turn) {
+          // Tor surfaced in the notes / memory added by prep: the turn leaves no trace in any brain journal
+          try { brainTurn.turn.torCancel?.(); } catch {}
+          brainTurn.turn = null;
+          brainTurn.tor = true;
+        }
         const autoOverride = !model ? pickMobileAutoOverride() : undefined;
         model ||= autoOverride;
         let usedModel = model || pickModel(cfg);
@@ -3437,6 +3443,7 @@ async function applyPhone() {
           },
         );
         const directRole = requestedModel || autoOverride;
+        if (brainTurn?.turn) brainTurn.usedMain = (model || pickModel(cfg)) === brains.main; // until the answer says
         const rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
           : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
         if (brainTurn?.turn) brainTurn.usedMain = (usedModel || cfg.provider || 'ollama') === brains.main;
@@ -3463,10 +3470,17 @@ async function applyPhone() {
       // verdict, or close it on an error; then the deferred judge runs while the GPU is free
       brainTurnEnd: (bt, outcome = {}) => {
         const turn = bt?.turn;
-        if (DEV && bt) console.log(`[brain] phone turn end: ${turn ? (outcome.ok ? 'held' : 'closed') : 'no turn (startLocal refused)'}`);
-        if (!turn) return;
+        if (DEV && bt?.opened) console.log(`[brain] phone turn end: ${turn ? (outcome.ok ? 'held' : 'closed') : (bt.tor ? 'dropped (tor)' : 'no turn')}`);
+        if (!bt?.opened || !brainApi) return null;
         bt.turn = null;
         const glue = brainApi.getBrainChatGlue();
+        const cfg = config.load();
+        // the judge deferred by this message's beforeTurn runs even when this message itself got no turn
+        if (!turn) {
+          glue.afterTurn(cfg);
+          return null;
+        }
+        const aborted = outcome.aborted === true || ['AbortError', 'ABORT_ERR'].includes(outcome.error?.name || outcome.error?.code) || outcome.error?.message === 'stopped';
         let held = null;
         if (outcome.ok) {
           glue.afterSuccess(turn, { ...bt.meta, model: bt.usedMain ? '26b' : 'e4b' });
@@ -3482,12 +3496,12 @@ async function applyPhone() {
               });
             } catch {}
           }
-        } else if (outcome.error) {
-          glue.afterError(turn, outcome.error, { aborted: outcome.aborted === true });
-        } else {
+        } else if (aborted) {
           try { turn.cancel(); } catch {}
+        } else {
+          // an error, or the model said nothing: a failed turn (the same outcome the router journal gets)
+          glue.afterError(turn, outcome.error || new Error('empty reply'), { aborted: false });
         }
-        const cfg = config.load();
         const r = bt.router;
         if (r && cfg.routerJournal === 'on' && !torState.isQuarantined() && cfg.rp !== true) {
           try {
@@ -3510,7 +3524,7 @@ async function applyPhone() {
               isAuto: r.isAuto,
               generationLatencyMs: Math.max(0, Date.now() - r.startedAt),
               coldSwap26b: Boolean(bt.usedMain && !r.mainActive),
-              outcome: outcome.ok ? 'completed' : (outcome.aborted ? 'cancelled' : 'failed'),
+              outcome: outcome.ok ? 'completed' : (aborted ? 'cancelled' : 'failed'),
               mode: r.ab.mode === 'reassessment' ? 'shadow' : 'off',
               abGroup: r.ab.ab_group,
               abDay: r.ab.ab_day,
@@ -5729,9 +5743,10 @@ function registerIpc() {
       verdictJudge,
       isTorActive: () => torState.inCooldown(),
       isChatTainted: () => torState.isChatTainted(),
-      onPendingChange: (pending) => {
+      onPendingChange: (pending, origin) => {
         try {
-          if (overlay && !overlay.isDestroyed()) overlay.webContents.send('brain:pending', Boolean(pending));
+          // the PC buttons show only for a PC answer; a phone answer has its own under it
+          if (overlay && !overlay.isDestroyed()) overlay.webContents.send('brain:pending', Boolean(pending) && origin !== 'phone');
         } catch {}
       },
       // the observation journal: every settled turn (verified or not) as numbers and ids, one file per day
@@ -5783,7 +5798,7 @@ function registerIpc() {
     if (!sender || (sender !== overlay?.webContents && sender !== chatsWin?.webContents)) return;
     if (v !== 1 && v !== -1) return;
     if (!brainShadowHook || config.load().brainShadow !== true) return;
-    try { brainShadowHook.verdict(v); } catch {}
+    try { brainShadowHook.verdict(v, { origin: 'pc' }); } catch {}
   });
   const memoryJournalDir = () => path.join(app.getPath('userData'), 'memory-journal');
   ipcMain.handle('chat:memory-history', (event, text) => {
@@ -6206,7 +6221,7 @@ function registerIpc() {
             hintDelivered = false;
             influence = { main: false, hint: null, decision: null, escalated: false };
             if (shadowTurn) {
-              try { shadowTurn.cancel(); shadowTurn = null; } catch {}
+              try { (shadowTurn.torCancel || shadowTurn.cancel)(); shadowTurn = null; } catch {}
             }
           }
           // stage 6 stop hint: one system line at the very end, never in roleplay

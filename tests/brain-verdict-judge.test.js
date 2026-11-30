@@ -583,3 +583,53 @@ test('startLocal reports why it gives no turn', () => {
   assert.equal(mk({ isLocalModel: () => false }).startLocal({ worker: null }, [{ role: 'user', content: 'привет' }], cfg, new AbortController().signal), null);
   assert.deepEqual(reasons, ['chat tainted by tor', 'not a local model']);
 });
+
+test('review fixes: abandoned judge turns count, PC button never judges a phone turn, cloud turn keeps the deferred judge', async () => {
+  let calls = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => { calls++; return '{"v":"PLUS"}'; } });
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9700), verdictJudge: judge, onSettle: (r) => seen.push(r) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const held = (id, origin) => glue.afterSuccess(glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal, { meta: { turnId: id, origin } }));
+
+  // 1. deferred judge dropped -> counted as unverified, observed once
+  held('a');
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg);
+  hook.dropPending();
+  assert.equal(hook.stats().unverified, 1);
+
+  // 2. PC button does not touch a phone turn
+  held('p', 'phone');
+  assert.equal(hook.verdict(1, { origin: 'pc' }), false);
+  assert.equal(hook.pendingTurnId(), 'p');
+  hook.dropPending();
+
+  // 3. a non-local (cloud) turn right after keeps the deferred judge alive
+  held('b');
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg);
+  glue.onNonLocalTurn({ worker: 'claude' });
+  glue.afterTurn(cfg);
+  await hook.flush();
+  assert.equal(calls, 1);
+  assert.equal(hook.stats().verified_pos, 1);
+  await hook.close();
+  assert.deepEqual(seen.map((r) => [r.turnId, r.validation]), [['a', 'unverified'], ['p', 'unverified'], ['b', 'verified']]);
+});
+
+test('review fixes: a turn held or settled during a Tor quarantine never reaches the observation journal', async () => {
+  let torActive = false;
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9800), isTorActive: () => torActive, onSettle: (r) => seen.push(r) });
+  const t = hook.start({ worker: null });
+  torActive = true; // a tool call went through Tor during the turn
+  hook.hold(t, { turnId: 'x' });
+  assert.equal(hook.pendingTurnId(), null);
+  torActive = false;
+  hook.start({ worker: null }).complete(); // still in the 5-minute cooldown: no turn at all
+  await hook.close();
+  const hook2 = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9900), onSettle: (r) => seen.push(r) });
+  hook2.start({ worker: null }).torCancel(); // Tor found after prep
+  await hook2.close();
+  assert.deepEqual(seen, []);
+});

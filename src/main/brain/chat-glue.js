@@ -129,7 +129,7 @@ function createChatGlue({
   }
 
   function onNonLocalTurn(_route, opts) {
-    dropPending(opts);
+    dropPending({ ...opts, keepDeferred: true });
     return null;
   }
 
