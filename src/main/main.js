@@ -1403,6 +1403,8 @@ function searchMemoryFor(q, scope) {
 // "запомни" from the tool loop: private / 18+ encrypted into the branch (a private fact is offered to the judge for the
 // common memory), anything else into the common notes
 function saveMemoryFor({ text = '', title = '' } = {}, scope) {
+  // a temporary chat keeps nothing, an explicit "запомни" included (Codex review 2026-11-30)
+  if (scope?.ephemeral === true) return { ok: false, error: 'Это временный чат: здесь ничего не сохраняю.' };
   const clean = String(text || '').trim().slice(0, 1600);
   if (!clean || hasSecret(clean)) return { ok: false, error: 'Нечего сохранить.' };
   const branch = scope?.branch === 'private' || scope?.branch === 'nsfw' ? scope.branch : 'general';
