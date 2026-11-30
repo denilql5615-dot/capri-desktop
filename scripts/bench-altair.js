@@ -53,7 +53,7 @@ function requestFor({ model, task, style }, stage = task, history = []) {
     model: model.name,
     stream: Boolean(task.captureProgress),
     think: false,
-    options: { ...options, num_ctx: ollama.ctxFor(model.name) },
+    options: { ...options, num_ctx: ollama.ctxFor(model.name), ...task.resumeOptions },
     keep_alive: '5m',
     messages: [
       { role: 'system', content: system },
@@ -120,7 +120,7 @@ async function complete(base, job, started, signal) {
   ] : baseStages;
   const transcript = [];
   let history = [];
-  const limit = job.task.timeoutMs ?? timeoutMs;
+  const limit = job.task.resumeTimeoutMs ?? job.task.timeoutMs ?? timeoutMs;
   for (const stage of stages) {
     if (stage.newChat) history = [];
     const stageModel = stage.model ?? (stage.switchModel ? (job.model === models[1] ? models[0] : models[1]) : job.model);
@@ -172,9 +172,11 @@ function selfCheck(dataset) {
 }
 
 async function main() {
-  const [command, datasetPath, outputPath] = process.argv.slice(2);
-  if (!['--self-check', '--run'].includes(command) || !datasetPath || (command === '--run' && !outputPath)) {
-    throw new Error('Usage: node scripts/bench-altair.js --self-check <dataset> or --run <dataset> <results.jsonl>');
+  const [command, datasetPath, outputPath, resumeFlag, ...extra] = process.argv.slice(2);
+  const resume = resumeFlag === '--resume-qwen38';
+  if (!['--self-check', '--run'].includes(command) || !datasetPath || (command === '--run' && !outputPath)
+      || extra.length || (resumeFlag && (!resume || command !== '--run'))) {
+    throw new Error('Usage: node scripts/bench-altair.js --self-check <dataset> or --run <dataset> <results.jsonl> [--resume-qwen38]');
   }
   const readDataset = file => JSON.parse(fs.readFileSync(file, 'utf8'));
   const dataset = fs.statSync(datasetPath).isDirectory() ? {
@@ -210,11 +212,17 @@ async function main() {
       results.set(row.key, row);
     }
   }
+  const pending = jobs.filter(job => results.get(job.key)?.status !== 'ok');
+  if (resume) {
+    assert(dataset.suite === 'altair-isolated-pilot-v1' && results.size >= 26, 'Resume requires an existing pilot');
+    assert(pending.every(job => job.model.digest === '14395286dd51'), 'Only unfinished Qwen 3.8 pilot requests can use the resume profile');
+  }
+  const resumeProfile = { options: { num_batch: 32 }, timeoutMs: 900_000 };
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   let failureStreak = 0;
-  for (const job of jobs) {
+  for (const job of pending) {
     const previous = results.get(job.key);
-    if (previous?.status === 'ok' || previous?.attempt >= 2) continue;
+    if (previous?.attempt >= 2) continue;
     const row = { run, version, key: job.key, task: job.task.id, style: job.style, model: job.model,
       attempt: (previous?.attempt ?? 0) + 1, startedAt: new Date().toISOString() };
     const t = performance.now();
@@ -223,7 +231,10 @@ async function main() {
     const watch = setInterval(() => guardMemory(memory), 500);
     try {
       memory.signal.throwIfAborted();
-      Object.assign(row, await complete(base, job, t, memory.signal));
+      const attempt = resume ? { ...job, task: { ...job.task, resumeOptions: resumeProfile.options,
+        resumeTimeoutMs: resumeProfile.timeoutMs } } : job;
+      if (resume) row.resumeProfile = resumeProfile;
+      Object.assign(row, await complete(base, attempt, t, memory.signal));
       row.status = 'ok';
       failureStreak = 0;
     } catch (error) {
