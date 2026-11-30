@@ -1400,12 +1400,22 @@ function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRe
   const privateDir = config.load().privateVaultDir;
   const searchOpts = { branch, includeTor: branch === 'tor' };
   const matchedNotes = vaultOnly ? [] : notes.recall(notes.list(dir), said, { matchedOnly });
+  // a branch reads its own encrypted store (private-vault, decision 2026-11-30); private never sees 18+ and back
+  const vaultBranch = branch === 'nsfw' ? 'nsfw' : (vaultOnly || branch === 'private' || branch === 'tor') ? 'private' : '';
+  const branchVault = () => {
+    try {
+      return notes.searchPrivateVault(privateDir, dir, said, { key: privateVaultKey(privateDir), branch: vaultBranch });
+    } catch (err) {
+      if (vaultOnly) throw err; // the private branch has nothing else to read: say so, as before
+      return [];
+    }
+  };
   const vaultHits = vaultOnly
     ? [
-      ...notes.searchPrivateVault(privateDir, dir, said, { key: privateVaultKey(privateDir) }),
+      ...branchVault(),
       ...notes.searchVault(dir, said, undefined, { branch: branch || 'private' }),
     ]
-    : notes.searchVault(dir, said, undefined, searchOpts);
+    : [...notes.searchVault(dir, said, undefined, searchOpts), ...(vaultBranch ? branchVault() : [])];
   const recentPhone = (!vaultOnly && !branch && includeRecentPhone) ? recentPhoneHistoryPrompt(said, messages) : '';
   const recalled = [
     vaultOnly ? '' : notes.prompt(matchedNotes),
@@ -3604,9 +3614,26 @@ async function applyPhone() {
         const text = String(summary || [said ? `Запрос: ${said}` : '', answer ? `Итог: ${answer}` : ''].filter(Boolean).join('\n')).trim();
         if (!text || hasSecret(text)) return { ok: false, error: 'Нет безопасного содержимого для сохранения.' };
         const today = new Date().toISOString().slice(0, 10);
+        const topic = (said || text).split(/\s+/).slice(0, 5).join(' ');
+        // private / 18+ / Tor: the branch's own encrypted store (private-vault), never plain Obsidian, which cloud
+        // agents read (decision 2026-11-30). Tor findings belong to the private branch.
+        const vaultBranch = cleanBranch === 'nsfw' ? 'nsfw' : (['private', 'tor'].includes(cleanBranch) ? 'private' : '');
+        if (vaultBranch) {
+          const privateDir = config.load().privateVaultDir;
+          try {
+            const file = notes.savePrivateNote(privateDir, notesDir(), topic || 'Заметка ветки', text.slice(0, 1600), {
+              key: privateVaultKey(privateDir),
+              branch: vaultBranch,
+              meta: { source: 'branch_memory', topic, link: `capri://branch/${vaultBranch}/${today}`, quote: (said || text).slice(0, 260) },
+            });
+            return { ok: true, branch: vaultBranch, saved: [file] };
+          } catch (err) {
+            return { ok: false, error: err?.message || 'Приватный Vault недоступен.' };
+          }
+        }
         const saved = notes.indexKnowledgeFacts({
           dir: notesDir(),
-          facts: [{ topic: (said || text).split(/\s+/).slice(0, 5).join(' '), text: text.slice(0, 1600), quote: (said || text).slice(0, 260) }],
+          facts: [{ topic, text: text.slice(0, 1600), quote: (said || text).slice(0, 260) }],
           source: 'branch_memory',
           link: `capri://branch/${cleanBranch}/${today}`,
           branch: cleanBranch,

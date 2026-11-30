@@ -83,7 +83,11 @@ function isCardAllowed(card, { vaultOnly = false, includeTor = false, branch = '
   const wantBranch = normalizeText(branch).trim();
   if (source === 'tor' && !includeTor && wantBranch !== 'tor') return false;
   if (cardBranch && cardBranch !== wantBranch && !vaultOnly) return false;
-  if (vaultOnly) return source === 'vault' || layer === 'vault' || card?.vault === true;
+  if (vaultOnly) {
+    const isVault = source === 'vault' || layer === 'vault' || card?.vault === true;
+    // a vault search stays inside its branch: private never reads 18+ and back (decision 2026-11-30)
+    return isVault && (!wantBranch || (cardBranch || 'private') === wantBranch);
+  }
   if (source === 'vault' || layer === 'vault' || card?.vault === true) {
     return Boolean(wantBranch && cardBranch && cardBranch === wantBranch);
   }

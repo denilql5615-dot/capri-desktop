@@ -355,7 +355,9 @@ function chatCandidate(rows, relative, queryWords, fallbackDate) {
   };
 }
 
-function searchPrivateVault(dir, commonNotesDir, said, { key = null } = {}) {
+// branch: only that branch's cards (an unmarked vault file belongs to the private branch); private never sees 18+
+function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private' } = {}) {
+  const wantBranch = branch === 'nsfw' ? 'nsfw' : 'private';
   const root = privateVaultRoot(dir, commonNotesDir);
   if (key !== null && key !== undefined) assertPrivateKey(key);
   const words = stems(said);
@@ -403,8 +405,8 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null } = {}) {
     try { rows = JSON.parse(decrypted); } catch { throw new Error('Приватный Vault недоступен.'); }
     if (!Array.isArray(rows)) throw new Error('Приватный Vault недоступен.');
     return chatCandidate(rows, relative, words, mtimeDate);
-  }).filter(Boolean);
-  return rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true });
+  }).filter(Boolean).filter((c) => ((c.branch || 'private') === wantBranch));
+  return rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch });
 }
 
 const PRIVATE_CHAT_BYTES = 2 * 1024 * 1024;
@@ -450,8 +452,13 @@ function savePrivateChat(dir, commonNotesDir, chatId, messages, { append = false
   return true;
 }
 
-function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
-  const root = privateVaultRoot(dir, commonNotesDir);
+// branch 'private' | 'nsfw': a branch memory card (decision 2026-11-30) in <vault>/Ветки/<branch>, encrypted,
+// found only from its own branch; meta adds topic / link / quote / source to its header
+function savePrivateNote(dir, commonNotesDir, title, content, { key, branch = '', meta = {} } = {}) {
+  const vaultRootDir = privateVaultRoot(dir, commonNotesDir);
+  const cleanBranch = ['private', 'nsfw'].includes(branch) ? branch : '';
+  const root = cleanBranch ? path.join(vaultRootDir, 'Ветки', cleanBranch) : vaultRootDir;
+  if (cleanBranch) fs.mkdirSync(root, { recursive: true });
   assertPrivateKey(key);
   const cleanTitle = String(title || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   const body = String(content || '').trim();
@@ -468,7 +475,9 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
     `title: ${sanitizeYamlLine(cleanTitle)}`,
     `created: ${sanitizeYamlLine(today)}`,
     `updated: ${sanitizeYamlLine(today)}`,
-    'source: vault',
+    `source: ${sanitizeYamlLine(meta.source || 'vault')}`,
+    ...(cleanBranch ? [`branch: ${cleanBranch}`, 'vault: true', 'status: verified'] : []),
+    ...['topic', 'link', 'quote'].filter((k) => meta[k]).map((k) => `${k}: ${sanitizeYamlLine(String(meta[k]).slice(0, 320))}`),
     '---',
     '',
     body,
@@ -476,7 +485,7 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
   ].join('\n');
   const payload = privateVaultCrypto.encryptBuffer(key, markdown);
   writeAtomic(path.join(root, name), payload);
-  return name;
+  return cleanBranch ? path.join('Ветки', cleanBranch, name) : name;
 }
 
 function vaultPrompt(matches) {
