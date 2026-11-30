@@ -2599,6 +2599,8 @@ class PhoneBridge {
       // private and 18+ keep their own memory (decision 2026-11-30): facts go encrypted into that branch only
       const scope = scopeOf({ localMode: flags.localMode, privateMode: flags.privateMode === true });
       if (scope.branch !== 'general') this.d.indexBranchMemory?.({ branch: scope.branch, said: text, answer: reply });
+    } else if (isolated && brain !== 'error' && process.argv.includes('--dev')) {
+      console.log(`[memory] closed-branch turn not indexed (btw=${isBtw} ephemeral=${flags.ephemeral === true} useVault=${flags.useVault})`);
     }
     const finalLinks = Array.isArray(links) && links.length ? links : extractLinks(reply);
     const out = {

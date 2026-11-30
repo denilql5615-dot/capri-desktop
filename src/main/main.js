@@ -1463,6 +1463,14 @@ function migratePlainBranchCards() {
     for (const name of fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.md'))) {
       const file = path.join(dir, name);
       const raw = fs.readFileSync(file, 'utf8');
+      if (/^comfyui профиль/i.test(name) && comfyBranch(folder)) {
+        const io = comfyIoFor(folder);
+        io.mkdirSync();
+        io.writeFileSync(null, raw);
+        fs.unlinkSync(file);
+        moved += 1;
+        continue;
+      }
       const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
       const head = m ? m[1] : '';
       const body = (m ? m[2] : raw).trim();
@@ -1477,6 +1485,25 @@ function migratePlainBranchCards() {
         branch,
         meta: { source: field('source') || 'branch_memory', topic: title, link: field('link'), quote: field('quote') },
       });
+      fs.unlinkSync(file);
+      moved += 1;
+    }
+  }
+  // a ComfyUI profile an earlier pass of this migration took for a card: back to its own (encrypted) place
+  const key = privateVaultKey(privateDir);
+  for (const branch of ['nsfw', 'private']) {
+    const dir = path.join(privateDir, 'Ветки', branch);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir).filter((n) => /^[0-9a-f]{16}\.md\.enc$/.test(n))) {
+      const file = path.join(dir, name);
+      let text;
+      try { text = privateVaultCrypto.decryptBuffer(key, fs.readFileSync(file)); } catch { continue; }
+      const head = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+      if (!head || !/^title:\s*"?ComfyUI профиль/im.test(head[1])) continue;
+      if (fs.existsSync(comfyProfileFile(branch))) continue;
+      const io = comfyIoFor(branch);
+      io.mkdirSync();
+      io.writeFileSync(null, head[2]);
       fs.unlinkSync(file);
       moved += 1;
     }
@@ -3713,7 +3740,11 @@ async function applyPhone() {
       },
       // private / 18+ turn: the local model pulls facts out, and they go encrypted into that branch's own store
       indexBranchMemory: ({ branch, said, answer }) => {
-        if (!['private', 'nsfw'].includes(branch) || !said || !answer || notes.isSmallTalk(said) || hasSecret(said)) return;
+        const skip = !['private', 'nsfw'].includes(branch) ? 'branch' : (!said || !answer) ? 'empty' : notes.isSmallTalk(said) ? 'small talk' : hasSecret(said) ? 'secret' : '';
+        if (skip) {
+          if (DEV) console.log(`[memory] ${branch} branch: skipped (${skip})`);
+          return;
+        }
         const cfg = config.load();
         // whichever brain is loaded: private and 18+ run on the 26B, a swap would cost more than the extract
         const model = cfg.provider === 'ollama' ? (brains.mainActive() ? brains.main : brains.fast) : null;
@@ -4308,12 +4339,32 @@ async function planPhoto(said, history, signal) {
 // profile for the mode. Ordinary chat goes to her gallery; 18+ and private go to their own folders, never
 // to the shared gallery (encrypting those folders is a separate step).
 const comfyProfileLib = require('./comfy-profile');
+// the ComfyUI taste profile of a closed branch (18+, private) lives encrypted in the private vault, not as plain
+// Obsidian that cloud agents read (decision 2026-11-30); the common profile stays in Obsidian
+function comfyBranch(scope) {
+  const m = String(scope || '').toLowerCase();
+  return m === 'nsfw' || m === 'private' ? m : '';
+}
+function comfyProfileFile(branch) {
+  return path.join(config.load().privateVaultDir, 'Ветки', branch, 'ComfyUI профиль.md.enc');
+}
+function comfyIoFor(scope) {
+  const branch = comfyBranch(scope);
+  if (!branch) return fs;
+  const privateDir = config.load().privateVaultDir;
+  const file = comfyProfileFile(branch);
+  return {
+    readFileSync: () => privateVaultCrypto.decryptBuffer(privateVaultKey(privateDir), fs.readFileSync(file)),
+    writeFileSync: (_f, text) => fs.writeFileSync(file, privateVaultCrypto.encryptBuffer(privateVaultKey(privateDir), String(text))),
+    mkdirSync: () => fs.mkdirSync(path.dirname(file), { recursive: true }),
+  };
+}
 const comfyDrawers = require('./comfy'); // DRAWERS, FRAMES
 // "draw / generate it like this, in this pose" with a picture attached: a reference for ComfyUI, not a question about it
 const DRAW_REF_RE = /нарису|сгенер|генерац|сделай (?:картинк|фото|арт|изображ|рисун)|в (?:этой|такой) поз|по (?:этой|такой) поз|позу как|референс|как на (?:фото|картинк|скетч)|по скетч/i;
 const comfyProfileDeps = {
-  read: (scope) => comfyProfileLib.read(vaultRootDir(), scope),
-  update: (scope, patch) => comfyProfileLib.update(vaultRootDir(), scope, patch),
+  read: (scope) => comfyProfileLib.read(vaultRootDir(), scope, comfyIoFor(scope)),
+  update: (scope, patch) => comfyProfileLib.update(vaultRootDir(), scope, patch, { io: comfyIoFor(scope) }),
 };
 // LoRA training (lora-trainer.js, Danyal 2026-11-26): datasets from his pictures, OneTrainer on this GPU
 const { LoraTrainer } = require('./lora-trainer');
@@ -4461,7 +4512,7 @@ async function harnessComfyDraw(args = {}, { scope = 'chat', images = [], userTe
   const mediaGuard = guardMediaGeneration({ torState, messages: [{ role: 'user', content: said }], tor });
   if (!mediaGuard.ok) return { ok: false, error: mediaGuard.error };
   if (!comfy.installed) return { ok: false, error: 'ComfyUI на этом ПК не найден (нужен Comfy Desktop).' };
-  const p = comfyProfileLib.read(vaultRootDir(), scope);
+  const p = comfyProfileLib.read(vaultRootDir(), scope, comfyIoFor(scope));
   const useProfile = args.use_profile !== false;
   // which model draws: asked > the profile's default > art (comfy.js DRAWERS)
   const drawerKey = comfyDrawers.DRAWERS[args.drawer] ? args.drawer : (comfyDrawers.DRAWERS[p.drawer] ? p.drawer : 'art');
@@ -4663,7 +4714,7 @@ async function harnessComfyInpaint(args = {}, { scope = 'chat', images = [], pro
     }
     if (r.found.trigger && !said.toLowerCase().includes(r.found.trigger)) said = `${r.found.trigger}, ${said}`;
   }
-  const p = comfyProfileLib.read(vaultRootDir(), scope);
+  const p = comfyProfileLib.read(vaultRootDir(), scope, comfyIoFor(scope));
   const drawerKey = comfyDrawers.DRAWERS[args.drawer] ? args.drawer
     : (fromLast && comfyDrawers.DRAWERS[lastPicture.drawer] ? lastPicture.drawer : (comfyDrawers.DRAWERS[p.drawer] ? p.drawer : 'art'));
   const drawer = comfyDrawers.DRAWERS[drawerKey];
