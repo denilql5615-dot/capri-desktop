@@ -1387,6 +1387,45 @@ function proposeMemoryExport(args) {
   getMemoryExport().propose(args).catch(() => {});
 }
 
+// her memory as the tools see it: a private / 18+ chat reads its own encrypted branch (newest cards when the words
+// find nothing, "что мне нравится?"); the private branch also sees the common notes, 18+ only its own
+function searchMemoryFor(q, scope) {
+  const branch = scope?.branch;
+  if (branch !== 'private' && branch !== 'nsfw') return notes.searchVault(notesDir(), q, 4);
+  const privateDir = config.load().privateVaultDir;
+  let own = [];
+  try {
+    own = notes.searchPrivateVault(privateDir, notesDir(), q, { key: privateVaultKey(privateDir), branch, recentIfEmpty: 5 });
+  } catch {}
+  return branch === 'private' ? [...own, ...notes.searchVault(notesDir(), q, 3)] : own;
+}
+
+// "запомни" from the tool loop: private / 18+ encrypted into the branch (a private fact is offered to the judge for the
+// common memory), anything else into the common notes
+function saveMemoryFor({ text = '', title = '' } = {}, scope) {
+  const clean = String(text || '').trim().slice(0, 1600);
+  if (!clean || hasSecret(clean)) return { ok: false, error: 'Нечего сохранить.' };
+  const branch = scope?.branch === 'private' || scope?.branch === 'nsfw' ? scope.branch : 'general';
+  const topic = String(title || clean.split(/\s+/).slice(0, 5).join(' ')).slice(0, 90);
+  const today = new Date().toISOString().slice(0, 10);
+  if (branch === 'general') {
+    const saved = notes.indexKnowledgeFacts({ dir: notesDir(), facts: [{ topic, text: clean }], source: 'chat_save', link: `capri://chat/${today}` });
+    return { ok: saved.length > 0, branch, saved };
+  }
+  const privateDir = config.load().privateVaultDir;
+  try {
+    const file = notes.savePrivateNote(privateDir, notesDir(), topic, clean, {
+      key: privateVaultKey(privateDir),
+      branch,
+      meta: { source: 'chat_save', topic, link: `capri://branch/${branch}/${today}` },
+    });
+    if (branch === 'private') proposeMemoryExport({ branch, file, title: topic, text: clean });
+    return { ok: true, branch, saved: [file] };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Приватный Vault недоступен.' };
+  }
+}
+
 function privateVaultKey(dir) {
   const target = String(dir || '').trim();
   if (!target || !path.isAbsolute(target)) throw new Error('Приватный Vault недоступен.');
@@ -3676,8 +3715,9 @@ async function applyPhone() {
       indexBranchMemory: ({ branch, said, answer }) => {
         if (!['private', 'nsfw'].includes(branch) || !said || !answer || notes.isSmallTalk(said) || hasSecret(said)) return;
         const cfg = config.load();
-        const model = cfg.provider === 'ollama' ? (brains.mainActive() ? null : brains.fast) : null;
-        if (!model || brains.visionRunning || chats.size) return;
+        // whichever brain is loaded: private and 18+ run on the 26B, a swap would cost more than the extract
+        const model = cfg.provider === 'ollama' ? (brains.mainActive() ? brains.main : brains.fast) : null;
+        if (!model || brains.visionRunning) return;
         const privateDir = cfg.privateVaultDir;
         const conv = [{ role: 'user', content: said }, { role: 'assistant', content: answer }];
         void ollama.jsonChat({ model, messages: notes.extractMessages(conv, []), schema: notes.EXTRACT_SCHEMA })
@@ -3875,7 +3915,8 @@ async function applyPhone() {
       terminal: createTerminalTool({ torState }),
       askUser,
       openSite: (url) => launch.site(url),
-      obsidianSearch: (q) => notes.searchVault(notesDir(), q, 4),
+      obsidianSearch: (q, { scope } = {}) => searchMemoryFor(q, scope),
+      memorySave: (fact, { scope } = {}) => saveMemoryFor(fact, scope),
       saveGalleryBuffer: (buf, ext = 'png') => {
         fs.mkdirSync(galleryDir(), { recursive: true });
         const name = photo.galleryName(new Date(), Math.random(), ext);
@@ -6408,6 +6449,7 @@ function registerIpc() {
                 watchVideo: (opts = {}) => harnessWatchVideo(opts),
                 webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
                 obsidianSearch: (q) => notes.searchVault(notesDir(), q, 4),
+                memorySave: (fact) => saveMemoryFor(fact, null),
                 generateImage: (prompt, { signal, progress } = {}) => photoTask(prompt, [], signal, progress),
                 comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
                 comfyInpaint: (args, opts) => harnessComfyInpaint(args, opts),

@@ -1205,3 +1205,29 @@ test('a made-up tool name like obsidian:query runs the real tool; a truly unknow
   assert.equal(queries.length, 1);
   assert.match(String(seen[1].content), /Инструмента "teleport_now" нет\. Есть только эти: .*obsidian_search/);
 });
+
+test('memory_save writes into the chat scope; a promise in chit-chat is not pushed into a tool call', async () => {
+  const saves = [];
+  const harness = new ToolHarness({ memorySave: async (fact, { scope }) => { saves.push([fact.text, scope?.branch]); return { ok: true, branch: scope?.branch }; } });
+  let turn = 0;
+  const res = await harness.runLoop({
+    messages: [{ role: 'user', content: 'запиши что мне нравится синий цвет' }],
+    ctx: { mode: 'nsfw', isolated: true, scope: { branch: 'nsfw', tor: false, ephemeral: false } },
+    async runTurn() {
+      turn += 1;
+      if (turn === 1) return { text: '', toolCalls: [{ function: { name: 'memory_save', arguments: { text: 'Нравится синий цвет.' } } }] };
+      return { text: 'Записала.' };
+    },
+  });
+  assert.deepEqual(saves, [['Нравится синий цвет.', 'nsfw']]);
+  assert.equal(res.text, 'Записала.');
+
+  let calls = 0;
+  const chat = await new ToolHarness({}).runLoop({
+    messages: [{ role: 'user', content: 'да заебался тебе мозги сидеть кодить лмао' }],
+    ctx: { mode: 'chat', isolated: false },
+    async runTurn() { calls += 1; return { text: 'Понимаю, сейчас бы отдохнуть.' }; },
+  });
+  assert.equal(calls, 1);
+  assert.equal(chat.text, 'Понимаю, сейчас бы отдохнуть.');
+});

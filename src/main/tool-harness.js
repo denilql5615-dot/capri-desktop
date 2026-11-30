@@ -119,6 +119,7 @@ function compactFeedToolMessages(messages) {
 // "Сейчас соберу ссылки…" with no tool call is a promise, not an answer: the loop asks to act (twice at most).
 const PROMISE_RE = /(?:^|[\s,.])(?:сейчас|щас|секунд\S*|минутк\S*|подожди|погоди|момент)(?:[\s,.!…]|$)|(?:^|[\s,])(?:соберу|поищу|найду|проверю|посмотрю|гляну|почитаю|прочитаю|открою|загружу|уточню|изучу|поищем|глянем)(?:[\s,.!…]|$)/i;
 const MAX_PROMISE_NUDGES = 2;
+const ASKS_FOR_ACTION_RE = /(?:найди|поищи|загугли|проверь|открой|скачай|глянь|посмотри|прочитай|прочти|нарисуй|сделай|запусти|сравни|узнай|собери|выясни|покажи|пришли|скинь|ссылк|источник|в\s+интернете|в\s+сети|на\s+сайте)/i;
 // A long answer that ENDS by announcing the work (Danyal 2026-11-27: a 700-char plan, then "Запускаю процесс
 // поиска через Camoufox… вернусь с результатами" — and no call): its last lines are a promise too.
 const PROMISE_TAIL_RE = /(?:^|[\s,.(«"])(?:запускаю|начинаю|приступаю|вернусь|отпишусь|прочешу|пойду|иду|захожу|ищу|отправляюсь|сейчас|щас)(?:[\s,.!…»")]|$)/i;
@@ -1191,7 +1192,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'obsidian',
       icon: 'memory',
       label: 'Obsidian Vault',
-      description: 'Search the user personal Obsidian vault notes.',
+      description: 'Search the user memory: in a private or 18+ chat this is that branch\'s own memory (his preferences, saved facts), elsewhere his Obsidian notes.',
       parameters: {
         type: 'object',
         properties: {
@@ -1201,11 +1202,36 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       async execute(args, { progress } = {}) {
         progress?.({ phase: 'search', text: `Obsidian · ищу «${args.query}»` });
-        const hits = await obsidianSearch(args.query);
+        const hits = await obsidianSearch(args.query, { scope: ctx?.scope });
         const text = Array.isArray(hits) && hits.length
           ? hits.slice(0, 5).map((h) => `[${h.title || h.file || 'Заметка'}]\n${h.text || h.excerpt || ''}`).join('\n\n')
           : 'В заметках Obsidian по этому запросу совпадений нет.';
         return { ok: true, activityLabel: `Obsidian · найдено заметок: ${Array.isArray(hits) ? hits.length : 0}`, output: text };
+      },
+    });
+  }
+
+  // "запомни / запиши в память": a real write, into this chat's branch (private / 18+ encrypted, else common notes)
+  if (typeof deps.memorySave === 'function') {
+    items.push({
+      name: 'memory_save',
+      connectorId: 'obsidian',
+      icon: 'memory',
+      label: 'Память',
+      description: 'Save a fact the user asked you to remember (his preference, a rule, a result). It goes into this chat\'s own memory branch. Call it whenever he says запомни / запиши / сохрани в память; never claim you saved without calling it.',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: 'The fact to remember, one or two clear sentences in Russian.' },
+          title: { type: 'string', description: 'A short title, 2-5 words.' },
+        },
+        required: ['text'],
+      },
+      async execute(args) {
+        const res = await deps.memorySave({ text: String(args.text || ''), title: String(args.title || '') }, { scope: ctx?.scope });
+        if (!res?.ok) return { ok: false, output: res?.error || 'Не удалось сохранить.', error: res?.error || 'save failed' };
+        const where = { private: 'ветку привата', nsfw: 'ветку 18+' }[res.branch] || 'общую память';
+        return { ok: true, activityLabel: `Память · записано в ${where}`, output: `Сохранено в ${where}.` };
       },
     });
   }
@@ -2197,7 +2223,9 @@ class ToolHarness {
       }
 
       // A promise ("щас соберу ссылки…") without a call is not an answer: ask her to act now.
-      if (canCallMore && toolCalls.length === 0 && promiseNudges < MAX_PROMISE_NUDGES && isBarePromise(text)) {
+      // only when he asked for something to be done: in chit-chat "сейчас" is just a word (2026-11-30)
+      const askedNow = String(fallbackQuery || [...(messages || [])].reverse().find((m) => m?.role === 'user')?.content || '');
+      if (canCallMore && toolCalls.length === 0 && promiseNudges < MAX_PROMISE_NUDGES && ASKS_FOR_ACTION_RE.test(askedNow) && isBarePromise(text)) {
         promiseNudges += 1;
         onStreamReset?.();
         loopMessages = [

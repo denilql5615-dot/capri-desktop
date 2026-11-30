@@ -356,7 +356,7 @@ function chatCandidate(rows, relative, queryWords, fallbackDate) {
 }
 
 // branch: only that branch's cards (an unmarked vault file belongs to the private branch); private never sees 18+
-function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private' } = {}) {
+function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private', recentIfEmpty = 0 } = {}) {
   const wantBranch = branch === 'nsfw' ? 'nsfw' : 'private';
   const root = privateVaultRoot(dir, commonNotesDir);
   if (key !== null && key !== undefined) assertPrivateKey(key);
@@ -408,7 +408,13 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'p
     if (!Array.isArray(rows)) throw new Error('Приватный Vault недоступен.');
     return chatCandidate(rows, relative, words, mtimeDate);
   }).filter(Boolean).filter((c) => ((c.branch || 'private') === wantBranch));
-  return rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch });
+  const ranked = rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch });
+  if (ranked.length || !recentIfEmpty) return ranked;
+  // a personal question ("что мне нравится?") shares no words with the cards: give the newest cards of the branch
+  return candidates.filter((c) => c.branch === wantBranch)
+    .sort((a, b) => String(b.updated || b.created || '').localeCompare(String(a.updated || a.created || '')))
+    .slice(0, recentIfEmpty)
+    .map((c) => ({ title: c.title, text: c.text || String(c.body || '').slice(0, 600), file: c.file, updated: c.updated || '', created: c.created || '', source: c.source || 'vault', layer: c.layer || '' }));
 }
 
 const PRIVATE_CHAT_BYTES = 2 * 1024 * 1024;

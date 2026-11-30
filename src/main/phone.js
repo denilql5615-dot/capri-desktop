@@ -470,6 +470,7 @@ class PhoneBridge {
         watchVideo: this.d.watchVideo || null,
         webResearch: this.d.webResearch || null,
         obsidianSearch: this.d.obsidianSearch || null,
+        memorySave: this.d.memorySave || null,
         generateImage: this.d.photo ? ((prompt) => this.d.photo(prompt, 'photo', [])) : null,
         comfyDraw: this.d.comfyDraw || null,
         comfyInpaint: this.d.comfyInpaint || null,

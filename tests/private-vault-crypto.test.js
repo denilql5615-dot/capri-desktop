@@ -188,3 +188,19 @@ test('branch memory: private and 18+ cards are encrypted in their own folders an
   // the common notes never see either
   assert.equal(notes.searchVault(common, 'сцена камин зефирка42').length, 0);
 });
+
+test('a personal question with no shared words gets the newest cards of its own branch only', (t) => {
+  const dir = tmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const common = path.join(dir, 'Common');
+  const vault = path.join(dir, 'Private');
+  fs.mkdirSync(common);
+  fs.mkdirSync(vault);
+  const key = pvc.ensurePrivateVaultKey(vault, mockBox());
+  notes.savePrivateNote(vault, common, 'Синий цвет', 'Тёмно-синий цвет заходит больше всего.', { key, branch: 'nsfw' });
+  notes.savePrivateNote(vault, common, 'Ханипот', 'Форум кобальт77 — ловушка.', { key, branch: 'private' });
+  assert.equal(notes.searchPrivateVault(vault, common, 'что мне по фетишам нравится', { key, branch: 'nsfw' }).length, 0);
+  const recent = notes.searchPrivateVault(vault, common, 'что мне по фетишам нравится', { key, branch: 'nsfw', recentIfEmpty: 5 });
+  assert.equal(recent.length, 1);
+  assert.match(recent[0].text, /синий/);
+});
