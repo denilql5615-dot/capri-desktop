@@ -1190,3 +1190,23 @@ test('brain verdict: the reply carries verdictId of the held turn and POST /brai
     bridge.stop();
   }
 });
+
+test('an old private chat with a bad id still gets its answer, private and unsaved, with a note', async () => {
+  const seen = [];
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_m, _s, opts) => { seen.push(opts.scope?.branch); return { text: 'ответ', brain: 'e4b' }; },
+    savePrivateChat: async () => { throw new Error('must not save'); },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const r = await (await fetch(`http://127.0.0.1:${port}/chat`, { method: 'POST', headers: { 'x-capri-token': 'k' }, body: JSON.stringify({ text: 'запомни правило', model: 'e4b', privateChatId: 'old-chat-42' }) })).json();
+    assert.strictEqual(r.reply, 'ответ');
+    assert.strictEqual(r.vaultSaved, false);
+    assert.match(r.vaultError, /старый идентификатор/);
+    assert.deepStrictEqual(seen, ['private']);
+  } finally {
+    bridge.stop();
+  }
+});

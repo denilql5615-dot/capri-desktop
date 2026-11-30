@@ -1959,14 +1959,17 @@ class PhoneBridge {
         if (!flags.text && !images.length) return this.send(res, 400, { error: 'empty' });
         if (!flags.text) flags.text = imagePrompt;
         if (body.privateChatId !== undefined) {
-          if (!flags.privateMode || flags.ephemeral || typeof body.privateChatId !== 'string' || !RESEARCH_ID.test(body.privateChatId)) {
-            return this.send(res, 400, { error: 'Некорректный идентификатор приватного чата.' });
-          }
+          // a message from a private chat is private, whatever mode flag an older chat reopened from the drawer
+          // carries (2026-11-30: such a chat got only "Некорректный идентификатор" and no answer at all)
+          if (flags.ephemeral) return this.send(res, 400, { error: 'Временный чат не сохраняется в приватный Vault.' });
+          flags.privateMode = true;
           if (!this.d.savePrivateChat) return this.send(res, 503, { error: 'Приватный Vault недоступен.' });
-          flags.privateChatId = body.privateChatId;
+          const chatId = typeof body.privateChatId === 'string' ? body.privateChatId.trim().toLowerCase() : '';
+          if (RESEARCH_ID.test(chatId)) flags.privateChatId = chatId;
+          else flags.privateSaveError = 'Этот приватный чат не сохраняется в Vault: у него старый идентификатор. Начни новый приватный чат.';
         }
         if (body.privateUserText !== undefined) {
-          if (!flags.privateChatId || typeof body.privateUserText !== 'string' || body.privateUserText.length > 24000) {
+          if (typeof body.privateUserText !== 'string' || body.privateUserText.length > 24000) {
             return this.send(res, 400, { error: 'Некорректный текст приватного чата.' });
           }
           flags.privateUserText = body.privateUserText.replace(/\u0000/g, '');
@@ -2632,6 +2635,9 @@ class PhoneBridge {
         out.vaultSaved = false;
         out.vaultError = [403, 409, 413].includes(err?.status) ? err.message : 'Приватный Vault недоступен.';
       }
+    } else if (flags.privateSaveError && brain !== 'error') {
+      out.vaultSaved = false;
+      out.vaultError = flags.privateSaveError;
     }
     return out;
   }
