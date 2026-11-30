@@ -6,6 +6,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { performance } = require('node:perf_hooks');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const exec = promisify(execFile);
 const ollama = require('../src/main/ollama');
 
 let models = [
@@ -80,6 +83,27 @@ async function json(base, endpoint, body) {
   return (await send(base, endpoint, body)).json();
 }
 
+async function snapshotHost(base) {
+  const at = new Date().toISOString();
+  const systemQuery = [
+    '$p=Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object Name -eq _Total',
+    '$t=@(Get-Process | Group-Object ProcessName | ForEach-Object {@{name=$_.Name; workingBytes=(($_.Group | Measure-Object WorkingSet64 -Sum).Sum)}} | Sort-Object { $_.workingBytes } -Descending | Select-Object -First 10)',
+    '@{cpuPercent=$p.PercentProcessorTime; processes=$t} | ConvertTo-Json -Depth 4 -Compress',
+  ].join(';');
+  const [system, gpu, resident] = await Promise.allSettled([
+    exec('powershell.exe', ['-NoProfile', '-Command', systemQuery], { windowsHide: true, timeout: 8000 })
+      .then(({ stdout }) => JSON.parse(stdout)),
+    exec('nvidia-smi', ['--query-gpu=memory.free,memory.total', '--format=csv,noheader,nounits'], { windowsHide: true, timeout: 6000 })
+      .then(({ stdout }) => stdout.trim().split(/\r?\n/).map(row => {
+        const [freeMiB, totalMiB] = row.split(',').map(Number);
+        return { freeMiB, totalMiB };
+      })),
+    send(base, '/api/ps', null, 6000).then(res => res.json()).then(({ models: loaded }) =>
+      loaded.map(({ name, size, size_vram, context_length }) => ({ name, size, size_vram, context_length }))),
+  ]);
+  const value = result => result.status === 'fulfilled' ? result.value : { unavailable: String(result.reason.message) };
+  return { at, freeRamBytes: os.freemem(), system: value(system), gpu: value(gpu), ollama: value(resident) };
+}
 async function chat(base, request, remainingMs, started, signal) {
   const response = await send(base, '/api/chat', request, remainingMs, signal);
   if (!request.stream) return { response: await response.json() };
@@ -233,15 +257,29 @@ async function main() {
   const resumeProfile = { options: { num_batch: 32 }, timeoutMs: 900_000 };
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   let failureStreak = 0;
+  let snapshotBlock;
+  let snapshot;
   for (const job of pending) {
     const previous = results.get(job.key);
     if (previous?.attempt >= 2) continue;
     const row = { run, version, key: job.key, task: job.task.id, style: job.style, model: job.model,
       attempt: (previous?.attempt ?? 0) + 1, startedAt: new Date().toISOString() };
+    const block = job.model.digest + '/' + job.task.id[0];
+    if (process.platform === 'win32' && base.port === '11434' && block !== snapshotBlock) {
+      snapshot = await snapshotHost(base);
+      snapshotBlock = block;
+    }
+    if (snapshot) row.hostSnapshot = snapshot;
     const t = performance.now();
     const memory = new AbortController();
-    guardMemory(memory);
-    const watch = setInterval(() => guardMemory(memory), 500);
+    let minimumFreeRamBytes = Infinity;
+    const checkMemory = () => {
+      const available = os.freemem();
+      minimumFreeRamBytes = Math.min(minimumFreeRamBytes, available);
+      guardMemory(memory, () => available);
+    };
+    checkMemory();
+    const watch = setInterval(checkMemory, 500);
     try {
       memory.signal.throwIfAborted();
       const attempt = resume ? { ...job, task: { ...job.task, resumeOptions: resumeProfile.options,
@@ -258,6 +296,7 @@ async function main() {
     } finally {
       clearInterval(watch);
     }
+    row.minimumFreeRamBytes = minimumFreeRamBytes;
     row.elapsedMs = Math.round(performance.now() - t);
     fs.appendFileSync(outputPath, JSON.stringify(row) + '\n', { encoding: 'utf8', flush: true });
     results.set(row.key, row);

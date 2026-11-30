@@ -1,0 +1,17 @@
+{
+  "model": "hf.co/unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS",
+  "digest": "ef5b2bf2917fb30a3b31e0d789c510eedd313b5ec0d6204278063bf0736907e7",
+  "size": 12305117709,
+  "quant": "IQ3_XXS",
+  "architecture": "inkling2_loop",
+  "capabilities": [
+    "tools",
+    "completion",
+    "vision"
+  ],
+  "thinking": null,
+  "context": 16384,
+  "freeRamGiB": 9.79,
+  "freeCommitGiB": 27.76,
+  "overlappingHereticTransfer": true
+}
