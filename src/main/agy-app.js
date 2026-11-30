@@ -54,7 +54,7 @@ function answerAfter(text, mark) {
 }
 
 /** Asks Antigravity in a new conversation: { answer, model }. */
-function ask(prompt, { model = 'Orchestrator (Argon)', preset = 'Request Review', port = DEFAULT_PORT, timeoutMs = 20 * 60 * 1000, connectTo = connect, signal } = {}) {
+function ask(prompt, { model = 'Orchestrator (Argon)', preset = 'Request Review', port = DEFAULT_PORT, timeoutMs = 0, connectTo = connect, signal } = {}) {
   const run = async () => {
     signal?.throwIfAborted();
     const { br, page } = await connectTo(port);
@@ -82,7 +82,7 @@ function ask(prompt, { model = 'Orchestrator (Argon)', preset = 'Request Review'
       const started = Date.now();
       let seenBusy = false;
       let idle = 0;
-      while (Date.now() - started < timeoutMs) {
+      while (!timeoutMs || Date.now() - started < timeoutMs) {
         await pause(3000);
         if (signal?.aborted) {
           await page.evaluate(() => [...document.querySelectorAll('button, [role=button]')]
@@ -94,7 +94,7 @@ function ask(prompt, { model = 'Orchestrator (Argon)', preset = 'Request Review'
         if (seenBusy || Date.now() - started > 15000) idle++;
         if (idle >= 2) break; // twice in a row not busy: done
       }
-      if (Date.now() - started >= timeoutMs) throw new Error('Antigravity не ответил за отведённое время');
+      if (timeoutMs && Date.now() - started >= timeoutMs) throw new Error('Antigravity не ответил за отведённое время');
       const text = await page.evaluate(() => document.body.innerText);
       const answer = answerAfter(text, mark);
       if (!answer) throw new Error('Antigravity закончил, но ответ не прочитался');

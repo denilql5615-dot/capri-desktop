@@ -150,115 +150,172 @@ async function unloadAll() {
   return names;
 }
 
-// Her answer, streamed: onDelta(piece) as it comes, resolves with all of it.
-async function chat({ model, messages, numPredict = 240, keepAlive = '5m', numCtx = null, onUsage = null }, onDelta, signal) {
+const RUNNER_CRASH_RE = /llama-server process has terminated|CUDA error|shared object initialization failed|0xc0000409|\bLoad failed\b/i;
+
+function waitWithSignal(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function withRunnerRetry(model, signal, work, { maxRetries = 2, retryDelayMs = 1200, canRetry = () => true } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await work();
+    } catch (err) {
+      if (signal?.aborted || attempt >= maxRetries || !canRetry() || !RUNNER_CRASH_RE.test(err?.message || '')) {
+        throw err;
+      }
+      await unload(model).catch(() => {});
+      await waitWithSignal(retryDelayMs, signal);
+    }
+  }
+}
+
+// One turn against `/api/chat`, streamed: supports optional native `tools` JSON Schemas and returns `{ text, toolCalls, usage }`.
+async function chatTurn({ model, messages, tools = null, numPredict = 240, keepAlive = '5m', numCtx = null, onUsage = null, retryDelayMs = 1200 }, onDelta = () => {}, signal) {
   // cloud models think before they answer, and that counts in num_predict: kept short, with room for it
   const thinking = canThink(model);
   const thinks = isCloud(model) && thinking;
   const effectiveCtx = ctxFor(model, numCtx);
-  const res = await fetch(`${base()}/api/chat`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true,
-      keep_alive: keepFor(model, keepAlive),
-      // a local thinking model (gemma4, qwen3, qwen3.5) thinks by default and spends all 240 tokens on it: she'd answer "…"
-      ...(thinking && { think: thinks ? 'low' : false }),
-      options: { temperature: 0.85, num_predict: thinks ? 1200 : numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
-    }),
-    signal,
-  });
-  if (!res.ok) throw await failure(res);
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let text = '';
-  let thinkingChars = 0;
-  const consume = (msg) => {
-    if (msg.error) throw new Error(msg.error);
-    thinkingChars += String(msg.message?.thinking || '').length;
-    const piece = msg.message?.content || ''; // a thinking model's reasoning comes apart, and is left out
-    if (piece) {
-      text += piece;
-      onDelta(piece);
-    }
-    if (!msg.done) return false;
-    const hasPrompt = Number.isFinite(msg.prompt_eval_count) && msg.prompt_eval_count >= 0;
-    const hasEval = Number.isFinite(msg.eval_count) && msg.eval_count >= 0;
-    if (hasPrompt || hasEval) {
-      const usage = {
+  let emittedBeforeCrash = false;
+  return withRunnerRetry(model, signal, async () => {
+    emittedBeforeCrash = false;
+    const res = await fetch(`${base()}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
         model,
-        promptTokens: hasPrompt ? Math.trunc(msg.prompt_eval_count) : null,
-        evalTokens: hasEval ? Math.trunc(msg.eval_count) : null,
-        numCtx: effectiveCtx,
-      };
-      lastUsage = usage;
-      try { onUsage?.(usage); } catch {}
-    }
-    if (!text.trim()) console.warn('[capri] empty Ollama answer', model, {
-      thinkingChars, doneReason: msg.done_reason || '', evalCount: msg.eval_count || 0,
+        messages,
+        stream: true,
+        keep_alive: keepFor(model, keepAlive),
+        ...(Array.isArray(tools) && tools.length && { tools }),
+        // a local thinking model (gemma4, qwen3, qwen3.5) thinks by default and spends all 240 tokens on it: she'd answer "…"
+        ...(thinking && { think: thinks ? 'low' : false }),
+        options: { temperature: Array.isArray(tools) && tools.length ? 0.35 : 0.85, num_predict: thinks ? 1200 : numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
+      }),
+      signal,
     });
-    return true;
-  };
-  for await (const chunk of res.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let nl;
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (line && consume(JSON.parse(line))) return text;
+    if (!res.ok) throw await failure(res);
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    let thinkingChars = 0;
+    let usage = null;
+    const toolCalls = [];
+    const consume = (msg) => {
+      if (msg.error) throw new Error(msg.error);
+      thinkingChars += String(msg.message?.thinking || '').length;
+      if (Array.isArray(msg.message?.tool_calls) && msg.message.tool_calls.length) {
+        for (const tc of msg.message.tool_calls) {
+          if (tc && tc.function) toolCalls.push(tc);
+        }
+      }
+      const piece = msg.message?.content || ''; // a thinking model's reasoning comes apart, and is left out
+      if (piece) {
+        emittedBeforeCrash = true;
+        text += piece;
+        onDelta(piece);
+      }
+      if (!msg.done) return false;
+      const hasPrompt = Number.isFinite(msg.prompt_eval_count) && msg.prompt_eval_count >= 0;
+      const hasEval = Number.isFinite(msg.eval_count) && msg.eval_count >= 0;
+      if (hasPrompt || hasEval) {
+        usage = {
+          model,
+          promptTokens: hasPrompt ? Math.trunc(msg.prompt_eval_count) : null,
+          evalTokens: hasEval ? Math.trunc(msg.eval_count) : null,
+          numCtx: effectiveCtx,
+        };
+        lastUsage = usage;
+        try { onUsage?.(usage); } catch {}
+      }
+      if (!text.trim() && toolCalls.length === 0) {
+        console.warn('[capri] empty Ollama answer', model, {
+          thinkingChars, doneReason: msg.done_reason || '', evalCount: msg.eval_count || 0,
+        });
+      }
+      return true;
+    };
+    for await (const chunk of res.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line && consume(JSON.parse(line))) return { text, toolCalls, usage };
+      }
     }
-  }
-  signal?.throwIfAborted();
-  const tail = (buffer + decoder.decode()).trim();
-  if (tail) {
-    let finalFrame;
-    try { finalFrame = JSON.parse(tail); } catch { /* the socket may have closed inside a frame */ }
-    if (finalFrame && consume(finalFrame)) return text;
-  }
-  throw Object.assign(new Error('Ollama прервал ответ до подтверждения завершения.'), { code: 'incomplete' });
+    signal?.throwIfAborted();
+    const tail = (buffer + decoder.decode()).trim();
+    if (tail) {
+      let finalFrame;
+      try { finalFrame = JSON.parse(tail); } catch { /* the socket may have closed inside a frame */ }
+      if (finalFrame && consume(finalFrame)) return { text, toolCalls, usage };
+    }
+    throw Object.assign(new Error('Ollama прервал ответ до подтверждения завершения.'), { code: 'incomplete' });
+  }, { retryDelayMs, canRetry: () => !emittedBeforeCrash });
+}
+
+// Her answer, streamed: onDelta(piece) as it comes, resolves with all of it.
+async function chat(opts, onDelta = () => {}, signal) {
+  const res = await chatTurn(opts, onDelta, signal);
+  return res.text;
 }
 
 // One step of a task (agent.js): her answer as JSON held to `schema`. Not streamed, no thinking aloud
 // (it would eat the turn); a long context, as the snapshots pile up.
-async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict = 400, think, numCtx = null }, signal) {
+async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict = 400, think, numCtx = null, retryDelayMs = 1200 }, signal) {
   const useThink = think !== undefined ? think : (canThink(model) ? false : undefined);
   const effectiveCtx = ctxFor(model, numCtx);
-  const res = await fetch(`${base()}/api/chat`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model, messages, format: schema, stream: false, keep_alive: keepFor(model, '15m'),
-      ...(useThink !== undefined && { think: useThink }),
-      options: { temperature, num_predict: numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
-    }),
-    signal,
-  });
-  if (!res.ok) throw await failure(res);
-  const json = await res.json();
-  if (json.error) throw new Error(json.error);
-  return json.message?.content || '';
+  return withRunnerRetry(model, signal, async () => {
+    const res = await fetch(`${base()}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model, messages, format: schema, stream: false, keep_alive: keepFor(model, '15m'),
+        ...(useThink !== undefined && { think: useThink }),
+        options: { temperature, num_predict: numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
+      }),
+      signal,
+    });
+    if (!res.ok) throw await failure(res);
+    const json = await res.json();
+    if (json.error) throw new Error(json.error);
+    return json.message?.content || '';
+  }, { retryDelayMs });
 }
 
 // A few tokens with how sure the model was of each (her router, router.js): { content, logprobs }.
 // No thinking; her usual context, so she isn't loaded again between chat turns.
-async function pick({ model, messages, numPredict = 8, topLogprobs = 10, numCtx = null }, signal) {
+async function pick({ model, messages, numPredict = 8, topLogprobs = 10, numCtx = null, retryDelayMs = 1200 }, signal) {
   const effectiveCtx = ctxFor(model, numCtx);
-  const res = await fetch(`${base()}/api/chat`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model, messages, stream: false, keep_alive: keepFor(model, '15m'), logprobs: true, top_logprobs: topLogprobs,
-      ...(canThink(model) && { think: false }),
-      options: { temperature: 0, num_predict: numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
-    }),
-    signal,
-  });
-  if (!res.ok) throw await failure(res);
-  const json = await res.json();
-  if (json.error) throw new Error(json.error);
-  return { content: json.message?.content || '', logprobs: json.logprobs || [] };
+  return withRunnerRetry(model, signal, async () => {
+    const res = await fetch(`${base()}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model, messages, stream: false, keep_alive: keepFor(model, '15m'), logprobs: true, top_logprobs: topLogprobs,
+        ...(canThink(model) && { think: false }),
+        options: { temperature: 0, num_predict: numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
+      }),
+      signal,
+    });
+    if (!res.ok) throw await failure(res);
+    const json = await res.json();
+    if (json.error) throw new Error(json.error);
+    return { content: json.message?.content || '', logprobs: json.logprobs || [] };
+  }, { retryDelayMs });
 }
 
 // Whether a model can look at pictures (gemma3 can, llama3.2 can't). Can't tell: yes, try it.
@@ -313,4 +370,4 @@ function screenModel(list = []) {
 const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '').trim();
 const visionPrompt = (text) => String(text || '');
 
-module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, base, models, loadedModels, isCloud, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, chat, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };
+module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, base, models, loadedModels, isCloud, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };

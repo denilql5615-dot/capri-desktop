@@ -31,12 +31,14 @@ function createChatGlue({
   isLocalModel,
   isTorBlocked,
   isChatTainted,
+  onRefuse, // (reason) => void: why startLocal gave no turn (dev log)
   yourWords = defaultYourWords,
 } = {}) {
   const getSalience = () => (typeof salience === 'function' ? salience : require('./amygdala').salience);
   const getTorScreen = () => (typeof contextMentionsTor === 'function' ? contextMentionsTor : require('./shadow-hook').contextMentionsTor);
 
-  function beforeTurn(messages, cfg) {
+  // origin 'pc' | 'phone': a message resolves only a turn held from the same place
+  function beforeTurn(messages, cfg, { origin = 'pc' } = {}) {
     if (cfg?.brainShadow !== true || typeof getHook !== 'function') return;
     try {
       const hook = getHook(false);
@@ -50,28 +52,33 @@ function createChatGlue({
         return;
       }
       hook.resolvePending(messages, {
+        origin,
         get said() { return yourWords(messages); },
         tor,
         rp: cfg.rp === true,
-        judge: cfg.brainVerdictJudge === 'shadow' ? 'shadow' : 'off',
+        judge: ['shadow', 'active'].includes(cfg.brainVerdictJudge) ? cfg.brainVerdictJudge : 'off',
         deferJudge: true,
       });
     } catch {}
   }
 
   function startLocal(route, messages, cfg, signal, opts) {
-    if (cfg?.brainShadow !== true || typeof getHook !== 'function') return null;
+    const refuse = (reason) => {
+      try { onRefuse?.(reason); } catch {}
+      return null;
+    };
+    if (cfg?.brainShadow !== true || typeof getHook !== 'function') return refuse('off');
     try {
-      if (cfg.rp === true || signal?.aborted) return null;
-      if (routeClass(route) !== 'ordinary') return null;
-      if ((typeof isTorBlocked === 'function' && isTorBlocked())
-          || (typeof isChatTainted === 'function' && isChatTainted())
-          || getHook(false)?.isTorBlocked?.()) return null;
-      if (typeof isLocalModel === 'function' && !isLocalModel(cfg)) return null;
-      if (!tor || typeof tor.wantsTor !== 'function' || typeof tor.onionLink !== 'function') return null;
-      if (getTorScreen()(messages, tor)) return null;
+      if (cfg.rp === true || signal?.aborted) return refuse(cfg.rp === true ? 'rp' : 'aborted');
+      if (routeClass(route) !== 'ordinary') return refuse('route');
+      if (typeof isTorBlocked === 'function' && isTorBlocked()) return refuse('tor cooldown');
+      if (typeof isChatTainted === 'function' && isChatTainted()) return refuse('chat tainted by tor');
+      if (getHook(false)?.isTorBlocked?.()) return refuse('hook tor quarantine');
+      if (typeof isLocalModel === 'function' && !isLocalModel(cfg)) return refuse('not a local model');
+      if (!tor || typeof tor.wantsTor !== 'function' || typeof tor.onionLink !== 'function') return refuse('no tor predicates');
+      if (getTorScreen()(messages, tor)) return refuse('tor words in context');
       const hook = getHook(true);
-      if (!hook) return null;
+      if (!hook) return refuse('no hook');
       const features = getSalience()(yourWords(messages));
       return hook.start(route, {
         signal,
@@ -80,8 +87,8 @@ function createChatGlue({
         features,
         ...(opts?.meta && { meta: opts.meta }),
       });
-    } catch {
-      return null;
+    } catch (err) {
+      return refuse(`error: ${err?.message || err}`);
     }
   }
 
@@ -122,7 +129,7 @@ function createChatGlue({
   }
 
   function onNonLocalTurn(_route, opts) {
-    dropPending(opts);
+    dropPending({ ...opts, keepDeferred: true });
     return null;
   }
 

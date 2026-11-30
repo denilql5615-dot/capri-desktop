@@ -42,6 +42,9 @@ test('CONTEXT_LIMITS exposes exact verified limits for local and cloud models', 
   assert.equal(CONTEXT_LIMITS['claude-haiku-5-5'], 1000000);
 
   // Antigravity & Gemini Web
+  assert.equal(CONTEXT_LIMITS['gemini-4-carbon-low'], 1048576);
+  assert.equal(CONTEXT_LIMITS['gemini-4-carbon-medium'], 1048576);
+  assert.equal(CONTEXT_LIMITS['gemini-4-carbon-high'], 1048576);
   assert.equal(CONTEXT_LIMITS['gemini-4-neon-high'], 1048576);
   assert.equal(CONTEXT_LIMITS['gemini-4-argon-high'], 1048576);
   assert.equal(CONTEXT_LIMITS['gemini-4-hydrogen-xhigh'], 1048576);
@@ -167,4 +170,20 @@ test('buildContextStats clamps freeTokens at 0 and percent at 100 when usage exc
   assert.equal(stats.breakdown.free, 0);
   assert.equal(stats.breakdown.messages, 19000);
   assert.equal(stats.percent, 100);
+});
+
+test('agent CLI usage splits into start of the answer and work, not into Capri texts', () => {
+  const st = buildContextStats({ model: 'claude-opus-5-5', provider: 'claude', skillsText: 'x'.repeat(40000), messages: [{ role: 'user', content: 'hi' }],
+    actualPromptTokens: 150000, actualEvalTokens: 2000, actualBaseTokens: 92000 });
+  assert.strictEqual(st.split, 'cloud');
+  assert.strictEqual(st.source, 'actual');
+  assert.strictEqual(st.breakdown.systemPrompt, 92000);
+  assert.strictEqual(st.breakdown.messages, 60000);
+  assert.strictEqual(st.breakdown.skills, 0);
+  const codex = buildContextStats({ model: 'gpt-6.2-sol', provider: 'codex', actualPromptTokens: 20000, actualEvalTokens: 20, actualEstimated: true });
+  assert.strictEqual(codex.source, 'estimated');
+  assert.strictEqual(codex.breakdown.messages, 20020);
+  const api = buildContextStats({ model: 'claude-opus-5-5', provider: 'anthropic', skillsText: 'x'.repeat(400), actualPromptTokens: 1000, actualEvalTokens: 0 });
+  assert.strictEqual(api.split, undefined);
+  assert.ok(api.breakdown.skills > 0);
 });

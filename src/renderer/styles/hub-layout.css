@@ -282,6 +282,17 @@ body:has(> .hud) {
   letter-spacing: 0;
   text-transform: none;
 }
+.chats__sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hud .chats__sources .panel__action {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+}
 .hud .hud__count, .agents__count {
   padding: 2px 8px;
   border-radius: var(--gem-radius-pill, 999px);
@@ -714,6 +725,10 @@ body:has(> .hud) {
 .agents__quota-edit[open] { flex-basis: 100%; }
 .agents__quota-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; }
 .hud .agents__quota-form input { width: 76px; min-height: 28px; padding: 0 8px; border-radius: var(--gem-radius-sm, 8px); }
+.agents__claude-auth summary { cursor: pointer; }
+.agents__claude-auth[open] { flex-basis: 100%; }
+.agents__claude-auth-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; }
+.hud .agents__claude-auth-form input { width: 170px; min-height: 28px; padding: 0 8px; border-radius: var(--gem-radius-sm, 8px); }
 .agents__artifact {
   display: flex;
   flex-wrap: wrap;
@@ -846,6 +861,12 @@ body:has(> .hud) {
   color: var(--hub-text);
   font-size: 13px;
   text-align: center;
+}
+.hud .gallery__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
 }
 
 .hud .settings__note { margin: 0 0 16px; font-size: 14px; color: var(--hub-muted); }

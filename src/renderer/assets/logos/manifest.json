@@ -1,0 +1,480 @@
+{
+  "docker": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/docker.svg",
+    "blob": "b6492c5eac4b7e2520712690c2a71debf6810718",
+    "license": "CC0-1.0",
+    "fill": "#2496ED"
+  },
+  "obsidian": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/obsidian.svg",
+    "blob": "fc35287f3ab72413672fb9c2e96d737f75540d90",
+    "license": "CC0-1.0",
+    "fill": "#A779F2"
+  },
+  "penpot": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/penpot.svg",
+    "blob": "a976fb049ab30ba88218c644ac58fece859ae954",
+    "license": "CC0-1.0",
+    "fill": "#F2F5F5"
+  },
+  "freshrss": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/freshrss.svg",
+    "blob": "9108a43255d22dc5497a8cca11625e3465bbea9c",
+    "license": "CC0-1.0",
+    "fill": "#0878C4"
+  },
+  "searxng": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/searxng.svg",
+    "blob": "ab3548deb73a709d40d47743945c0fb666a5a1c4",
+    "license": "CC0-1.0",
+    "fill": "#6C85FF"
+  },
+  "torbrowser": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/torbrowser.svg",
+    "blob": "1e4e810d650781c913f7e0d5454cdce531bd5e94",
+    "license": "CC0-1.0",
+    "fill": "#AB78C3"
+  },
+  "protonmail": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/protonmail.svg",
+    "blob": "0f5725f886128098ac18d775986025749be0eefb",
+    "license": "CC0-1.0",
+    "fill": "#8D71FF"
+  },
+  "protoncalendar": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/protoncalendar.svg",
+    "blob": "e43651e4957aff87ae2105fc0cfa22a2a86477e6",
+    "license": "CC0-1.0",
+    "fill": "#8D71FF"
+  },
+  "kiwix": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/kiwix.svg",
+    "blob": "327dde886bcda7eb90ea0faf3bf899e35a50f3ec",
+    "license": "CC0-1.0",
+    "fill": "#F2F5F5"
+  },
+  "freetube": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/freetube.svg",
+    "blob": "865962f94505ffe40e37afb1fb354293f1f0f858",
+    "license": "CC0-1.0",
+    "fill": "#EC453E"
+  },
+  "youtube": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/youtube.svg",
+    "blob": "0492366a2be42c6f0372a64b8c6f4f6b2cb660f7",
+    "license": "CC0-1.0",
+    "fill": "#FF0033"
+  },
+  "googledrive": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googledrive.svg",
+    "blob": "9f44a507575153da2758a1c9b36f4c42a53fe22a",
+    "license": "CC0-1.0",
+    "fill": "#34A853"
+  },
+  "googlecalendar": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googlecalendar.svg",
+    "blob": "6049d100d7b292a07021bad26ef20b0f53cef1c7",
+    "license": "CC0-1.0",
+    "fill": "#4285F4"
+  },
+  "googledocs": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googledocs.svg",
+    "blob": "8354c6fa2e5404eb5fe820fd667f58ca5f8751cf",
+    "license": "CC0-1.0",
+    "fill": "#4285F4"
+  },
+  "googlesheets": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googlesheets.svg",
+    "blob": "c16ae49c6979ae8e31f1ee01b6db32633210da7d",
+    "license": "CC0-1.0",
+    "fill": "#34A853"
+  },
+  "googleslides": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googleslides.svg",
+    "blob": "576e23f726e6ca997a65df8a2f9dddb7fd335e2a",
+    "license": "CC0-1.0",
+    "fill": "#FBBC04"
+  },
+  "gmail": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/gmail.svg",
+    "blob": "9ee779ada6753eab5e833350d167bff6747c9ae3",
+    "license": "CC0-1.0",
+    "fill": "#EA4335"
+  },
+  "googlegemini": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/googlegemini.svg",
+    "blob": "765adb0887e684492b7721b2d62635c11e99f7fd",
+    "license": "CC0-1.0",
+    "fill": "#6098FF"
+  },
+  "github": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/github.svg",
+    "blob": "538ec5bf2a9a5724899daf728577cd0b8beaae90",
+    "license": "CC0-1.0",
+    "fill": "#F0F6FC"
+  },
+  "pubmed": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/pubmed.svg",
+    "blob": "54c1295a018d9b2cedc7cd48766cec3eaddd2d2e",
+    "license": "CC0-1.0",
+    "fill": "#77A7E2"
+  },
+  "arxiv": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/arxiv.svg",
+    "blob": "300d3c646fa4c2f4741a140af8f0a2bdec964043",
+    "license": "CC0-1.0",
+    "fill": "#E05D60"
+  },
+  "telegram": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/telegram.svg",
+    "blob": "c46b0ed7098557205510d115000c08cb83af9106",
+    "license": "CC0-1.0",
+    "fill": "#26A5E4"
+  },
+  "libreoffice": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/libreoffice.svg",
+    "blob": "abeee5c7d63d3a2ac5ef8562bf228a1f2e5fd45b",
+    "license": "CC0-1.0",
+    "fill": "#43B02A"
+  },
+  "linuxmint": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/linuxmint.svg",
+    "blob": "af08bf34be5a748f9e0863137d0041f596d418fe",
+    "license": "CC0-1.0",
+    "fill": "#86BE43"
+  },
+  "uptimekuma": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/uptimekuma.svg",
+    "blob": "09bea23cf901c8da135cb595a645cb12cbbffbd9",
+    "license": "CC0-1.0",
+    "fill": "#5CDD8B"
+  },
+  "calibreweb": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/calibreweb.svg",
+    "blob": "b42ddbd95637522a3e55040b1d8326093c58ab64",
+    "license": "CC0-1.0",
+    "fill": "#69ABFF"
+  },
+  "pandas": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/pandas.svg",
+    "blob": "1b55566f36fd4b45f558f9f960979755439a2a19",
+    "license": "CC0-1.0",
+    "fill": "#A68CFF"
+  },
+  "ffmpeg": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/ffmpeg.svg",
+    "blob": "4991d79a7a3e7eb0726b5dc1533ad387c3f3097b",
+    "license": "CC0-1.0",
+    "fill": "#50B54A"
+  },
+  "inkscape": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/inkscape.svg",
+    "blob": "94b9760cf110257acd2fcfd1e6639465db21807e",
+    "license": "CC0-1.0",
+    "fill": "#F2F5F5"
+  },
+  "android": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/android.svg",
+    "blob": "3f44ef6ba0775453f6f8b4d7199e37cefee6c12e",
+    "license": "CC0-1.0",
+    "fill": "#3DDC84"
+  },
+  "organicmaps": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/organicmaps.svg",
+    "blob": "9a5cc6c294ad4ba0948b1db206ee478aeceb3c36",
+    "license": "CC0-1.0",
+    "fill": "#3CB371"
+  },
+  "homeassistant": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/homeassistant.svg",
+    "blob": "ec801230244094e8e3fd156d95c0eee87740e55d",
+    "license": "CC0-1.0",
+    "fill": "#18BCF2"
+  },
+  "blender": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/blender.svg",
+    "blob": "511377f4528f0cfc9a4ca0b71b3dfa511a5b3408",
+    "license": "CC0-1.0",
+    "fill": "#EA7600"
+  },
+  "firefox": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/firefox.svg",
+    "blob": "e7c9fff23c47fdb75f6fed43a8bcbc2ee5be02e1",
+    "license": "CC0-1.0",
+    "fill": "#FF7139"
+  },
+  "google": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/google.svg",
+    "blob": "2eaf9155437a3eceb2d445416bb7654a4b1ccaaf",
+    "license": "CC0-1.0",
+    "fill": "#4285F4"
+  },
+  "huggingface": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/12.4.0/icons/huggingface.svg",
+    "blob": "4d1631239826dacdc7409940177150ae39f65e12",
+    "license": "CC0-1.0",
+    "fill": "#FFD21E"
+  },
+  "powershell": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/12.4.0/icons/powershell.svg",
+    "blob": "d3fc1d24cff4161904f5a061bbc94cd505bfad14",
+    "license": "CC0-1.0",
+    "fill": "#55A6ED"
+  },
+  "openai": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/12.4.0/icons/openai.svg",
+    "blob": "ebbdab0ecf9c844b8c20d25e9115c06f9332d3c2",
+    "license": "CC0-1.0",
+    "fill": "#F2F5F5"
+  },
+  "notebooklm": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/notebooklm.svg",
+    "blob": "cb6780f78fbcf7e697d5fbb6c3dcf21f17e78887",
+    "license": "CC0-1.0",
+    "fill": "#AE9EFF"
+  },
+  "qdrant": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/qdrant.svg",
+    "blob": "310f09364d23011ed3fb27a9a2d2c484ab02e3b1",
+    "license": "CC0-1.0",
+    "fill": "#CF2250"
+  },
+  "postiz": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/postiz.svg",
+    "blob": "e1f2a9539266e8c3ff157e22ffa1de50dcc49f6e",
+    "license": "CC0-1.0",
+    "fill": "#F0F6FC"
+  },
+  "git": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/develop/icons/git.svg",
+    "blob": "06fb4e0d9884ae6891e506395fbed2f1bbd07c9c",
+    "license": "CC0-1.0",
+    "fill": "#F05032"
+  },
+  "opennotebook": {
+    "source": "https://github.com/lfnovo/open-notebook/blob/HEAD/frontend/src/app/favicon.ico",
+    "blob": "718d6fea4835ec2d246af9800eddb7ffb276240c",
+    "license": "MIT",
+    "licenseSource": "https://github.com/lfnovo/open-notebook/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "openalex": {
+    "source": "https://github.com/ourresearch/openalex-gui/blob/HEAD/public/favicon.ico",
+    "blob": "3d09d6d865aad75bd8027b419ad3132dbf40e572",
+    "license": "MIT",
+    "licenseSource": "https://github.com/ourresearch/openalex-gui/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "termux": {
+    "source": "https://github.com/termux/termux-app/blob/HEAD/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+    "blob": "e3ce8bcf07de165b0dab766c0c3af84b1499028d",
+    "license": "GPL-3.0-only",
+    "licenseSource": "https://github.com/termux/termux-app/blob/HEAD/LICENSE.md",
+    "format": "raster"
+  },
+  "shizuku": {
+    "source": "https://github.com/RikkaApps/Shizuku/blob/HEAD/manager/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+    "blob": "fafcfe1d4884b4a5ad857f4ecfcacbb6c7552c5d",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/RikkaApps/Shizuku/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "twine": {
+    "source": "https://github.com/msasikanth/twine/blob/HEAD/fastlane/metadata/android/en-US/images/icon.png",
+    "blob": "4a101f7e091081d5cb2d6b2be8df403048e35d15",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/msasikanth/twine/blob/HEAD/LICENSE.txt",
+    "format": "raster"
+  },
+  "loophabits": {
+    "source": "https://github.com/iSoron/uhabits/blob/HEAD/uhabits-android/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+    "blob": "fb8807ad2d6d8fb49bb8cfd67ee6ed726da65dcb",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/iSoron/uhabits/blob/HEAD/LICENSE.txt",
+    "format": "raster"
+  },
+  "stirlingpdf": {
+    "source": "https://github.com/Stirling-Tools/Stirling-PDF/blob/HEAD/app/core/src/main/resources/static/favicon.ico",
+    "blob": "2351219afab5ae5d339cd4e6d54bb6e6226229b1",
+    "license": "MIT",
+    "licenseSource": "https://github.com/Stirling-Tools/Stirling-PDF/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "upscayl": {
+    "source": "https://github.com/upscayl/upscayl/blob/HEAD/build/icon.png",
+    "blob": "ae9f3335b990605f8b7da0b2c094bd6d7d641a43",
+    "license": "AGPL-3.0",
+    "licenseSource": "https://github.com/upscayl/upscayl/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "homebox": {
+    "source": "https://github.com/sysadminsmedia/homebox/blob/HEAD/frontend/public/favicon.svg",
+    "blob": "08670bbb92faa9093d86da5b4d0a2c961d6cfc90",
+    "license": "AGPL-3.0",
+    "licenseSource": "https://github.com/sysadminsmedia/homebox/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "fossify": {
+    "source": "https://github.com/FossifyOrg/Phone/blob/HEAD/app/src/main/res/drawable/ic_launcher_foreground.xml",
+    "blob": "337b13c7ce598b31542d21c68641e756a5773bd4",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/FossifyOrg/Phone/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "onetrainer": {
+    "source": "https://github.com/Nerogar/OneTrainer/blob/HEAD/resources/icons/icon.ico",
+    "license": "AGPL-3.0",
+    "licenseSource": "https://github.com/Nerogar/OneTrainer/blob/HEAD/LICENSE.txt",
+    "format": "raster"
+  },
+  "comfyui": {
+    "source": "https://github.com/Comfy-Org/ComfyUI_frontend/blob/HEAD/public/assets/favicon.ico",
+    "blob": "e92fcd27fd1180f570b95cc28dd2138efc944dab",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/Comfy-Org/ComfyUI_frontend/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "camoufox": {
+    "source": "https://github.com/daijro/camoufox/blob/HEAD/browser/additions/browser/branding/camoufox/default128.png",
+    "blob": "703bf0154308f1e2b66ce20e138173e87eab4a49",
+    "license": "MPL-2.0",
+    "licenseSource": "https://github.com/daijro/camoufox/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "presenton": {
+    "source": "https://github.com/presenton/presenton/blob/HEAD/readme_assets/images/logo.png",
+    "blob": "e50ca4976ac03f701d7fa433b284fcaf04a52b68",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/presenton/presenton/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "nomad": {
+    "source": "https://github.com/Crosstalk-Solutions/project-nomad/blob/HEAD/admin/public/nomad-primary.svg",
+    "blob": "857413a583d17880d8f49bc0cde67698601d991e",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/Crosstalk-Solutions/project-nomad/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "powersync": {
+    "source": "https://github.com/powersync-ja/powersync-js/blob/HEAD/tools/diagnostics-ui/src/components/ui/Logo.vue",
+    "blob": "4835e3e2e0b54e47dfb9fe26fea3ba56f503a406",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/powersync-ja/powersync-js/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "wger": {
+    "source": "https://github.com/wger-project/wger/blob/HEAD/wger/core/static/images/logos/logo.png",
+    "blob": "f33bc103d499d82c1c27c63bd1e4ef9bec8f3e38",
+    "license": "AGPL-3.0-or-later",
+    "licenseSource": "https://wger.readthedocs.io/",
+    "format": "raster"
+  },
+  "amnezia": {
+    "source": "https://github.com/amnezia-vpn/amnezia-client/blob/HEAD/client/images/AmneziaVPN_Full_logo.svg",
+    "blob": "1fb2b0af7c44108f489f3729dd9e62159d212d92",
+    "license": "CC-BY-SA-4.0",
+    "licenseSource": "https://github.com/amnezia-vpn/amnezia-client/blob/HEAD/client/images/AmneziaVPN_Full_logo.svg.license",
+    "format": "raster"
+  },
+  "meshtastic": {
+    "source": "https://github.com/meshtastic/meshtastic/blob/HEAD/static/img/logo.svg",
+    "blob": "4a0a9b59ea1fe4c3160d98a73e4fe1ac11657582",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/meshtastic/meshtastic/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "libretranslate": {
+    "source": "https://github.com/LibreTranslate/LibreTranslate/blob/HEAD/libretranslate/static/icon.svg",
+    "license": "AGPL-3.0",
+    "licenseSource": "https://github.com/LibreTranslate/LibreTranslate/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "filebrowser": {
+    "source": "https://github.com/filebrowser/filebrowser/blob/HEAD/frontend/public/img/logo.svg",
+    "blob": "dac88ae274e46b6a8ec439ae2c68f8bd4f6ca92d",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/filebrowser/filebrowser/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "cyberchef": {
+    "source": "https://github.com/gchq/CyberChef/blob/HEAD/src/web/static/images/logo/cyberchef.svg",
+    "blob": "ff817f20084dd68e603860ce6d7e693fb14580a2",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/gchq/CyberChef/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "ittools": {
+    "source": "https://github.com/CorentinTh/it-tools/blob/HEAD/public/android-chrome-192x192.png",
+    "blob": "d104fd1b8305b4304de4d69c32ffe3ddb7fa7c55",
+    "license": "GPL-3.0",
+    "licenseSource": "https://github.com/CorentinTh/it-tools/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "dozzle": {
+    "source": "https://github.com/amir20/dozzle/blob/HEAD/assets/logo.svg",
+    "blob": "6cf10793e540ba5a306c91b190dec9ce0e1bb8a8",
+    "license": "MIT",
+    "licenseSource": "https://github.com/amir20/dozzle/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "kolibri": {
+    "source": "https://github.com/learningequality/kolibri/blob/HEAD/platforms/android/app/src/main/res/drawable/kolibri_logo.xml",
+    "license": "MIT",
+    "licenseSource": "https://github.com/learningequality/kolibri/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "context7": {
+    "source": "https://github.com/upstash/context7/blob/HEAD/docs/public/favicon.ico",
+    "license": "MIT",
+    "licenseSource": "https://github.com/upstash/context7/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "kensaku": {
+    "source": "https://github.com/yjid/kensaku/releases/tag/v1.0.17",
+    "license": "MIT",
+    "licenseSource": "https://github.com/yjid/kensaku/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "agentdesktop": {
+    "source": "https://github.com/vercel-labs/agent-desktop/blob/HEAD/apps/docs/public/desktop/favicon.ico",
+    "blob": "718d6fea4835ec2d246af9800eddb7ffb276240c",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/vercel-labs/agent-desktop/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "ahmia": {
+    "source": "https://github.com/ahmia/ahmia-site/blob/HEAD/ahmia/static/images/favicon.ico",
+    "blob": "f340bfbf31dab0018f05188461218282ea6f0cd1",
+    "license": "BSD-3-Clause",
+    "licenseSource": "https://github.com/ahmia/ahmia-site/blob/HEAD/LICENSE",
+    "format": "raster"
+  },
+  "aperisolve": {
+    "source": "https://github.com/Zeecka/AperiSolve/blob/HEAD/aperisolve/static/img/logo.svg",
+    "blob": "b7e56892ce89c0b06c9a54d912294d0102d8d4fd",
+    "license": "MIT",
+    "licenseSource": "https://github.com/Zeecka/AperiSolve/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "findmydevice": {
+    "source": "https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/app/src/main/res/drawable/fmd_logo.xml",
+    "blob": "cbc78ecaf0bdedbc1cca956ace6fc18bfa5f4671",
+    "license": "GPL-3.0-only",
+    "licenseSource": "https://gitlab.com/fmd-foss/fmd-android/-/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "healthconnect": {
+    "source": "https://github.com/android/health-samples/blob/HEAD/health-connect/HealthConnectSample/app/src/main/res/drawable/ic_health_connect_logo.xml",
+    "blob": "1f49d9a9450f2bc5375d5ca35a860f7fd87366a5",
+    "license": "Apache-2.0",
+    "licenseSource": "https://github.com/android/health-samples/blob/HEAD/LICENSE",
+    "format": "vector"
+  },
+  "ytdlp": {
+    "source": "https://github.com/yt-dlp/yt-dlp/blob/HEAD/devscripts/logo.ico",
+    "blob": "5503a435013bf83565852b5ac908b7566a2b9502",
+    "license": "Unlicense",
+    "licenseSource": "https://github.com/yt-dlp/yt-dlp/blob/HEAD/LICENSE",
+    "format": "raster"
+  }
+}

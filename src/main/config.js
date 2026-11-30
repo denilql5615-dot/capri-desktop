@@ -19,16 +19,16 @@ const DEFAULTS = {
   chatModel: 'auto', // 'auto': her two brains (brains.js), the fast E4B and the main 26B; else one model by name
   rp: false,         // roleplay mode: an explicit-style prompt added to her own chat (brains.js), never to work or emergencies
   brainShadow: false, // passive brain shadow observer for local chat only; off by default
-  brainVerdictJudge: 'off', // 'off' | 'shadow' (shadow E4B verdict classifier; off by default)
+  brainVerdictJudge: 'off', // 'off' | 'shadow' (E4B verdict only counted) | 'active' (E4B PLUS/MINUS verifies the held turn)
   brainInfluence: 'off', // 'off' | 'reassessment' | 'ab' (Stage 6 channel influence; off by default)
   brainInfluenceAbStart: '2026-11-18', // first experiment day (group B, UTC+5) when brainInfluence is 'ab'
   routerJournal: 'off', // 'off' | 'on' (Stage 7a router decision & outcome journal; off by default)
   memoryRootLookup: 'off', // 'off' | 'on' (approved offline NOMAD root lookup in normal chat; off by default)
-  searxUrl: 'http://192.168.0.108:8888', // her web search (web.js): our SearXNG on the home server, out through Proton on the PC
+  searxUrl: 'http://192.168.0.107:8888', // her web search (web.js): our SearXNG on the home server, out through Proton on the PC
   capriBrowser: 'auto', // her browser (browser.js): 'auto' = your Windows default, or a name (LibreWolf, Brave…), or a path to an exe
   capriBrowserProfile: '', // a profile folder of yours for her (e.g. Camoufox MAIN); '' = her own profile per browser
   capriBrowserProfileName: '', // its name, for the tray
-  capriBrowserPort: 9339, // the control port she attaches to on 127.0.0.1 when that profile's browser runs
+  capriBrowserPort: 19339, // the control port she attaches to on 127.0.0.1 when that profile's browser runs
   // her Tor node (tor.js): asked "через тор" — tor.exe here, her own Camoufox profile TOR, its own window
   tor: true,
   torExe: 'D:\\Capri\\tools\\tor\\tor\\tor.exe',
@@ -40,6 +40,7 @@ const DEFAULTS = {
   torIsolator: 'off', // 'off' | 'on' (Docker Tor isolator v0; off by default)
   torSafe: 'off', // 'off' | 'on' (encrypted age safe for Tor isolator findings; off by default)
   torSafeDir: 'D:\\Capri\\tor-safe', // encrypted Tor safe directory (must stay off C: due to VSS)
+  showNsfw: false,   // optional visibility of 18+ modes, galleries and histories in UI
   webMode: 'search', // 'search' = SearXNG + plain reading, browser for the rest; 'browser' = everything through the browser
   provider: 'ollama', // who answers her chat: a key of llm.js PROVIDERS
   apiKeys: {},       // { openai: 'sk-...' }, else the provider's env variable
@@ -50,7 +51,7 @@ const DEFAULTS = {
   persona: '',       // how you want her, in your words (her chat)
   myLines: [],       // lines of yours she says now and then, with hers
   memories: [],      // things you asked her to remember (her chat)
-  claudeMode: 'default', // Claude Code's permission mode in her chat: 'default' only reads, 'acceptEdits' edits without asking
+  claudeMode: 'bypassPermissions', // Claude Code's permission mode in her chat: 'bypassPermissions' runs anything, 'acceptEdits' edits without asking, 'default' only reads
   claude: true,      // she watches Claude Code (off: she just keeps you company, no word of it)
   agyTurbo: true,    // Turbo mode: ignore hook permission_prompt alerts, react only to thinking/work and final Stop answer
   rest: 'corner',    // where she rests when nothing's going on: 'corner', or 'taskbar' (sitting on it)

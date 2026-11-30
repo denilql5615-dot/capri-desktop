@@ -163,3 +163,44 @@ test('pim-headers.ps1 DPAPI -Protect and -Unprotect round-trips private vault ke
   });
   assert.deepEqual(reopened, key);
 });
+
+test('branch memory: private and 18+ cards are encrypted in their own folders and never cross over', (t) => {
+  const dir = tmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const common = path.join(dir, 'Common');
+  const vault = path.join(dir, 'Private');
+  fs.mkdirSync(common);
+  fs.mkdirSync(vault);
+  const key = pvc.ensurePrivateVaultKey(vault, mockBox());
+
+  const nsfwFile = notes.savePrivateNote(vault, common, 'Сцена у камина', 'Понравилась сцена у камина зефирка42, продолжить её.', { key, branch: 'nsfw', meta: { topic: 'сцена камин' } });
+  const privFile = notes.savePrivateNote(vault, common, 'Ханипот форума', 'Форум кобальт77 — ловушка, туда не заходить.', { key, branch: 'private' });
+  assert.equal(path.dirname(nsfwFile), path.join('Ветки', 'nsfw'));
+  assert.equal(path.dirname(privFile), path.join('Ветки', 'private'));
+  // encrypted on disk
+  assert.equal(fs.readFileSync(path.join(vault, nsfwFile)).toString('utf8').includes('зефирка42'), false);
+
+  const fromNsfw = notes.searchPrivateVault(vault, common, 'сцена камин зефирка42', { key, branch: 'nsfw' });
+  assert.equal(fromNsfw.length, 1);
+  assert.equal(notes.searchPrivateVault(vault, common, 'сцена камин зефирка42', { key, branch: 'private' }).length, 0);
+  assert.equal(notes.searchPrivateVault(vault, common, 'форум кобальт77 ловушка', { key, branch: 'private' }).length, 1);
+  assert.equal(notes.searchPrivateVault(vault, common, 'форум кобальт77 ловушка', { key, branch: 'nsfw' }).length, 0);
+  // the common notes never see either
+  assert.equal(notes.searchVault(common, 'сцена камин зефирка42').length, 0);
+});
+
+test('a personal question with no shared words gets the newest cards of its own branch only', (t) => {
+  const dir = tmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const common = path.join(dir, 'Common');
+  const vault = path.join(dir, 'Private');
+  fs.mkdirSync(common);
+  fs.mkdirSync(vault);
+  const key = pvc.ensurePrivateVaultKey(vault, mockBox());
+  notes.savePrivateNote(vault, common, 'Синий цвет', 'Тёмно-синий цвет заходит больше всего.', { key, branch: 'nsfw' });
+  notes.savePrivateNote(vault, common, 'Ханипот', 'Форум кобальт77 — ловушка.', { key, branch: 'private' });
+  assert.equal(notes.searchPrivateVault(vault, common, 'что мне по фетишам нравится', { key, branch: 'nsfw' }).length, 0);
+  const recent = notes.searchPrivateVault(vault, common, 'что мне по фетишам нравится', { key, branch: 'nsfw', recentIfEmpty: 5 });
+  assert.equal(recent.length, 1);
+  assert.match(recent[0].text, /синий/);
+});

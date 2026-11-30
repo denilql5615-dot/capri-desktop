@@ -43,7 +43,7 @@ const onionLink = (text) => {
 const TOR_WORD = /(?<!\p{L})(?:тор|тора|торе|тору|тором|tor)(?!\p{L})|\.onion(?!\p{L})|(?<!\p{L})(?:онион\p{L}*|onion)(?!\p{L})/iu;
 const TOR_PHRASE = /(?<!\p{L})(?:через|по|в|во|используя|с\s+помощью|via|through|over|using)?\s*(?:тор|тора|торе|тору|тором|tor)(?!\p{L})|(?<!\p{L})(?:анонимно|anonymously)(?!\p{L})/giu;
 // Strict explicit Tor command (requires a preposition or colon, unlike bare "Tor" in tech discussions)
-const TOR_COMMAND = /(?<!\p{L})(?:(?:через|по|в|во|используя|с\s+помощью|via|through|over|using)\s+(?:тор|тора|торе|тору|тором|tor|онион\p{L}*|onion)(?![\p{L}]|\.(?:js|ts|mjs|cjs|md|json)\b)|(?:анонимно|anonymously)(?!\p{L})|(?:tor|тор)\s*:)/iu;
+const TOR_COMMAND = /(?<!\p{L})(?:(?:через|по|в|во|используя|с\s+помощью|via|through|over|using)\s+(?:тор|тора|торе|тору|тором|tor|онион\p{L}*|onion)(?![\p{L}-]|\.(?:js|ts|mjs|cjs|md|json)\b)|(?:анонимно|anonymously)(?!\p{L})|(?:tor|тор)\s*:)/iu;
 
 const wantsTor = (text) => TOR_WORD.test(String(text || '')) || wantsDark(text);
 const wantsTorCommand = (text) => TOR_COMMAND.test(String(text || '')) || wantsDark(text);

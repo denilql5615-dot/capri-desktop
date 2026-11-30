@@ -19,7 +19,21 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const CHALLENGE = /(just a moment|attention required|verify you are human|are you a robot|captcha|access denied|checking your browser|one moment|please wait|один момент|подождите|подтвердите, что вы не робот|проверка браузера|проверяем|выполняется проверка)/i;
+const CHALLENGE = /(just a moment|attention required|verify you are human|are you a robot|captcha|turnstile|hcaptcha|recaptcha|altcha|access denied|checking your browser|one moment|please wait|один момент|подождите|подтвердите, что вы не робот|проверка браузера|проверяем|выполняется проверка)/i;
+const MUTATION_ACTION_RE = /(?:отправ|опублик|запост|прокоммент|ответить|лайк|нравится|подпис|отпис|вступ|покин|удал|очист|куп|оплат|заказ|корзин|войти|авториз|выход|выйти|submit|send|post|publish|reply|comment|like|follow|unfollow|subscribe|delete|remove|buy|pay|checkout|order|login|sign\s*in|logout)/i;
+const SAFE_SEARCH_ACTION_RE = /(?:поиск|найти|искать|search|find|фильтр|filter)/i;
+
+/** Classify a webpage UI interaction as blocked (captcha), confirm (account/send/pay), or safe (read/nav/search). */
+function classifyWebActionRisk({ label = '', href = '', kind = 'button', action = 'click' } = {}) {
+  const joined = `${label} ${href}`.trim();
+  if (CHALLENGE.test(joined)) {
+    return { level: 'blocked', reason: 'Проверки «не робот» и капчи не нажимаются автоматически.' };
+  }
+  if (kind !== 'link' && !SAFE_SEARCH_ACTION_RE.test(label) && MUTATION_ACTION_RE.test(label)) {
+    return { level: 'confirm', reason: `Действие на сайте меняет состояние или отправляет данные («${String(label || action).slice(0, 60)}»).` };
+  }
+  return { level: 'safe', reason: '' };
+}
 
 const PF = [process.env.ProgramFiles || 'C:\\Program Files', process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', process.env.LOCALAPPDATA].filter(Boolean);
 
@@ -202,7 +216,20 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // extension updates off) and only puts them back on a clean exit. Instead the browser runs as itself with
 // a control port on 127.0.0.1, started by her or by you, and she attaches: her own window, closed after;
 // the browser, its tabs and the profile stay as they were.
-const DEFAULT_PORT = 9339;
+const DEFAULT_PORT = 19339;
+
+/** The search page for a query. DuckDuckGo with its safe search off (kp=-2; Danyal 2026-11-27: the moderate
+ *  default hid whole topics from the local model's research), its own onion too; another engine untouched. */
+function searchAt(searchUrl, q) {
+  const at = String(searchUrl || 'https://html.duckduckgo.com/html/?q={q}').replace('{q}', encodeURIComponent(q));
+  try {
+    const u = new URL(at);
+    if (/duckduckgo\.com$|^duckduckgogg42\w*\.onion$/.test(u.hostname) && !u.searchParams.has('kp')) u.searchParams.set('kp', '-2');
+    return u.toString();
+  } catch {
+    return at;
+  }
+}
 
 /** The profile is open in a browser right now (Firefox holds parent.lock while running). */
 function profileBusy(dir, io = fs) {
@@ -235,6 +262,29 @@ function profilePids(exe, dir, run = (args) => require('child_process').execFile
     `Get-CimInstance Win32_Process -Filter "Name='${name.replace(/'/g, "''")}'" | ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`]);
   return String(out).split(/\r?\n/).map((l) => l.split('\t')).filter(([pid, cmd]) => pid && cmd
     && !/-contentproc/i.test(cmd) && cmd.toLowerCase().replace(/\//g, '\\').includes(want)).map(([pid]) => Number(pid)).filter(Boolean);
+}
+
+/** Main processes of the browser started with no profile at all (Windows brought it back after a reboot with
+ *  a bare command line: no profile, no port) — the one holding the default profile. */
+function barePids(exe, run = (args) => require('child_process').execFileSync('powershell.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 15000 })) {
+  const name = path.basename(String(exe || ''));
+  if (!name || process.platform !== 'win32') return [];
+  const out = run(['-NoProfile', '-NonInteractive', '-Command',
+    `Get-CimInstance Win32_Process -Filter "Name='${name.replace(/'/g, "''")}'" | ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`]);
+  return String(out).split(/\r?\n/).map((l) => l.split('\t')).filter(([pid, cmd]) => pid && cmd
+    && !/-contentproc/i.test(cmd) && !/-?-profile\b|-P\s/i.test(cmd) && !/remote-debugging-port/i.test(cmd)).map(([pid]) => Number(pid)).filter(Boolean);
+}
+
+/** Windows restarts a browser that registered for it after a reboot — without the port (2026-11-27: her web
+ *  was down after every reboot). user.js turns that off for this profile; the session restore keeps the tabs,
+ *  and she opens the browser herself, with the port. */
+function noWindowsRestart(dir, io = fs) {
+  const file = path.join(dir, 'user.js');
+  const line = 'user_pref("toolkit.winRegisterApplicationRestart", false);';
+  try {
+    const cur = io.existsSync(file) ? io.readFileSync(file, 'utf8') : '';
+    if (!cur.includes('toolkit.winRegisterApplicationRestart')) io.writeFileSync(file, `${cur}${cur && !cur.endsWith('\n') ? '\n' : ''}${line}\n`);
+  } catch { /* the profile is not ours to write: nothing */ }
 }
 
 async function restartProfileBrowser(b, dir, port, opts) {
@@ -273,7 +323,17 @@ async function attach(opts, { visible = false } = {}) {
     }
     throw new Error(`К ${b ? b.name : 'браузеру'} уже подключена другая сессия управления (прошлая Капри не успела отключиться или другая программа). Перезапусти браузер с профилем «${opts.profileName || name}» — это её снимет.`);
   }
+  if (opts.profileHygiene !== false) noWindowsRestart(dir);
   if (busy(dir)) {
+    // open without the port (Windows brought it back after a reboot, or opened by hand): the same recovery as a
+    // stale session — this profile's browser restarted with the port, its tabs back from the session restore
+    const findPids = opts.findPids || ((exe, d) => { const p = profilePids(exe, d); return p.length ? p : barePids(exe); });
+    if (opts.autoRestart !== false && b && await restartProfileBrowser(b, dir, port, { ...opts, findPids })) {
+      for (let i = 0; i < (opts.startTries || 80); i++) {
+        await pause(opts.startPollMs ?? 250);
+        try { return { ctx: await connect(port), b, attached: true, restarted: true }; } catch { /* still starting */ }
+      }
+    }
     throw new Error(`Профиль «${opts.profileName || name}» открыт без порта управления. Закрой этот браузер — Капри откроет его сама (или запускай его из трея: «Браузер Капри → Открыть профиль»).`);
   }
   if (!b) throw new Error('Нет браузера для этого профиля');
@@ -353,17 +413,59 @@ async function tabIn(w) {
   return page;
 }
 
+const DOWNLOAD_EXT_RE = /\.(?:exe|msi|msix|zip|rar|7z|tar|gz|bz2|xz|dmg|iso|apk|bin|dll|deb|rpm|mp4|webm|mov|mkv|avi|mp3|ogg|wav|flac|pdf)(?:$|\?)/i;
+const DOWNLOAD_MIME_RE = /(?:^application\/(?:pdf|octet-stream|zip|x-7z-compressed|x-rar-compressed|x-msdownload|x-msi|vnd\.android\.package-archive)|^(?:video|audio)\/)/i;
+
+async function probeDownloadUrl(url, fetchImpl = fetch) {
+  if (!/^https?:\/\//i.test(String(url || ''))) return '';
+  if (DOWNLOAD_EXT_RE.test(url)) return 'файл или медиа (для загрузки используй web_download)';
+  try {
+    const res = await fetchImpl(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(2500),
+    });
+    const disp = String(res?.headers?.get?.('content-disposition') || '');
+    const ctype = String(res?.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (/attachment/i.test(disp) || DOWNLOAD_MIME_RE.test(ctype)) {
+      return `файл/вложение (${ctype || 'attachment'}) — автоскачивание при просмотре отключено`;
+    }
+  } catch { /* HEAD unsupported or network timeout: allow regular page load */ }
+  return '';
+}
+
+function normalizeTabUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    u.hash = '';
+    const p = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+    return `${u.origin}${p}${u.search}`.toLowerCase();
+  } catch {
+    return String(raw || '').trim().toLowerCase();
+  }
+}
+
+function appendUniqueLines(seenSet, accLines, chunkText) {
+  for (const line of String(chunkText || '').split('\n')) {
+    const t = line.trim();
+    if (!t || seenSet.has(t)) continue;
+    seenSet.add(t);
+    accLines.push(t);
+  }
+}
+
 /**
- * Her browser for one job: { browser, readMany(urls), search(query), close() }.
+ * Her browser for one job: { browser, openTabs(), read(url, opts), readMany(urls), search(query), close() }.
  * Her own profile: headless, pages in parallel tabs, closed after. Your profile: her kept window in your
  * browser, a tab per page side by side; the tabs are closed after, the window and the browser stay.
  */
 async function openSession(opts = {}) {
-  const { chars = 4000, timeoutMs = 15000, settleMs = 2500, challengeWaitMs = 10000, pollMs = 1500 } = opts;
+  const { chars = 10000, timeoutMs = 15000, settleMs = 2500, challengeWaitMs = 10000, pollMs = 1500 } = opts;
   const w = opts.profile ? await herWindow(opts) : null;
   const { ctx, b } = w || await start(opts, true);
   const attached = Boolean(w);
   const tabs = new Set(); // this job's tabs in her window
+  const allPages = async () => ((w ? w.bc.pages() : ctx.pages()).catch(() => []));
   const pageFor = async () => {
     if (!attached) return ctx.newPage();
     const tab = await tabIn(w);
@@ -387,24 +489,91 @@ async function openSession(opts = {}) {
       throw new Error('окно Tor не подтвердило, что идёт через Tor — запрос не отправлен');
     }
   }
-  const empty = () => ({ text: '', title: '', blocked: false });
-  const read = async (url) => {
+  const SERVICE_FRAME_RE = /\/_\/bscframe|RotateCookiesPage|ogs\.google\.com\/u\/|js\.stripe\.com\/|m\.stripe\.network\/|\/rasterizer\.html|\.(?:svg|css|js)(?:\?|$)/i;
+  const openTabs = async () => {
+    const pages = await allPages();
+    const out = [];
+    const seen = new Set();
+    for (const p of pages) {
+      let rawUrl = '';
+      try { rawUrl = String(p.url() || ''); } catch { continue; }
+      if (!/^https?:\/\//i.test(rawUrl)) continue;
+      if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
+      if (SERVICE_FRAME_RE.test(rawUrl)) continue;
+      if (seen.has(rawUrl)) continue;
+      seen.add(rawUrl);
+      const rawTitle = await p.title().catch(() => '');
+      const title = String(rawTitle || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+      out.push({ url: rawUrl, title });
+    }
+    return out;
+  };
+  const empty = (blocked = false) => ({ text: '', title: '', blocked });
+  const read = async (url, readOpts = {}) => {
     if (!/^https?:\/\//i.test(url)) return empty();
-    const page = await pageFor();
+    if (DOWNLOAD_EXT_RE.test(url)) {
+      return { text: '', title: '', blocked: 'файл или медиа (для загрузки используй web_download)', browser: b?.name, url };
+    }
+    if (!opts.verifyUrl && (opts.probeDownloads || typeof opts.headProbe === 'function')) {
+      const hit = typeof opts.headProbe === 'function'
+        ? await opts.headProbe(url).catch(() => '')
+        : await probeDownloadUrl(url);
+      if (hit) return { text: '', title: '', blocked: hit, browser: b?.name, url };
+    }
+    const wantReuse = readOpts.reuseOpenTab ?? attached;
+    let page = null;
+    let keepTab = false;
+    if (wantReuse && !opts.verifyUrl) {
+      const targetNorm = normalizeTabUrl(url);
+      const pages = await allPages();
+      page = pages.find((p) => {
+        try {
+          const u = String(p.url() || '');
+          return /^https?:\/\//i.test(u) && normalizeTabUrl(u) === targetNorm;
+        } catch { return false; }
+      }) || null;
+      if (page) keepTab = true;
+    }
+    if (!page) page = await pageFor();
     try {
-      // slow pages: whatever arrived by the deadline is read, the wait isn't a failure
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
-      await pause(settleMs);
+      if (b?.engine === 'chrome' && typeof page.createCDPSession === 'function') {
+        await page.createCDPSession().then((cdp) => cdp.send('Page.setDownloadBehavior', { behavior: 'deny' })).catch(() => {});
+      }
+      if (!keepTab) {
+        // slow pages: whatever arrived by the deadline is read, the wait isn't a failure
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
+        await pause(settleMs);
+      } else {
+        await pause(Math.min(settleMs, 350));
+      }
       const look = async () => {
         const title = await page.title().catch(() => '');
-        const text = await page.evaluate(() => {
+        const snap = await page.evaluate(() => {
           const main = document.querySelector('article, main, [role=main]');
           const body = document.body ? document.body.innerText : '';
           const inMain = main ? main.innerText : '';
-          return inMain && inMain.length > 300 ? inMain : body; // an empty <main> shell: the whole page
+          const text = inMain && inMain.length > 300 ? inMain : body;
+          return {
+            text,
+            scrollY: Math.round(window.scrollY || window.pageYOffset || 0),
+            scrollHeight: Math.round(document.documentElement?.scrollHeight || document.body?.scrollHeight || 0),
+            innerHeight: Math.round(window.innerHeight || 0),
+          };
         }).catch(() => '');
-        const clean = String(text || '').split('\n').map((l) => l.trim()).filter((l) => l.length > 30).join('\n');
-        return { title, clean, check: CHALLENGE.test(title) || (clean.length < 400 && CHALLENGE.test(clean)) };
+        const rawText = typeof snap === 'string' ? snap : String(snap?.text || '');
+        const clean = rawText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length >= 12 && !/^(назад|вперёд|войти|регистрация|главная|меню|поиск|home|login|menu|search)$/i.test(l))
+          .join('\n');
+        return {
+          title,
+          clean,
+          scrollY: typeof snap === 'object' ? (snap?.scrollY || 0) : 0,
+          scrollHeight: typeof snap === 'object' ? (snap?.scrollHeight || 0) : 0,
+          innerHeight: typeof snap === 'object' ? (snap?.innerHeight || 0) : 0,
+          check: CHALLENGE.test(title) || (clean.length < 400 && CHALLENGE.test(clean)),
+        };
       };
       let seen = await look();
       // many checks pass by themselves in a real browser: wait, don't solve, don't cut off
@@ -412,6 +581,37 @@ async function openSession(opts = {}) {
         await pause(pollMs);
         seen = await look();
       }
+      const scrollSteps = Math.max(0, Math.min(6, Math.trunc(Number(readOpts.scrollSteps) || 0)));
+      const scrollDelayMs = Number(readOpts.scrollDelayMs ?? 900);
+      let scrolledSteps = 0;
+      const seenLines = new Set();
+      const accLines = [];
+      if (!seen.check) appendUniqueLines(seenLines, accLines, seen.clean);
+      if (!seen.check && scrollSteps > 0) {
+        let prevBottom = seen.scrollY + seen.innerHeight;
+        let stagnant = 0;
+        for (let step = 0; step < scrollSteps; step += 1) {
+          const moved = await page.evaluate(() => {
+            const dy = Math.max(320, Math.round((window.innerHeight || 800) * 0.85));
+            const before = window.scrollY || window.pageYOffset || 0;
+            window.scrollBy(0, dy);
+            return (window.scrollY || window.pageYOffset || 0) !== before || (document.documentElement?.scrollHeight || 0) > before + (window.innerHeight || 0) + 10;
+          }).catch(() => false);
+          if (!moved) break;
+          await pause(scrollDelayMs);
+          scrolledSteps += 1;
+          const next = await look();
+          if (next.check) { seen = next; break; }
+          appendUniqueLines(seenLines, accLines, next.clean);
+          seen.title = next.title || seen.title;
+          const nextBottom = next.scrollY + next.innerHeight;
+          const atEnd = next.scrollHeight > 0 && nextBottom >= next.scrollHeight - 8 && nextBottom <= prevBottom + 8;
+          prevBottom = nextBottom;
+          stagnant = atEnd ? stagnant + 1 : 0;
+          if (stagnant >= 2) break;
+        }
+      }
+      const mergedText = accLines.length ? accLines.join('\n') : seen.clean;
       let finalUrl = url;
       if (typeof page.url === 'function') {
         try {
@@ -422,14 +622,376 @@ async function openSession(opts = {}) {
           }
         } catch {}
       }
-      return { text: seen.clean.slice(0, chars), title: seen.title, blocked: seen.check, browser: b.name, url: finalUrl };
+      let media = [];
+      let actions = [];
+      if (!seen.check) {
+        media = await page.evaluate(() => {
+          const extRe = /\.(?:jpe?g|png|webp|gif|mp4|webm|mov|mkv|avi|mp3|ogg|wav|pdf|zip|7z)(?:$|\?)|[?&]format=(?:jpe?g|png|webp|gif|mp4)\b/i;
+          const imgRe = /\.(?:jpe?g|png|webp|gif)(?:$|\?)|[?&]format=(?:jpe?g|png|webp|gif)\b/i;
+          const vidRe = /\.(?:mp4|webm|mov|mkv|avi)(?:$|\?)|[?&]format=mp4\b/i;
+          const junkRe = /(?:favicon|sprite|logo|emoji|smile|icon|avatar|badge|pixel|beacon|analytics|captcha)/i;
+          const postSel = '[id^="post-"], [id^="post_"], .post, [data-testid="tweet"], article, .comment, .message';
+          const msgSel = 'blockquote, .post__message, [id^="m"], [data-testid="tweetText"], .comment-body, .message-text, p';
+          const cleanCtx = (raw) => String(raw || '')
+            .replace(/\b\S+\.(?:jpe?g|png|webp|gif|mp4|webm)\b/gi, ' ')
+            .replace(/\b\d+\s*[КKMGМГ]?[бbB]\s*,?\s*\d{2,4}\s*[xх×]\s*\d{2,4}(?:\s*,\s*\d{2}:\d{2}(?::\d{2})?)?/gi, ' ')
+            .replace(/^(?:images?\s*\(?|\d{2,4}\s*[xх×]\s*\d{2,4})\b/gi, ' ')
+            .replace(/\b(?:ответить|reply|цитировать|жалоба|скрыть|показать текст полностью)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 140);
+          const extractContext = (el) => {
+            try {
+              const box = el.closest?.(postSel) || el.closest?.('li, section, figure');
+              if (box) {
+                const body = box.querySelector?.(msgSel);
+                const txt = body ? cleanCtx(body.innerText || body.textContent || '') : '';
+                if (txt.length >= 8 && !/^\d{2,4}\s*[xх×]\s*\d{2,4}$/i.test(txt)) return txt;
+                const fallbackTxt = cleanCtx(box.innerText || box.textContent || '');
+                if (fallbackTxt.length >= 8 && !/^\d{2,4}\s*[xх×]\s*\d{2,4}$/i.test(fallbackTxt)) return fallbackTxt;
+              }
+              const alt = cleanCtx(el.getAttribute?.('alt') || el.getAttribute?.('title') || '');
+              return alt.length >= 6 && !/^\d{2,4}\s*[xх×]\s*\d{2,4}$/i.test(alt) ? alt : '';
+            } catch { return ''; }
+          };
+          const list = [];
+          let seq = 0;
+          const push = (el, raw, prio) => {
+            if (!raw || /^(?:data|blob|javascript):/i.test(raw)) return;
+            try {
+              const abs = new URL(raw, location.href).href;
+              if (!/^https?:/i.test(abs) || junkRe.test(abs)) return;
+              if (prio === 0 && !extRe.test(abs)) return;
+              if (prio === 1 && !imgRe.test(abs) && /thumb/i.test(abs)) return;
+              const kind = vidRe.test(abs) ? 'video' : (imgRe.test(abs) ? 'image' : 'file');
+              const context = extractContext(el);
+              list.push({ url: abs, kind, prio, context, order: seq++ });
+            } catch {}
+          };
+          document.querySelectorAll('video, source, a[href], img').forEach((el) => {
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'video' || tag === 'source') {
+              push(el, el.getAttribute('src') || el.currentSrc, 0);
+              push(el, el.getAttribute('poster'), 1);
+            } else if (tag === 'a') {
+              push(el, el.getAttribute('href'), 0);
+            } else if (tag === 'img') {
+              if ((el.naturalWidth > 0 && el.naturalWidth < 90) || (el.naturalHeight > 0 && el.naturalHeight < 90)) return;
+              push(el, el.getAttribute('data-src') || el.getAttribute('src') || el.currentSrc, 1);
+            }
+          });
+          // Deduplicate preserving best prio (full media over preview) and DOM post order
+          const byUrl = new Map();
+          for (const item of list) {
+            const prev = byUrl.get(item.url);
+            if (!prev || item.prio < prev.prio) {
+              byUrl.set(item.url, {
+                url: item.url,
+                kind: item.kind,
+                prio: item.prio,
+                context: item.context || prev?.context || '',
+                order: prev ? Math.min(prev.order, item.order) : item.order,
+              });
+            } else if (!prev.context && item.context) {
+              prev.context = item.context;
+            }
+          }
+          const sorted = [...byUrl.values()].sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.order - b.order));
+          const videos = sorted.filter((x) => x.kind === 'video').slice(0, 10);
+          const pickedUrls = new Set(videos.map((v) => v.url));
+          const picked = [...videos];
+          for (const item of sorted) {
+            if (picked.length >= 32) break;
+            if (!pickedUrls.has(item.url)) {
+              pickedUrls.add(item.url);
+              picked.push(item);
+            }
+          }
+          picked.sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.order - b.order));
+          return picked.map(({ url: u, kind, context }) => (context ? { url: u, kind, context } : { url: u, kind }));
+        }).catch(() => []);
+        if (readOpts.includeActions !== false && !opts.verifyUrl) {
+          actions = await page.evaluate(() => {
+            const challengeRe = /(?:captcha|turnstile|hcaptcha|recaptcha|altcha|verify you are human|are you a robot|не робот)/i;
+            const noiseRe = /^(?:cookie|cookies|privacy|terms|политика конфиденциальности|пользовательское соглашение)$/i;
+            const els = [...document.querySelectorAll('a[href], button, [role="button"], [role="tab"], summary, input[type="submit"], input:not([type="password"]):not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea')];
+            const out = [];
+            const seenKeys = new Set();
+            let idx = 0;
+            for (const el of els) {
+              const rect = el.getBoundingClientRect?.();
+              if (!rect || rect.width < 6 || rect.height < 6) continue;
+              const style = window.getComputedStyle?.(el);
+              if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue;
+              const tag = el.tagName.toLowerCase();
+              const isInput = tag === 'textarea' || (tag === 'input' && String(el.type || 'text').toLowerCase() !== 'submit');
+              const kind = isInput ? 'input' : (tag === 'a' ? 'link' : 'button');
+              const rawLabel = (isInput
+                ? (el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('name') || 'Поле ввода')
+                : (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || ''))
+                .replace(/\s+/g, ' ').trim().slice(0, 80);
+              const href = tag === 'a' ? (el.href || el.getAttribute('href') || '') : '';
+              if (!rawLabel && !href) continue;
+              if (rawLabel && noiseRe.test(rawLabel)) continue;
+              if (challengeRe.test(`${rawLabel} ${href}`)) continue;
+              if (tag === 'a' && /^(?:javascript:|mailto:|tel:)/i.test(href)) continue;
+              const key = `${kind}:${rawLabel.toLowerCase()}:${href}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              idx += 1;
+              try { el.setAttribute('data-capri-idx', String(idx)); } catch {}
+              out.push({ idx, kind, text: rawLabel || href, ...(href ? { href } : {}) });
+              if (out.length >= 24) break;
+            }
+            return out;
+          }).catch(() => []);
+        }
+      }
+      const offset = Math.max(0, Math.min(mergedText.length, Math.trunc(Number(readOpts.offset) || 0)));
+      const sliceLimit = Math.max(200, Math.trunc(Number(readOpts.chars) || chars));
+      const chunk = mergedText.slice(offset, offset + sliceLimit);
+      return {
+        text: chunk,
+        title: seen.title,
+        blocked: seen.check,
+        browser: b.name,
+        url: finalUrl,
+        totalChars: mergedText.length,
+        offset,
+        hasMore: offset + chunk.length < mergedText.length,
+        scrolledSteps,
+        reusedOpenTab: keepTab,
+        ...(Array.isArray(media) && media.length ? { media } : {}),
+        ...(Array.isArray(actions) && actions.length ? { actions } : {}),
+      };
     } catch {
       return empty();
     } finally {
-      await done(page); // the tab goes, her window stays
+      if (!keepTab) await done(page);
     }
   };
-  const readMany = async (urls) => Promise.all([].concat(urls || []).map(String).map(read)); // a tab each, side by side
+  const act = async (actOpts = {}) => {
+    const url = String(actOpts.url || '').trim();
+    if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'Некорректный URL.' };
+    if (opts.verifyUrl) return { ok: false, error: 'Интерактивные действия запрещены в этом режиме.' };
+    const targetNorm = normalizeTabUrl(url);
+    const pages = await allPages();
+    let page = pages.find((p) => {
+      try {
+        const u = String(p.url() || '');
+        return /^https?:\/\//i.test(u) && normalizeTabUrl(u) === targetNorm;
+      } catch { return false; }
+    }) || null;
+    if (!page) {
+      page = await (attached ? tabIn(w) : ctx.newPage());
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
+      await pause(settleMs);
+    }
+    const res = await page.evaluate(({ idx, targetText, actKind, inputText, submit }) => {
+      const challengeRe = /(?:captcha|turnstile|hcaptcha|recaptcha|altcha|verify you are human|are you a robot|не робот)/i;
+      let el = null;
+      if (Number.isInteger(idx) && idx > 0) {
+        el = document.querySelector(`[data-capri-idx="${idx}"]`);
+      }
+      if (!el && targetText) {
+        const needle = targetText.toLowerCase();
+        const pool = [...document.querySelectorAll('a[href], button, [role="button"], [role="tab"], summary, input[type="submit"], input, textarea')];
+        el = pool.find((cand) => {
+          const rect = cand.getBoundingClientRect?.();
+          if (!rect || rect.width < 6 || rect.height < 6) return false;
+          const hay = [cand.innerText, cand.getAttribute('aria-label'), cand.getAttribute('title'), cand.getAttribute('placeholder'), cand.getAttribute('name'), cand.value, cand.href]
+            .filter(Boolean).join(' ').toLowerCase();
+          return hay.includes(needle);
+        }) || null;
+      }
+      if (!el) return { ok: false, error: 'Подходящий элемент на странице не найден.' };
+      const tag = el.tagName.toLowerCase();
+      const inputType = String(el.type || '').toLowerCase();
+      if (tag === 'input' && inputType === 'password') {
+        return { ok: false, blocked: true, error: 'Пароли вводить нельзя — введи сам в браузере.' };
+      }
+      const label = [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.value]
+        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const href = tag === 'a' ? (el.href || el.getAttribute('href') || '') : '';
+      if (challengeRe.test(`${label} ${href}`)) {
+        return { ok: false, blocked: true, error: 'Проверки «не робот» и капчи не нажимаются автоматически.' };
+      }
+      try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch {}
+      if (actKind === 'type') {
+        el.focus?.();
+        const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, inputText);
+        else el.value = inputText;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (submit) {
+          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+          if (el.form && typeof el.form.requestSubmit === 'function') {
+            try { el.form.requestSubmit(); } catch {}
+          }
+        }
+        return { ok: true, kind: 'type', label: label || 'Поле ввода' };
+      }
+      if (tag === 'a' && el.getAttribute('target') === '_blank') {
+        el.setAttribute('target', '_self');
+      }
+      el.click();
+      return { ok: true, kind: tag === 'a' ? 'link' : 'button', label: label || href || tag, href };
+    }, {
+      idx: Number.isInteger(Number(actOpts.index)) ? Number(actOpts.index) : 0,
+      targetText: String(actOpts.target || '').trim(),
+      actKind: actOpts.action === 'type' ? 'type' : 'click',
+      inputText: String(actOpts.text || ''),
+      submit: Boolean(actOpts.submit),
+    }).catch((e) => ({ ok: false, error: e?.message || 'Ошибка действия на странице' }));
+    if (!res?.ok) return res;
+    await pause(Number(actOpts.waitMs ?? 1500));
+    const afterUrl = (() => {
+      try {
+        const cur = String(page.url?.() || '');
+        return /^https?:\/\//i.test(cur) ? cur : url;
+      } catch { return url; }
+    })();
+    const updated = await read(afterUrl, { reuseOpenTab: true, includeActions: true });
+    return {
+      ok: true,
+      actionDone: res,
+      ...updated,
+    };
+  };
+  /** Click Play inside an open video player, sniff m3u8/mp4 stream URLs, or capture a frame burst from the player. */
+  const capturePlayer = async (url, capOpts = {}) => {
+    const link = String(url || '').trim();
+    if (!/^https?:\/\//i.test(link) || opts.verifyUrl) return null;
+    const targetNorm = normalizeTabUrl(link);
+    const pages = await allPages();
+    let page = pages.find((p) => {
+      try { const u = String(p.url() || ''); return /^https?:\/\//i.test(u) && normalizeTabUrl(u) === targetNorm; } catch { return false; }
+    }) || null;
+    const openedHere = !page;
+    if (!page) {
+      page = await pageFor();
+      await page.goto(link, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
+      await pause(settleMs);
+    }
+    const foundStreams = [];
+    const onResp = (resp) => {
+      try {
+        const u = String(resp.url?.() || '');
+        const ct = String(resp.headers?.()?.['content-type'] || '');
+        if (/\.m3u8(?:$|\?)|\.mpd(?:$|\?)|\.(?:mp4|webm|mov)(?:$|\?)/i.test(u) || /(?:mpegurl|dash\+xml|^video\/)/i.test(ct)) {
+          if (/^https?:\/\//i.test(u)) foundStreams.push(u);
+        }
+      } catch {}
+    };
+    try {
+      if (typeof page.on === 'function') page.on('response', onResp);
+      const pre = await page.evaluate(() => {
+        const title = document.title || '';
+        const text = document.body?.innerText || '';
+        const srcs = [...document.querySelectorAll('video, video source')].map((v) => v.currentSrc || v.src || '').filter((s) => /^https?:\/\//i.test(s));
+        return { title, text, srcs };
+      }).catch(() => ({ title: '', text: '', srcs: [] }));
+      if (CHALLENGE.test(pre.title) || (pre.text.length < 400 && CHALLENGE.test(pre.text))) {
+        return { blocked: true, title: pre.title, url: link };
+      }
+      if (pre.srcs.length) foundStreams.push(...pre.srcs);
+      await page.evaluate(() => {
+        const sel = 'button[aria-label*="play" i], button[title*="play" i], .ytp-play-button, .vjs-play-control, [data-testid="playButton"], video';
+        const el = document.querySelector(sel);
+        if (el && typeof el.click === 'function') el.click();
+        const vid = document.querySelector('video');
+        if (vid && typeof vid.play === 'function') vid.play().catch(() => {});
+      }).catch(() => {});
+      await pause(Number(capOpts.sniffMs ?? 3000));
+      const streamUrl = foundStreams.find((u) => /\.m3u8/i.test(u)) || foundStreams[0] || '';
+      const title = await page.title().catch(() => pre.title || '');
+      const curUrl = typeof page.url === 'function' ? String(page.url() || link) : link;
+      if (streamUrl) {
+        return { streamUrl, title, url: curUrl };
+      }
+      // Fallback for MSE/blob players without direct URL: burst-capture frames from the video element / viewport
+      const frameCount = Math.max(3, Math.min(9, Number(capOpts.frames || 6)));
+      const frameDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'capri-bcap-'));
+      const framePaths = [];
+      if (typeof page.screenshot === 'function') {
+        const box = await page.evaluate(() => {
+          const v = document.querySelector('video');
+          const r = v?.getBoundingClientRect?.();
+          return r && r.width >= 120 && r.height >= 80
+            ? { x: Math.max(0, Math.round(r.x)), y: Math.max(0, Math.round(r.y)), width: Math.round(r.width), height: Math.round(r.height) }
+            : null;
+        }).catch(() => null);
+        for (let i = 0; i < frameCount; i += 1) {
+          const out = require('node:path').join(frameDir, `cap-${i}.png`);
+          try {
+            await page.screenshot({ path: out, ...(box ? { clip: box } : {}) });
+            framePaths.push(out);
+          } catch {}
+          if (i < frameCount - 1) await pause(Number(capOpts.intervalMs ?? 1100));
+        }
+      }
+      return { framePaths, frameDir, title, url: curUrl };
+    } finally {
+      if (typeof page.off === 'function') page.off('response', onResp);
+      if (openedHere) await done(page);
+    }
+  };
+  /** Fetch binary file bytes via an existing/open Camoufox context so session cookies & Referer apply cleanly. */
+  const downloadMedia = async (mediaUrl, pageUrl = '') => {
+    const target = String(mediaUrl || '').trim();
+    if (!/^https?:\/\//i.test(target) || opts.verifyUrl) return null;
+    const pages = await allPages();
+    let page = null;
+    let openedHere = false;
+    try {
+      const host = new URL(pageUrl || target).hostname.replace(/^www\./, '').toLowerCase();
+      page = pages.find((p) => {
+        try {
+          const u = String(p.url() || '');
+          return /^https?:\/\//i.test(u) && (pageUrl ? normalizeTabUrl(u) === normalizeTabUrl(pageUrl) : new URL(u).hostname.replace(/^www\./, '').toLowerCase() === host);
+        } catch { return false; }
+      }) || null;
+      if (!page) {
+        page = await pageFor();
+        openedHere = true;
+        if (pageUrl && /^https?:\/\//i.test(pageUrl)) {
+          await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
+          await pause(800);
+        }
+      }
+      const res = await page.evaluate(async (u) => {
+        const r = await fetch(u, { credentials: 'include' });
+        if (!r.ok) return { ok: false, status: r.status };
+        const ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (ct === 'text/html' || ct === 'application/xhtml+xml') return { ok: false, html: true };
+        const ab = await r.arrayBuffer();
+        if (ab.byteLength > 45 * 1024 * 1024) return { ok: false, tooBig: true };
+        const bytes = new Uint8Array(ab);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        return { ok: true, base64: btoa(bin), mime: ct, finalUrl: r.url || u };
+      }, target).catch(() => null);
+      return res;
+    } finally {
+      if (openedHere && page) await done(page);
+    }
+  };
+  const readMany = async (urls, onRead) => {
+    const links = [].concat(urls || []).map(String);
+    let count = 0;
+    return Promise.all(links.map(async (url) => {
+      onRead?.(url, count, links.length);
+      const page = await read(url);
+      if (page?.text && !page.blocked) count += 1;
+      onRead?.(url, count, links.length);
+      return page;
+    }));
+  };
   /** Results from a search page opened in this browser: [{ title, url, snippet, engine }]. engine 'ahmia': onion sites. */
   const search = async (query, { limit = 8, engine } = {}) => {
     const q = String(query || '').trim().slice(0, 300);
@@ -454,14 +1016,26 @@ async function openSession(opts = {}) {
       }
     }
     try {
-      const at = (opts.searchUrl || 'https://html.duckduckgo.com/html/?q={q}').replace('{q}', encodeURIComponent(q));
+      const at = searchAt(opts.searchUrl, q);
       await page.goto(at, { waitUntil: 'domcontentloaded', timeout: Math.max(timeoutMs, opts.verifyUrl ? 30000 : 0) }).catch(() => {});
-      const raw = await page.evaluate(() => [...document.querySelectorAll('.result')].map((r) => {
-        const a = r.querySelector('a.result__a');
-        const s = r.querySelector('.result__snippet');
-        return a ? { title: a.innerText, href: a.href, snippet: s ? s.innerText : '' } : null;
-      }).filter(Boolean)).catch(() => []);
-      return duckResults(raw).slice(0, limit);
+      // DuckDuckGo's HTML page (Tor) or our SearXNG's (the open web, 2026-11-27): each has its own markup
+      const raw = await page.evaluate(() => {
+        const searx = [...document.querySelectorAll('article.result')];
+        if (searx.length) {
+          return { kind: 'searx', rows: searx.map((r) => {
+            const a = r.querySelector('h3 a');
+            const s = r.querySelector('p.content');
+            const engines = [...r.querySelectorAll('.engines span')].map((e) => e.innerText.trim()).filter(Boolean);
+            return a ? { title: a.innerText, href: a.href, snippet: s ? s.innerText : '', engines } : null;
+          }).filter(Boolean) };
+        }
+        return { kind: 'ddg', rows: [...document.querySelectorAll('.result')].map((r) => {
+          const a = r.querySelector('a.result__a');
+          const s = r.querySelector('.result__snippet');
+          return a ? { title: a.innerText, href: a.href, snippet: s ? s.innerText : '' } : null;
+        }).filter(Boolean) };
+      }).catch(() => ({ kind: 'ddg', rows: [] }));
+      return (raw.kind === 'searx' ? searxResults(raw.rows) : duckResults(raw.rows)).slice(0, limit);
     } finally {
       await done(page);
     }
@@ -496,7 +1070,7 @@ async function openSession(opts = {}) {
     }
     return fn(page);
   };
-  return { browser: b && b.name, attached: Boolean(attached), read, readMany, search, withTab, withKept, close };
+  return { browser: b && b.name, attached: Boolean(attached), openTabs, read, readMany, act, capturePlayer, downloadMedia, search, withTab, withKept, close };
 }
 
 /** DuckDuckGo's HTML results: its /l/?uddg= redirect unwrapped, ads (y.js) out, one per site. */
@@ -515,6 +1089,23 @@ function duckResults(raw) {
       seen.add(host);
     } catch { continue; }
     out.push({ title: String(r.title || '').trim().slice(0, 160), url, snippet: String(r.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 300), engine: 'duckduckgo (браузер)' });
+  }
+  return out;
+}
+
+/** Our SearXNG's HTML results (opened in her browser): direct links, one per site, its engines named. */
+function searxResults(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const r of raw || []) {
+    const url = String(r.href || '');
+    try {
+      const host = new URL(url).hostname.replace(/^www\./, '');
+      if (!/^https?:/.test(url) || seen.has(host)) continue;
+      seen.add(host);
+    } catch { continue; }
+    const engines = Array.isArray(r.engines) && r.engines.length ? r.engines.join(', ') : 'searxng';
+    out.push({ title: String(r.title || '').trim().slice(0, 160), url, snippet: String(r.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 300), engine: `${engines} (SearXNG, браузер)` });
   }
   return out;
 }
@@ -575,6 +1166,6 @@ async function openForSignIn(url, opts = {}) {
 }
 
 module.exports = {
-  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, ahmiaResults, profilePids, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
-  engineOf, kindOf, CHALLENGE, KNOWN, MODES,
+  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
+  engineOf, kindOf, classifyWebActionRisk, CHALLENGE, KNOWN, MODES,
 };

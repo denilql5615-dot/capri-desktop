@@ -7,6 +7,8 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { estimateTokens } = require('./context-stats');
 const { activityPhase } = require('./activity-phase');
+const { safeText } = require('./activity-journal');
+const { activityLogo } = require('./activity-logos');
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const HEALTH_TTL_MS = 30 * 1000;
@@ -20,11 +22,12 @@ const SYNC_ONLY_CONNECTORS = new Set([
   'gemini-notebook',
 ]);
 const PROBE_TIMEOUT_MS = 2500;
-const HTTP_TIMEOUT_MS = 6000;
-const TURN_CONNECTOR_TIMEOUT_MS = 5000;
-const MAX_AUTO_CONNECTORS = 2;
-const MAX_HINTS_TOKENS = 120;
-const MAX_SNIPPET_CHARS = 2200;
+const HTTP_TIMEOUT_MS = 8000;
+const TOOL_QUERY_TIMEOUT_MS = 25000;
+const TURN_CONNECTOR_TIMEOUT_MS = 18000;
+const MAX_AUTO_CONNECTORS = 3;
+const MAX_HINTS_TOKENS = 420;
+const MAX_SNIPPET_CHARS = 2400;
 
 const ISOLATED_MODES = new Set(['private', 'nsfw', 'tor']);
 const GOOGLE_WORKSPACE_SERVICES = Object.freeze([
@@ -181,7 +184,7 @@ const CURATED_CONNECTORS = Object.freeze([
     localSafe: false,
     transport: 'http',
     url: 'http://127.0.0.1:47825',
-    hintTopic: 'веб-поиск Capri',
+    hintTopic: 'живой браузер Camoufox (открытые вкладки, чтение сайтов/форумов) и веб-поиск Capri',
   },
   {
     id: 'science-search',
@@ -331,6 +334,134 @@ const CURATED_CONNECTORS = Object.freeze([
     url: '',
     hintTopic: 'тренировки Wger (локально)',
   },
+  {
+    id: 'opennotebook',
+    name: 'OpenNotebook',
+    category: 'knowledge',
+    icon: 'book',
+    description: 'Локальные блокноты и база источников на :5055 / :8502',
+    aliases: ['open-notebook', 'opennote', 'блокнот'],
+    cloudOnly: false,
+    localOnly: false,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'local-http',
+    url: 'http://127.0.0.1:5055',
+    hintTopic: 'блокноты и источники OpenNotebook',
+  },
+  {
+    id: 'freshrss',
+    name: 'FreshRSS Новости',
+    category: 'knowledge',
+    icon: 'globe',
+    description: 'Серверный агрегатор RSS-подписок и новостей на Lenovo .107:8082',
+    aliases: ['rss', 'news', 'новости', 'лента'],
+    cloudOnly: false,
+    localOnly: false,
+    vaultOnly: false,
+    offlineSafe: false,
+    localSafe: true,
+    transport: 'http',
+    url: 'http://192.168.0.107:8082',
+    hintTopic: 'новости и RSS FreshRSS',
+  },
+  {
+    id: 'freetube',
+    name: 'FreeTube',
+    category: 'knowledge',
+    icon: 'play',
+    description: 'Поиск роликов YouTube и запуск в локальном FreeTube.exe',
+    aliases: ['фритюб', 'tube'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: false,
+    localSafe: true,
+    transport: 'desktop-app',
+    url: '',
+    hintTopic: 'поиск и запуск видео в FreeTube',
+  },
+  {
+    id: 'penpot',
+    name: 'Penpot MCP',
+    category: 'dev',
+    icon: 'code',
+    description: 'Дизайн-макеты Penpot и MCP-сервер (:4401)',
+    aliases: ['пенпот', 'penpot-mcp', 'design'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'local-http',
+    url: 'http://127.0.0.1:4401/mcp',
+    hintTopic: 'рисование, редактирование и экспорт макетов в Penpot MCP (:4401)',
+  },
+  {
+    id: 'presenton',
+    name: 'Presenton Презентации',
+    category: 'dev',
+    icon: 'layers',
+    description: 'Локальный AI-генератор презентаций PPTX на порту :5100',
+    aliases: ['презентон', 'slides', 'pptx', 'презентация'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'local-http',
+    url: 'http://127.0.0.1:5100',
+    hintTopic: 'создание презентаций и слайдов в Presenton (:5100)',
+  },
+  {
+    id: 'comfyui',
+    name: 'ComfyUI Генерация',
+    category: 'dev',
+    icon: 'cpu',
+    description: 'Генерация изображений и планов ComfyUI на локальном GPU',
+    aliases: ['comfy', 'комфи', 'draw'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'local-http',
+    url: 'http://127.0.0.1:8188',
+    hintTopic: 'ComfyUI и генерация изображений',
+  },
+  {
+    id: 'libreoffice',
+    name: 'LibreOffice Конвертер',
+    category: 'dev',
+    icon: 'file-text',
+    description: 'Конвертация документов (MD → DOCX, Office → PDF, SVG → PNG)',
+    aliases: ['soffice', 'convert', 'конвертер'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'cli',
+    url: '',
+    hintTopic: 'конвертация файлов LibreOffice/DOCX/PDF',
+  },
+  {
+    id: 'docker',
+    name: 'Docker Контейнеры',
+    category: 'dev',
+    icon: 'server',
+    description: 'Состояние контейнеров и стеков на ПК и сервере Lenovo .107',
+    aliases: ['containers', 'докер'],
+    cloudOnly: false,
+    localOnly: true,
+    vaultOnly: false,
+    offlineSafe: true,
+    localSafe: true,
+    transport: 'cli',
+    url: '',
+    hintTopic: 'статус Docker-контейнеров ПК и .107',
+  },
 ]);
 
 const GREETING_ONLY_RE = /^(?:привет|здравствуй(?:те)?|добр(?:ое|ый|ого)\s+(?:утро|день|вечер)|хай|hello|hi|hey|спасибо|благодарю|ок|окей|ладно|пока|как\s+дела|что\s+нового|кто\s+ты|что\s+умеешь)(?:[,\s]+капри)?[\s!?.…]*$/i;
@@ -338,7 +469,7 @@ const GREETING_ONLY_RE = /^(?:привет|здравствуй(?:те)?|доб�
 const AUTO_TRIGGERS = Object.freeze([
   {
     id: 'proton-pim',
-    re: /(?:проверь|посмотри|покажи|найди|есть\s+ли|что\s+(?:в|по|на))\s+(?:почт|письм|входящ|календар|встреч|расписани)|(?:новые?\s+письм|мо[ия]\s+(?:письм|почт|встреч)|(?:на|в)\s+календар[ея]\s+(?:сегодня|завтра|недел))/i,
+    re: /(?:проверь|посмотри|глянь|покажи|найди|есть\s+ли|что\s+(?:в|по|на)|че\s+(?:в|по|на))\s+(?:почт|письм|входящ|календар|встреч|расписани)|(?:новые?\s+письм|мо[ия]\s+(?:письм|почт|встреч)|(?:на|в)\s+календар[ея]\s+(?:сегодня|завтра|недел))/i,
   },
   {
     id: 'google-workspace',
@@ -354,15 +485,43 @@ const AUTO_TRIGGERS = Object.freeze([
   },
   {
     id: 'nomad-kiwix',
-    re: /(?:в\s+nomad|в\s+kiwix|в\s+номад|по\s+офлайн[- ]?библиотек)/i,
+    re: /(?:(?:в\s+|по\s+)?(?:nomad|kiwix|номад[аеу]?|кивикс[а-я]*)|по\s+офлайн[- ]?библиотек)/i,
+  },
+  {
+    id: 'opennotebook',
+    re: /(?:opennotebook|опеннотбук|опен\s*ноутбук|в\s+блокнот(?:е|ах)\s+(?:памяти|altai|капри)|посмотри\s+(?:в\s+)?ноутбук[е]?)/i,
+  },
+  {
+    id: 'freshrss',
+    re: /(?:freshrss|фрешрсс|rss[- ]?лент|свежие\s+новости(?:\s+из\s+подписок)?|что\s+(?:в|по)\s+(?:freshrss|рсс|rss|новост[яи]х?)|(?:глянь|покажи|проверь|читай|почитай)\s+(?:новости|рсс|rss))/i,
+  },
+  {
+    id: 'freetube',
+    re: /(?:freetube|фритюб|фритуб|(?:запусти|открой|вруби|включи)\s+(?:видос|видео|ролик|ютуб))/i,
+  },
+  {
+    id: 'penpot',
+    re: /(?:penpot|пенпот)/i,
+  },
+  {
+    id: 'comfyui',
+    re: /(?:comfyui|комфи|comfy\s*ui)/i,
+  },
+  {
+    id: 'libreoffice',
+    re: /(?:libreoffice|либрофис|soffice|stirling|(?:сконвертируй|перегони|переведи)\s+в\s+(?:pdf|пдф|docx|png))/i,
+  },
+  {
+    id: 'docker',
+    re: /(?:докер[а-я]*|docker|контейнер(?:ы|ах|ов)?(?:\s+(?:на\s+пк|на\s+\.?107|запущен|статус))?)/i,
   },
   {
     id: 'capri-web',
-    re: /(?:найди\s+в\s+(?:сети|интернете)|погугли|поищи\s+в\s+вебе|поищи\s+в\s+интернете)/i,
+    re: /(?:найди\s+(?:в\s+(?:сети|интернете)|ссылк)|погугли|поищи\s+в\s+(?:вебе|интернете)|открой\s+(?:браузер|сайт|страниц|ссылк)|прочитай\s+(?:страниц|сайт|ссылк)|собери\s+(?:информац|базу).{0,30}(?:браузер|сети|интернет)|(?:какие\s+|список\s+|покажи\s+|глянь\s+).{0,25}(?:вклад(?:ок|к)|открыто\s+в\s+браузер)|https?:\/\/[^\s]+)/i,
   },
   {
     id: 'science-search',
-    re: /(?:научн[а-яё]+\s+стат|pubmed|openalex|arxiv|клиническ[а-яё]+\s+исследовани|мета-?анализ\s+исследован)/i,
+    re: /(?:научн[а-я]+\s+стат|pubmed|openalex|arxiv|клиническ[а-я]+\s+исследовани|мета-?анализ\s+исследован)/i,
   },
   {
     id: 'youtube',
@@ -374,29 +533,98 @@ const AUTO_TRIGGERS = Object.freeze([
   },
   {
     id: 'github',
-    re: /(?:git\s+status|git\s+log|статус\s+репозитор|последн[а-яё]+\s+коммит[а-яё]*|что\s+в\s+(?:репо|capri-desktop|genesis-src|capri-android-ref))/i,
+    re: /(?:git\s+status|git\s+log|на\s+(?:гитхаб[е]?|github)|в\s+(?:гитхаб[е]?|github)|статус\s+репозитор|последн[а-я]+\s+коммит[а-я]*|что\s+в\s+(?:репо|capri-desktop|genesis-src|capri-android-ref)|репозитори[а-я]+\s+(?:на\s+)?(?:гитхаб|github))/i,
   },
   {
     id: 'huggingface',
-    re: /(?:huggingface|hugging\s+face|модел[а-яё]+\s+(?:на\s+)?hf\b|gguf\s+(?:на|модел|кванты))/i,
+    re: /(?:huggingface|hugging\s*face|хаг+инг\s*фейс|модел[а-я]+\s+(?:на\s+)?(?:hf|хф)\b|на\s+(?:hf|хф)\b|gguf\s+(?:на|модел|кванты))/i,
   },
   {
     id: 'context7',
-    re: /(?:context7|документаци[а-яё]+\s+библиотек|доки\s+(?:библиотеки|по\s+библиотек|api\s+context7))/i,
+    re: /(?:context7|контекст\s*7|документаци[а-я]+\s+(?:библиотек|по\s+[a-z0-9_.-]+)|доки\s+(?:библиотеки|по\s+(?:библиотек|[a-zа-я0-9_.-]+)|api\s+context7))/i,
   },
   {
     id: 'home-server',
-    re: /(?:сервер\s+(?:lenovo|леново|107)|домашн[а-яё]+\s+сервер|статус\s+(?:\.107|сервера\s+lenovo))/i,
+    re: /(?:сервер\s+(?:lenovo|леново|107)|домашн[а-я]+\s+сервер|статус\s+(?:\.107|сервера\s+lenovo))/i,
   },
   {
     id: 'health-connect',
-    re: /(?:мо[ёе]\s+здоровь|сколько\s+шагов|как\s+(?:я\s+)?спал|пульс\s+за|сон\s+и\s+шаги|health\s+connect|zepp\s+life|показател[а-яё]+\s+(?:сна|пульса|шагов))/i,
+    re: /(?:мо[её]\s+здоровь|сколько\s+шагов|как\s+(?:я\s+)?спал|пульс\s+за|сон\s+и\s+шаги|health\s+connect|zepp\s+life|показател[а-я]+\s+(?:сна|пульса|шагов))/i,
   },
   {
     id: 'wger',
-    re: /(?:мо[яи]\s+тренировк|программ[а-яё]+\s+тренировок|упражнени[а-яё]+\s+в\s+wger|статистик[а-яё]+\s+wger)/i,
+    re: /(?:мо[яи]\s+тренировк|программ[а-я]+\s+тренировок|упражнени[а-я]+\s+в\s+wger|статистик[а-я]+\s+wger)/i,
   },
 ]);
+
+const CONNECTOR_IDS = Object.freeze(CURATED_CONNECTORS.map((c) => c.id));
+const CONNECTOR_ID_SET = new Set(CONNECTOR_IDS);
+
+function normalizeFuzzyRu(text) {
+  return String(text || '').toLowerCase().replace(/ё/g, 'е').trim();
+}
+
+const RU_CONNECTOR_ALIASES = Object.freeze([
+  ['proton-pim', ['почта', 'почту', 'почте', 'письма', 'письмо', 'входящие', 'календарь', 'встречи', 'расписание', 'протон', 'pim']],
+  ['google-workspace', ['гугл диск', 'гугл докс', 'гугл таблицы', 'гугл презентации', 'гугл', 'gdrive', 'gdocs', 'gsheets', 'gslides', 'gmail']],
+  ['telegram', ['телеграм', 'телега', 'тг', 'tg']],
+  ['obsidian', ['обсидиан', 'заметки', 'база знаний', 'волт', 'vault']],
+  ['nomad-kiwix', ['номад', 'кивикс', 'энциклопедия', 'офлайн библиотека', 'nomad', 'kiwix']],
+  ['capri-web', ['веб поиск', 'интернет', 'браузер', 'веб', 'searxng']],
+  ['science-search', ['научные статьи', 'наука', 'пабмед', 'pubmed', 'arxiv', 'openalex']],
+  ['youtube', ['ютуб', 'youtube', 'yt']],
+  ['gemini-notebook', ['дайджест', 'gemini notebook', 'notebooklm']],
+  ['github', ['гитхаб', 'гит', 'репозиторий', 'репозитории', 'репо', 'коммиты', 'github', 'git']],
+  ['huggingface', ['хаггингфейс', 'хаггинг фейс', 'hugging face', 'хф', 'hf', 'gguf']],
+  ['context7', ['контекст7', 'context7', 'доки', 'документация', 'c7']],
+  ['home-server', ['домашний сервер', 'леново', 'сервер', '107', '.107', 'lenovo']],
+  ['health-connect', ['здоровье', 'шаги', 'сон', 'пульс', 'зепп', 'zepp', 'health']],
+  ['wger', ['тренировки', 'тренировка', 'спорт', 'зал', 'фитнес', 'wger']],
+  ['opennotebook', ['опенноутбук', 'опен ноутбук', 'ноутбук', 'блокнот', 'opennotebook']],
+  ['freshrss', ['фрешрсс', 'рсс', 'rss', 'новости', 'лента', 'подписки', 'freshrss']],
+  ['freetube', ['фритюб', 'фритуб', 'видос', 'видео', 'ролик', 'freetube']],
+  ['penpot', ['пенпот', 'макеты', 'дизайн', 'penpot']],
+  ['presenton', ['презентон', 'презентация', 'презентацию', 'преза', 'слайды', 'pptx', 'presenton']],
+  ['comfyui', ['комфиуи', 'комфи', 'comfy', 'картинка', 'генерация']],
+  ['libreoffice', ['либрофис', 'либра', 'конвертер', 'пдф', 'pdf', 'docx', 'stirling', 'soffice']],
+  ['docker', ['докер', 'контейнеры', 'контейнер', 'docker']],
+]);
+
+const EXACT_ALIAS_MAP = new Map();
+for (const id of CONNECTOR_IDS) {
+  EXACT_ALIAS_MAP.set(id, id);
+}
+for (const c of CURATED_CONNECTORS) {
+  if (Array.isArray(c.aliases)) {
+    for (const a of c.aliases) {
+      const norm = normalizeFuzzyRu(a);
+      if (norm && !EXACT_ALIAS_MAP.has(norm)) EXACT_ALIAS_MAP.set(norm, c.id);
+    }
+  }
+}
+const PHRASE_ALIAS_LIST = [];
+for (const [id, phrases] of RU_CONNECTOR_ALIASES) {
+  for (const p of phrases) {
+    const norm = normalizeFuzzyRu(p);
+    if (!norm) continue;
+    if (!EXACT_ALIAS_MAP.has(norm)) EXACT_ALIAS_MAP.set(norm, id);
+    PHRASE_ALIAS_LIST.push({ id, phrase: norm });
+  }
+}
+PHRASE_ALIAS_LIST.sort((a, b) => b.phrase.length - a.phrase.length);
+
+function resolveConnectorAlias(text) {
+  const norm = normalizeFuzzyRu(text).replace(/^@+/, '');
+  if (!norm) return null;
+  if (CONNECTOR_ID_SET.has(norm)) return norm;
+  if (EXACT_ALIAS_MAP.has(norm)) return EXACT_ALIAS_MAP.get(norm);
+  for (const { id, phrase } of PHRASE_ALIAS_LIST) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[\\s,.:;!?()\\[\\]])${escaped}(?:$|[\\s,.:;!?()\\[\\]])`);
+    if (re.test(norm)) return id;
+  }
+  return null;
+}
 
 const SECRET_STRIP_PATTERNS = Object.freeze([
   /-----BEGIN (?:RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/gi,
@@ -444,20 +672,29 @@ function isIsolatedMode({ mode = 'chat', ephemeral = false } = {}) {
   return ephemeral === true || ISOLATED_MODES.has(String(mode || '').toLowerCase());
 }
 
-function modePauseReason(item, { mode = 'chat', ephemeral = false, torQuarantined = false } = {}) {
+function modePauseReason(item, { mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
   const normMode = String(mode || 'chat').toLowerCase();
+  // Local model keeps shared access to tools and memory across private / nsfw / tor;
+  // only cloud forwarding and ephemeral auto-persistence are restricted.
   if (item.cloudOnly) {
     if (ephemeral) return 'Пауза во временном чате (cloudOnly)';
     if (torQuarantined || normMode === 'tor') return 'Пауза в Tor-режиме (cloudOnly)';
-    if (normMode === 'private') return 'Пауза в режиме Приват (cloudOnly)';
-    if (normMode === 'nsfw') return 'Пауза в режиме 18+ (cloudOnly)';
+    if (isCloud && normMode === 'private') return 'Пауза в режиме Приват (cloudOnly)';
+    if (isCloud && normMode === 'nsfw') return 'Пауза в режиме 18+ (cloudOnly)';
   }
-  if (item.vaultOnly) {
-    if (ephemeral) return 'Пауза во временном чате (vaultOnly)';
-    if (normMode === 'nsfw') return 'Пауза в режиме 18+ (vaultOnly)';
+  if (item.vaultOnly && ephemeral) {
+    return 'Пауза во временном чате (vaultOnly)';
+  }
+  // Private and Tor: the network only through Tor (Danyal 2026-11-18 / 2026-11-25), so connectors that
+  // go out to the open web pause; local ones (Obsidian, NOMAD, Docker, files…) FreshRSS's local copy and your Proton mail stay.
+  if ((normMode === 'private' || normMode === 'tor' || torQuarantined) && !item.offlineSafe && !OPEN_WEB_SAFE_LOCAL.has(item.id)) {
+    return normMode === 'private'
+      ? 'Пауза в Привате: этот коннектор ходит в открытую сеть, а здесь сеть только через Tor'
+      : 'Пауза в Tor-режиме: этот коннектор ходит в открытую сеть';
   }
   return null;
 }
+const OPEN_WEB_SAFE_LOCAL = new Set(['freshrss', 'proton-pim']); // local copy of feeds; your own mail through the local Proton Bridge (not a web search)
 
 function fenceUntrusted(id, body) {
   const safeBody = String(body || '')
@@ -576,6 +813,32 @@ function sanitizeDigestMarkdown(rawText) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const ICON_BY_CONNECTOR = {
+  'proton-pim': 'mail',
+  'google-workspace': 'doc',
+  telegram: 'mail',
+  obsidian: 'memory',
+  'nomad-kiwix': 'book',
+  'capri-web': 'search',
+  'science-search': 'search',
+  youtube: 'play',
+  'gemini-notebook': 'book',
+  github: 'github',
+  huggingface: 'sparkle',
+  context7: 'book',
+  'home-server': 'server',
+  'health-connect': 'health',
+  wger: 'health',
+  opennotebook: 'book',
+  freshrss: 'news',
+  freetube: 'play',
+  penpot: 'design',
+  presenton: 'slides',
+  comfyui: 'image',
+  libreoffice: 'doc',
+  docker: 'docker',
+};
+
 class ConnectorsEngine {
   constructor(opts = {}) {
     this.userDataDir = opts.userDataDir || defaultUserDataDir();
@@ -594,6 +857,7 @@ class ConnectorsEngine {
       ? opts.probeTcp
       : (typeof opts.deps?.probeTcp === 'function' ? opts.deps.probeTcp : probeTcp);
     this.execGitImpl = typeof opts.execGit === 'function' ? opts.execGit : null;
+    this.execFileImpl = typeof opts.execFileImpl === 'function' ? opts.execFileImpl : runExecFile;
     this.geminiConfigFile = opts.geminiConfigFile || defaultGeminiConfigFile();
     this.geminiPluginDataDir = opts.geminiPluginDataDir || defaultGeminiPluginDataDir();
     this.geminiAccountsFiles = Array.isArray(opts.geminiAccountsFiles)
@@ -807,6 +1071,39 @@ class ConnectorsEngine {
         }
         return { status: 'not_configured', detail: 'Дайджест ещё не собирался' };
       }
+      case 'opennotebook':
+        return { status: 'offline', detail: 'Ожидает проверки (:5055)' };
+      case 'freshrss':
+        return { status: 'offline', detail: 'Ожидает проверки (.107:8082)' };
+      case 'freetube': {
+        const hasFt = typeof this.deps?.findFreeTube === 'function' ? Boolean(this.deps.findFreeTube()) : false;
+        return hasFt
+          ? { status: 'connected', detail: 'FreeTube.exe установлен' }
+          : { status: 'not_configured', detail: 'FreeTube.exe не найден' };
+      }
+      case 'penpot':
+        return { status: 'offline', detail: 'Ожидает проверки MCP (:4401)' };
+      case 'presenton':
+        return { status: 'offline', detail: 'Ожидает проверки (:5100)' };
+      case 'comfyui': {
+        const st = typeof this.deps?.comfyStatus === 'function' ? this.deps.comfyStatus() : null;
+        if (st?.running) return { status: 'connected', detail: 'ComfyUI активен' };
+        if (st?.installed) return { status: 'connected', detail: 'Comfy Desktop готов к запуску' };
+        return { status: 'not_configured', detail: 'Comfy Desktop не найден' };
+      }
+      case 'libreoffice': {
+        const ok = typeof this.deps?.hasLibreOffice === 'function' ? Boolean(this.deps.hasLibreOffice()) : false;
+        return ok
+          ? { status: 'connected', detail: 'soffice.exe + конвертер документов' }
+          : { status: 'not_configured', detail: 'LibreOffice (soffice.exe) не найден' };
+      }
+      case 'docker': {
+        const cached = typeof this.deps?.dockerEngine?.getCachedStatus === 'function' ? this.deps.dockerEngine.getCachedStatus() : null;
+        const pcUp = cached?.pc?.stacks?.filter((s) => s.running).length ?? 0;
+        return cached
+          ? { status: 'connected', detail: `ПК: ${pcUp} стеков активно` }
+          : { status: 'offline', detail: 'Ожидает проверки Docker' };
+      }
       default: {
         if (def.isCustom) {
           if (def.transport === 'stdio') {
@@ -891,6 +1188,58 @@ class ConnectorsEngine {
           status = syncRes.status;
           detail = syncRes.detail;
           latencyMs = Date.now() - started;
+          break;
+        }
+        case 'freetube':
+        case 'comfyui':
+        case 'libreoffice': {
+          const syncRes = this.inspectSyncState(def);
+          status = syncRes.status;
+          detail = syncRes.detail;
+          latencyMs = Date.now() - started;
+          break;
+        }
+        case 'opennotebook': {
+          const probe = await this.probeTcpImpl('127.0.0.1', 5055, PROBE_TIMEOUT_MS);
+          latencyMs = probe.latencyMs;
+          status = probe.ok ? 'connected' : 'offline';
+          detail = probe.ok ? '127.0.0.1:5055 активен' : 'OpenNotebook (:5055) выключен';
+          break;
+        }
+        case 'freshrss': {
+          const probe = await this.probeTcpImpl('192.168.0.107', 8082, PROBE_TIMEOUT_MS);
+          latencyMs = probe.latencyMs;
+          status = probe.ok ? 'connected' : 'offline';
+          detail = probe.ok ? '192.168.0.107:8082 активен' : 'FreshRSS (.107:8082) недоступен';
+          break;
+        }
+        case 'penpot': {
+          const probe = await this.probeTcpImpl('127.0.0.1', 4401, PROBE_TIMEOUT_MS);
+          latencyMs = probe.latencyMs;
+          status = probe.ok ? 'connected' : 'offline';
+          detail = probe.ok ? 'MCP :4401 активен' : 'Penpot MCP (:4401) выключен';
+          break;
+        }
+        case 'presenton': {
+          const probe = await this.probeTcpImpl('127.0.0.1', 5100, PROBE_TIMEOUT_MS);
+          latencyMs = probe.latencyMs;
+          status = probe.ok ? 'connected' : 'offline';
+          detail = probe.ok ? 'Presenton :5100 активен' : 'Presenton (:5100) выключен';
+          break;
+        }
+        case 'docker': {
+          if (typeof this.deps?.dockerEngine?.getStatus === 'function') {
+            const st = await this.deps.dockerEngine.getStatus({ refresh: false }).catch(() => null);
+            latencyMs = Date.now() - started;
+            const pcUp = st?.pc?.stacks?.filter((s) => s.running).length ?? 0;
+            const srvUp = st?.lenovo?.stacks?.filter((s) => s.running).length ?? 0;
+            const online = Boolean(st?.pc?.online ?? st?.pc?.available ?? st?.lenovo?.online ?? st?.lenovo?.available);
+            status = online ? 'connected' : 'offline';
+            detail = `ПК: ${pcUp} · .107: ${srvUp}`;
+          } else {
+            status = 'not_configured';
+            detail = 'Docker-движок не подключён';
+          }
           break;
         }
         case 'nomad-kiwix': {
@@ -1036,9 +1385,9 @@ class ConnectorsEngine {
     return { ok: true, ...this.listConnectors({ mode, ephemeral }) };
   }
 
-  decorateConnector(def, { stateMap, cfg, mode = 'chat', ephemeral = false, torQuarantined = false } = {}) {
+  decorateConnector(def, { stateMap, cfg, mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
     const enabled = stateMap[def.id]?.enabled !== undefined ? Boolean(stateMap[def.id].enabled) : true;
-    const pauseReason = modePauseReason(def, { mode, ephemeral, torQuarantined });
+    const pauseReason = modePauseReason(def, { mode, ephemeral, isCloud, torQuarantined });
     const pausedInMode = Boolean(pauseReason);
     const health = this.getCachedHealth(def);
     const wgerCfg = def.id === 'wger' ? cfg?.connectorsConfig?.wger : null;
@@ -1081,7 +1430,7 @@ class ConnectorsEngine {
     return item;
   }
 
-  listConnectors({ mode = 'chat', ephemeral = false, torQuarantined = false } = {}) {
+  listConnectors({ mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
     const stateMap = this.getEnabledStateMap();
     const defs = this.allDefinitions();
     const cfg = this.getConfig() || {};
@@ -1091,6 +1440,7 @@ class ConnectorsEngine {
       cfg,
       mode,
       ephemeral,
+      isCloud,
       torQuarantined,
     }));
 
@@ -1671,7 +2021,7 @@ class ConnectorsEngine {
   }
 
   detectAutoConnectors(text, activeItems = []) {
-    const q = String(text || '').trim();
+    const q = normalizeFuzzyRu(text);
     if (!q || GREETING_ONLY_RE.test(q)) return [];
     const activeById = new Map(
       (Array.isArray(activeItems) ? activeItems : [])
@@ -1690,31 +2040,86 @@ class ConnectorsEngine {
   }
 
   buildConnectorHints({ mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
-    const catalog = this.listConnectors({ mode, ephemeral, torQuarantined });
+    const catalog = this.listConnectors({ mode, ephemeral, isCloud, torQuarantined });
     const eligible = catalog.items.filter((i) => i.enabled && !i.pausedInMode && !(isCloud && i.localOnly));
     if (eligible.length === 0) return '';
 
-    const prefix = 'Если нужен внешний источник, ответь одной строкой [[use:<id> <запрос>]]. Коннекторы: ';
-    const ids = [];
-    for (const item of eligible) {
-      const candidate = `${prefix}${[...ids, item.id].join(', ')}.`;
-      if (estimateTokens(candidate) > MAX_HINTS_TOKENS) break;
-      ids.push(item.id);
+    const header = isCloud
+      ? 'Если нужен внешний источник, ответь одной строкой [[use:<id> <запрос>]]. Коннекторы: '
+      : 'У тебя ЕСТЬ инструменты (вызывай function calls или [[use:<id> <запрос>]]). НЕ отказывай фразой «нет доступа» и не вываливай код вместо вызова:';
+    if (isCloud) {
+      const ids = [];
+      for (const item of eligible) {
+        const candidate = `${header}${[...ids, item.id].join(', ')}.`;
+        if (estimateTokens(candidate) > MAX_HINTS_TOKENS) break;
+        ids.push(item.id);
+      }
+      return ids.length ? `${header}${ids.join(', ')}.` : '';
     }
-    if (ids.length === 0) return '';
-    return `${prefix}${ids.join(', ')}.`;
+    const lines = [header];
+    for (const item of eligible) {
+      const line = `- ${item.id}: ${item.hintTopic || item.name}`;
+      const candidate = [...lines, line].join('\n');
+      if (estimateTokens(candidate) > MAX_HINTS_TOKENS) break;
+      lines.push(line);
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
   }
 
-  async executeReadOnlyQuery(def, query, { mode = 'chat', ephemeral = false, isCloud = false } = {}) {
+  async executeReadOnlyQuery(def, query, { mode = 'chat', ephemeral = false, isCloud = false, progress } = {}) {
+    // the general search log (Obsidian) only from ordinary chat: never from 18+, private, Tor or a temporary chat
+    const journal = !ephemeral && !ISOLATED_MODES.has(String(mode || 'chat').toLowerCase());
     const q = String(query || '').trim();
     const cfg = this.getConfig() || {};
+    const operation = {
+      'home-server': 'проверяю сервисы Lenovo .107',
+      'proton-pim': 'читаю локальную почту или календарь',
+      'google-workspace': 'читаю Google Workspace',
+      telegram: 'проверяю подключение Telegram',
+      'health-connect': 'читаю синхронизированные шаги, сон, пульс и HRV',
+      'gemini-notebook': 'читаю дайджест NotebookLM',
+      github: 'проверяю ветки и коммиты локальных репозиториев',
+      docker: 'проверяю контейнеры на ПК и Lenovo .107',
+      freshrss: 'читаю ленту последних статей',
+      freetube: 'ищу видео для открытия',
+      comfyui: 'проверяю ComfyUI',
+      obsidian: 'ищу заметки',
+      'nomad-kiwix': 'ищу в офлайн-библиотеке',
+      'capri-web': 'открываю браузер для поиска или чтения',
+      youtube: 'ищу ролики или читаю сведения о видео',
+      huggingface: 'ищу модели',
+      context7: 'ищу библиотеки',
+      wger: 'запрашиваю последние тренировки',
+      opennotebook: 'ищу источники в активном блокноте',
+      penpot: 'читаю активный макет',
+      presenton: 'проверяю обработчик презентаций',
+      libreoffice: 'проверяю конвертер документов',
+    }[def.id] || 'обрабатываю запрос';
+    progress?.({ phase: 'query', text: `${def.name} · ${operation}${q ? ` · «${q}»` : ''}` });
 
     switch (def.id) {
       case 'proton-pim': {
         if (typeof this.deps.pim?.read === 'function') {
-          const res = await this.deps.pim.read(q || 'последние письма и расписание на сегодня');
+          const isCal = /(?:календар|расписан|встреч|событи|план[ыа]|сегодня|завтра|недел|понедельник|вторник|сред[ау]|четверг|пятниц|суббот|воскресень)/i.test(q);
+          const isMail = /(?:почт|письм|ящик|mail|inbox)/i.test(q);
+          if (isCal && !isMail) {
+            const calQ = /^что\s+у\s+меня|расписание|какие\s+планы/i.test(q) && q.length <= 80 ? q : 'что у меня сегодня';
+            const res = await this.deps.pim.read(calQ);
+            const txt = typeof res === 'string' ? res : (res?.reply || JSON.stringify(res));
+            return { fenced: true, activitySummary: res?.activitySummary, text: txt };
+          }
+          if (isCal && isMail) {
+            const [mRes, cRes] = await Promise.all([
+              this.deps.pim.read('покажи свежие письма').catch((e) => ({ reply: `Почта: ${e.message}` })),
+              this.deps.pim.read('что у меня сегодня').catch((e) => ({ reply: `Календарь: ${e.message}` })),
+            ]);
+            const mTxt = typeof mRes === 'string' ? mRes : (mRes?.reply || JSON.stringify(mRes));
+            const cTxt = typeof cRes === 'string' ? cRes : (cRes?.reply || JSON.stringify(cRes));
+            return { fenced: true, activitySummary: [mRes?.activitySummary, cRes?.activitySummary].filter(Boolean).join(' · '), text: `${mTxt}\n\n${cTxt}` };
+          }
+          const res = await this.deps.pim.read('покажи свежие письма');
           const txt = typeof res === 'string' ? res : (res?.reply || JSON.stringify(res));
-          return { fenced: true, text: txt };
+          return { fenced: true, activitySummary: res?.activitySummary, text: txt };
         }
         return { fenced: true, text: 'Локальный PIM-сервис не подключён.' };
       }
@@ -1722,7 +2127,7 @@ class ConnectorsEngine {
       case 'google-workspace': {
         if (typeof this.deps.googleWorkspaceQuery === 'function') {
           const res = await this.deps.googleWorkspaceQuery(q);
-          return { fenced: true, text: typeof res === 'string' ? res : JSON.stringify(res) };
+          return { fenced: true, activitySummary: res?.activitySummary, text: typeof res === 'string' ? res : res?.text || JSON.stringify(res) };
         }
         const info = this.inspectGoogleWorkspace();
         return { fenced: true, text: `Google Workspace: ${info.status} (${info.detail}).` };
@@ -1730,7 +2135,7 @@ class ConnectorsEngine {
 
       case 'telegram': {
         const info = this.inspectSyncState(def);
-        return { fenced: true, text: `Telegram: ${info.status} (${info.detail}). Отправка сообщений возможна только с подтверждением.` };
+        return { fenced: true, activitySummary: info.status, text: `Telegram: ${info.status} (${info.detail}). Отправка сообщений возможна только с подтверждением.` };
       }
 
       case 'obsidian': {
@@ -1739,7 +2144,7 @@ class ConnectorsEngine {
           const text = Array.isArray(res)
             ? res.map((m) => `- ${m.title || m.relative || 'Заметка'}: ${String(m.text || m.snippet || '').slice(0, 450)}`).join('\n')
             : String(res || '');
-          return { fenced: false, text: text || 'В Obsidian по этому запросу совпадений не найдено.' };
+          return { fenced: false, activitySummary: Array.isArray(res) ? `заметок: ${res.length}` : '', text: text || 'В Obsidian по этому запросу совпадений не найдено.' };
         }
         return { fenced: false, text: 'Поиск по Obsidian Vault недоступен.' };
       }
@@ -1750,26 +2155,85 @@ class ConnectorsEngine {
           const text = Array.isArray(rows)
             ? rows.slice(0, 4).map((r) => `- ${r.title} (${r.book || 'NOMAD'}): ${String(r.snippet || '').slice(0, 320)}`).join('\n')
             : String(rows || '');
-          return { fenced: false, text: text || 'В библиотеке NOMAD/Kiwix совпадений не найдено.' };
+          return { fenced: false, activitySummary: Array.isArray(rows) ? `результатов: ${rows.length}` : '', text: text || 'В библиотеке NOMAD/Kiwix совпадений не найдено.' };
         }
         return { fenced: false, text: 'NOMAD/Kiwix не подключён.' };
       }
 
       case 'capri-web': {
+        const urlMatch = /https?:\/\/[^\s"'<>]+/i.exec(q);
+        const wantsOpen = /(?:открой|запусти)\s+(?:в\s+)?(?:браузер|сайт|ссылк|страниц)/i.test(q);
+        const wantsTabs = !urlMatch && /(?:вклад(?:ок|к)|\btabs?\b|что\s+(?:сейчас\s+)?открыто\s+в\s+браузер|открыт\S*\s+(?:страниц|сайт|вклад))/i.test(q);
+        if (wantsTabs && typeof this.deps.webTabs === 'function') {
+          try {
+            progress?.({ phase: 'read', text: 'Браузер · читаю открытые вкладки' });
+            const res = await this.deps.webTabs();
+            const tabs = Array.isArray(res?.tabs) ? res.tabs.slice(0, 15) : [];
+            const lines = tabs.map((t, idx) => `${idx + 1}. ${String(t.title || '').replace(/\s+/g, ' ').trim().slice(0, 80) || '(без заголовка)'} — ${String(t.url || '').slice(0, 220)}`);
+            return {
+              fenced: true,
+              activitySummary: `вкладок: ${tabs.length}`,
+              text: lines.length
+                ? `Открытые вкладки в браузере (${res?.browser || 'Camoufox'}):\n${lines.join('\n')}\nЧтобы прочитать страницу или скачать фото/видео, вызови web_read / web_download с нужным URL.`
+                : `В браузере (${res?.browser || 'Camoufox'}) сейчас нет открытых http/https вкладок.`,
+            };
+          } catch (err) {
+            return { fenced: true, text: `Не удалось получить список вкладок браузера: ${err.message}` };
+          }
+        }
+        if (urlMatch && typeof this.deps.webRead === 'function') {
+          try {
+            progress?.({ phase: 'read', text: `Браузер · читаю ${new URL(urlMatch[0]).hostname}` });
+            const page = await this.deps.webRead(urlMatch[0]);
+            if (wantsOpen && typeof this.deps.openSite === 'function') {
+              await this.deps.openSite(urlMatch[0]).catch(() => {});
+            }
+            const title = page?.title || urlMatch[0];
+            const text = String(page?.text || '').slice(0, 1600);
+            const mediaNote = Array.isArray(page?.media) && page.media.length
+              ? `\n\n[На странице есть ${page.media.length} медиа-файлов — для полного списка [M1..M15] и скачивания вызови web_read и web_download]`
+              : '';
+            return {
+              fenced: true,
+              activitySummary: text ? 'страница прочитана' : 'страница без текста',
+              text: `${title} — ${urlMatch[0]}\n${text || '(страница не вернула текст)'}${mediaNote}`,
+            };
+          } catch (err) {
+            if (wantsOpen && typeof this.deps.openSite === 'function') {
+              const opened = await this.deps.openSite(urlMatch[0]).catch(() => false);
+              if (opened) return { fenced: true, text: `Открыта страница в браузере: ${urlMatch[0]}` };
+            }
+            return { fenced: true, text: `Не удалось прочитать ${urlMatch[0]}: ${err.message}` };
+          }
+        }
         if (typeof this.deps.webSearch === 'function') {
-          const found = await this.deps.webSearch(q);
-          const rows = Array.isArray(found?.results) ? found.results.slice(0, 4) : [];
-          const text = rows.length
-            ? rows.map((r) => `- ${r.title || r.url} — ${r.url}${r.snippet ? `\n  ${String(r.snippet).slice(0, 220)}` : ''}`).join('\n')
+          const found = await this.deps.webSearch(q, { journal, progress });
+          const rows = Array.isArray(found?.results) ? found.results.slice(0, 5) : [];
+          const pages = Array.isArray(found?.pages) ? found.pages : [];
+          if (wantsOpen && rows[0]?.url && typeof this.deps.openSite === 'function') {
+            await this.deps.openSite(rows[0].url).catch(() => {});
+          }
+          const lines = rows.map((r, i) => {
+            const pageText = pages[i]?.text ? `\n  Фрагмент: ${String(pages[i].text).replace(/\s+/g, ' ').slice(0, 320)}` : '';
+            const snip = r.snippet ? `\n  ${String(r.snippet).slice(0, 220)}` : '';
+            return `- ${r.title || r.url} — ${r.url}${snip}${pageText}`;
+          });
+          const text = lines.length
+            ? lines.join('\n')
             : (typeof found === 'string' ? found : 'В веб-поиске результатов нет.');
-          return { fenced: true, text };
+          return { fenced: true, activitySummary: Array.isArray(found?.results) ? `результатов: ${found.results.length}` : '', text };
         }
         return { fenced: true, text: 'Веб-поиск Capri Web недоступен.' };
       }
 
       case 'science-search': {
-        const term = q.replace(/^(?:найди|поищи|статьи|научные)\s+/i, '').trim() || 'longevity';
+        const term = q
+          .replace(/(?:^|\s)(?:найди|поищи|покажи|научные|научную|статьи|статью|исследования|работы|публикации|про|о|об|по|на\s+тему|в\s+pubmed|в\s+openalex)(?=\s|$)/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || 'longevity';
         const parts = [];
+        let articles = 0;
+        progress?.({ phase: 'search', text: `OpenAlex · ищу «${term}»` });
         try {
           const oaRes = await this.fetchImpl(
             `https://api.openalex.org/works?search=${encodeURIComponent(term)}&per-page=3&select=id,title,publication_year,cited_by_count,doi`,
@@ -1779,12 +2243,14 @@ class ConnectorsEngine {
             const oaJson = await oaRes.json();
             const works = Array.isArray(oaJson?.results) ? oaJson.results : [];
             if (works.length) {
+              articles += works.length;
               parts.push('OpenAlex:\n' + works.map((w) => `- ${w.title} (${w.publication_year || '?'}, цит.: ${w.cited_by_count ?? 0}) ${w.doi || w.id || ''}`).join('\n'));
             }
           }
         } catch {}
 
         try {
+          progress?.({ phase: 'search', text: `PubMed · ищу «${term}»`, logoId: activityLogo('pubmed') });
           const pmSearchRes = await this.fetchImpl(
             `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=3&term=${encodeURIComponent(term)}`,
             { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
@@ -1803,6 +2269,7 @@ class ConnectorsEngine {
                   const doc = sumJson?.result?.[pmid];
                   return doc ? `- [PMID ${pmid}] ${doc.title} (${doc.pubdate || '?'})` : null;
                 }).filter(Boolean);
+                articles += lines.length;
                 if (lines.length) parts.push('PubMed:\n' + lines.join('\n'));
               }
             }
@@ -1811,6 +2278,7 @@ class ConnectorsEngine {
 
         return {
           fenced: true,
+          activitySummary: `получено статей: ${articles}`,
           text: parts.length ? parts.join('\n\n') : `По запросу «${term}» статьи в OpenAlex/PubMed не найдены или API недоступен.`,
         };
       }
@@ -1831,10 +2299,11 @@ class ConnectorsEngine {
           };
         }
         if (typeof this.deps.webSearch === 'function') {
-          const found = await this.deps.webSearch(`site:youtube.com ${q}`);
+          const found = await this.deps.webSearch(`site:youtube.com ${q}`, { journal, progress });
           const rows = Array.isArray(found?.results) ? found.results.slice(0, 3) : [];
           return {
             fenced: true,
+            activitySummary: `роликов: ${rows.length}`,
             text: rows.length
               ? rows.map((r) => `- ${r.title || r.url} — ${r.url}`).join('\n')
               : 'Ролики YouTube по запросу не найдены.',
@@ -1847,7 +2316,7 @@ class ConnectorsEngine {
         const digestPath = this.notebookDigestFile();
         if (fs.existsSync(digestPath)) {
           const body = fs.readFileSync(digestPath, 'utf8');
-          return { fenced: false, text: body.slice(0, MAX_SNIPPET_CHARS) };
+          return { fenced: false, activitySummary: 'локальный дайджест прочитан', text: body.slice(0, MAX_SNIPPET_CHARS) };
         }
         const built = this.buildNotebookDigest();
         return {
@@ -1862,6 +2331,7 @@ class ConnectorsEngine {
           if (!fs.existsSync(path.join(repo, '.git'))) continue;
           const name = path.basename(repo);
           try {
+            progress?.({ phase: 'read', text: `Git · проверяю ветку и последние коммиты в ${name}` });
             const [st, lg] = this.execGitImpl
               ? await Promise.all([this.execGitImpl(repo, ['status', '-sb']), this.execGitImpl(repo, ['log', '-5', '--oneline'])])
               : await Promise.all([
@@ -1873,11 +2343,14 @@ class ConnectorsEngine {
             lines.push(`### ${name}\nОшибка git: ${err.message}`);
           }
         }
-        return { fenced: false, text: lines.length ? lines.join('\n\n') : 'Локальные Git-репозитории не найдены.' };
+        return { fenced: false, activitySummary: `проверено репозиториев: ${lines.length}`, text: lines.length ? lines.join('\n\n') : 'Локальные Git-репозитории не найдены.' };
       }
 
       case 'huggingface': {
-        const term = q.replace(/^(?:найди|модели|gguf|на|hf)\s+/gi, '').trim() || 'qwen';
+        const term = q
+          .replace(/(?:^|\s)(?:найди|поищи|покажи|модель|модели|на|в|с|хаггингфейс|хаггинг\s*фейс|huggingface|hugging\s*face|hf|gguf)(?=\s|$)/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || 'qwen';
         const res = await this.fetchImpl(
           `https://huggingface.co/api/models?search=${encodeURIComponent(term)}&limit=5&sort=downloads`,
           { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
@@ -1887,6 +2360,7 @@ class ConnectorsEngine {
         const items = Array.isArray(rows) ? rows.slice(0, 5) : [];
         return {
           fenced: true,
+          activitySummary: `моделей: ${items.length}`,
           text: items.length
             ? items.map((m) => `- ${m.id || m.modelId} · downloads: ${m.downloads ?? 0} · likes: ${m.likes ?? 0}`).join('\n')
             : `Модели по запросу «${term}» не найдены.`,
@@ -1905,6 +2379,7 @@ class ConnectorsEngine {
           const libs = Array.isArray(data?.results) ? data.results.slice(0, 4) : (Array.isArray(data) ? data.slice(0, 4) : []);
           return {
             fenced: true,
+            activitySummary: `библиотек: ${libs.length}`,
             text: libs.length
               ? libs.map((l) => `- ${l.title || l.name || l.id}: ${l.description || l.id || ''}`).join('\n')
               : `Библиотеки по запросу «${term}» не найдены.`,
@@ -1954,7 +2429,7 @@ class ConnectorsEngine {
             : null,
           data.notes ? `- Заметка: ${data.notes}` : null,
         ].filter(Boolean);
-        return { fenced: false, text: lines.join('\n') };
+        return { fenced: false, activitySummary: `полей в сводке: ${Math.max(0, lines.length - 1)}`, text: lines.join('\n') };
       }
 
       case 'wger': {
@@ -1970,10 +2445,360 @@ class ConnectorsEngine {
         const rows = Array.isArray(json?.results) ? json.results.slice(0, 5) : [];
         return {
           fenced: false,
+          activitySummary: `получено тренировок: ${rows.length}`,
           text: rows.length
             ? `Тренировки Wger:\n${rows.map((w) => `- ${w.name || w.id} (${w.creation_date || ''})`).join('\n')}`
             : 'Тренировки в Wger не найдены.',
         };
+      }
+
+      case 'opennotebook': {
+        try {
+          const nbRes = await this.fetchImpl('http://127.0.0.1:5055/api/notebooks', {
+            signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+          });
+          if (!nbRes.ok) return { fenced: false, text: `OpenNotebook вернул HTTP ${nbRes.status}.` };
+          const rawNb = await nbRes.json();
+          const notebooks = Array.isArray(rawNb) ? rawNb : (Array.isArray(rawNb?.value) ? rawNb.value : []);
+          const active = notebooks.filter((n) => !n.archived);
+          if (!active.length) return { fenced: false, text: 'В OpenNotebook нет активных блокнотов.' };
+          const target = active[0];
+          const srcRes = await this.fetchImpl(
+            `http://127.0.0.1:5055/api/sources?notebook_id=${encodeURIComponent(target.id)}&limit=50&offset=0`,
+            { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) },
+          );
+          const rawSrc = srcRes.ok ? await srcRes.json() : [];
+          const sources = Array.isArray(rawSrc) ? rawSrc : (Array.isArray(rawSrc?.value) ? rawSrc.value : []);
+          const terms = q.toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
+          const matched = terms.length
+            ? sources.filter((s) => terms.some((t) => `${s.title || ''} ${s.full_text || ''}`.toLowerCase().includes(t)))
+            : sources;
+          const picks = (matched.length ? matched : sources).slice(0, 8);
+          const lines = [
+            `OpenNotebook (блокнотов: ${active.length}, основной: «${target.name}», источников: ${sources.length}):`,
+            ...picks.map((s) => `- ${s.title || s.id}${s.full_text ? `: ${String(s.full_text).replace(/\s+/g, ' ').slice(0, 220)}` : ''}`),
+          ];
+          return { fenced: false, activitySummary: `блокнотов: ${active.length} · источников по запросу: ${matched.length}`, text: lines.join('\n') };
+        } catch (err) {
+          return { fenced: false, text: `OpenNotebook (:5055) не отвечает: ${err.message}. Проверь стек OpenNotebook в Docker.` };
+        }
+      }
+
+      case 'freshrss': {
+        const base = String(cfg.freshrssUrl || 'http://192.168.0.107:8082').replace(/\/+$/, '');
+        const decodeHtml = (s) => String(s || '')
+          .replace(/&amp;/gi, '&')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
+          .replace(/&quot;/gi, '"')
+          .replace(/&#0*39;|&apos;/gi, "'")
+          .replace(/&nbsp;|\u00a0/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const parseFeeds = (html) => {
+          const seen = new Map();
+          const feedRe = /href="[^"]*get=f_(\d+)[^"]*"[^>]*>([\s\S]{1,300}?)<\/a>/gi;
+          let m;
+          while ((m = feedRe.exec(html)) !== null) {
+            const id = m[1];
+            const name = decodeHtml(m[2]);
+            if (id && name && !seen.has(id)) seen.set(id, { id, name });
+          }
+          return [...seen.values()];
+        };
+        const parseItems = (html, limit = 15) => {
+          const items = [];
+          const seenTitles = new Set();
+          const ulRe = /<ul[^>]*\bflux_header\b([^>]*)>([\s\S]*?)<\/ul>/gi;
+          let um;
+          while ((um = ulRe.exec(html)) !== null && items.length < limit) {
+            const attrs = um[1] || '';
+            const body = um[2] || '';
+            const siteMatch = attrs.match(/data-website-name="([^"]+)"/i) || body.match(/<span[^>]*class="[^"]*websiteName[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+            const titleLinkMatch = body.match(/<a[^>]*\bhref="([^"]+)"[^>]*\bclass="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]{3,320}?)<\/a>/i)
+              || body.match(/<a[^>]*\bclass="[^"]*\btitle\b[^"]*"[^>]*\bhref="([^"]+)"[^>]*>([\s\S]{3,320}?)<\/a>/i);
+            if (!titleLinkMatch) continue;
+            const link = decodeHtml(titleLinkMatch[1]).replace(/\s+/g, '');
+            const title = decodeHtml(titleLinkMatch[2]);
+            if (!title || seenTitles.has(title)) continue;
+            seenTitles.add(title);
+            items.push({ feed: siteMatch ? decodeHtml(siteMatch[1]) : 'RSS', title, link });
+          }
+          if (items.length > 0) return items;
+          const legacyRe = /class="[^"]*(?:item_title|flux_header)[^"]*"[^>]*>([\s\S]{3,160}?)<\/a>/gi;
+          let lm;
+          while ((lm = legacyRe.exec(html)) !== null && items.length < limit) {
+            const title = decodeHtml(lm[1]);
+            if (title && !seenTitles.has(title)) {
+              seenTitles.add(title);
+              items.push({ feed: '', title, link: '' });
+            }
+          }
+          return items;
+        };
+        const stopWords = new Set([
+          'покажи', 'найди', 'поищи', 'глянь', 'прочитай', 'проверь', 'дай', 'выведи', 'список',
+          'новость', 'новости', 'новостей', 'статья', 'статьи', 'статей', 'заголовок', 'заголовка', 'заголовки', 'заголовков',
+          'лента', 'ленты', 'ленту', 'ленте', 'подписка', 'подписки', 'подписках', 'фид', 'фида', 'фиды', 'рсс', 'rss', 'freshrss',
+          'свежие', 'свежих', 'последние', 'последних', 'первых', 'актуальные', 'главные', 'нового', 'новые', 'там', 'что', 'какие', 'есть',
+          'из', 'в', 'во', 'на', 'по', 'про', 'о', 'об', 'за', 'от', 'для', 'с', 'и',
+        ]);
+        const pickClause = (rawQuery, feeds = []) => {
+          const parts = String(rawQuery || '').split(/(?:\s+и\s+|[,;])/i).map((p) => p.trim()).filter(Boolean);
+          if (parts.length <= 1) return String(rawQuery || '');
+          const scored = parts.map((p) => {
+            const lower = p.toLowerCase();
+            let s = /freshrss|рсс|\brss\b|лент|стат|заголов|новост/i.test(lower) ? 2 : 0;
+            for (const f of feeds) {
+              const firstWord = f.name.toLowerCase().split(/[\s—–-]+/).find((w) => w.length >= 4);
+              if (firstWord && lower.includes(firstWord)) s += 4;
+            }
+            return { p, s };
+          }).sort((a, b) => b.s - a.s);
+          return scored[0]?.s > 0 ? scored[0].p : String(rawQuery || '');
+        };
+        const planQuery = (rawQuery, feeds = []) => {
+          const scoped = pickClause(rawQuery, feeds);
+          const clean = scoped.replace(/[«»"'`?!.,:;()[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+          const rawTokens = clean ? clean.split(' ').filter(Boolean) : [];
+          const tokens = rawTokens.filter((t) => !/^\d+$/.test(t) && !stopWords.has(t.toLowerCase()));
+          const lowerQ = tokens.join(' ').toLowerCase();
+          let bestFeed = null;
+          let bestScore = 0;
+          let matchedTokens = new Set();
+          if (tokens.length > 0 && feeds.length > 0) {
+            for (const f of feeds) {
+              const fTokens = f.name.toLowerCase().replace(/[—–\-().,/]/g, ' ').split(/\s+/).filter((w) => w.length >= 3);
+              let score = 0;
+              const hits = new Set();
+              for (const qt of tokens) {
+                const ql = qt.toLowerCase();
+                if (ql.length < 3) continue;
+                for (const ft of fTokens) {
+                  if (ft === ql || (ql.length >= 4 && (ft.startsWith(ql) || ql.startsWith(ft)))) {
+                    score += ql.length >= 5 ? 3 : 2;
+                    hits.add(ql);
+                    break;
+                  }
+                }
+              }
+              if (f.name.toLowerCase() === lowerQ) score += 10;
+              if (score > bestScore) {
+                bestScore = score;
+                bestFeed = f;
+                matchedTokens = hits;
+              }
+            }
+          }
+          if (bestScore < 2) {
+            bestFeed = null;
+            matchedTokens = new Set();
+          }
+          const searchTokens = tokens.filter((t) => !matchedTokens.has(t.toLowerCase()));
+          return { feed: bestFeed, searchTerm: searchTokens.join(' ').trim() };
+        };
+
+        let httpStatus = 0;
+        let httpErr = '';
+        let rootFeeds = [];
+        try {
+          const res = await this.fetchImpl(`${base}/i/`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+          httpStatus = res.status;
+          if (res.ok) {
+            const rootHtml = await res.text();
+            const isLoginHtml = /action="[^"]*c=auth&(?:amp;)?a=login"/i.test(rootHtml);
+            if (!isLoginHtml) {
+              rootFeeds = parseFeeds(rootHtml);
+              const plan = planQuery(q, rootFeeds);
+              let targetHtml = rootHtml;
+              if (plan.feed || plan.searchTerm) {
+                const params = new URLSearchParams({ a: 'normal' });
+                if (plan.feed) params.set('get', `f_${plan.feed.id}`);
+                if (plan.searchTerm) params.set('search', plan.searchTerm);
+                progress?.({
+                  phase: 'search',
+                  text: `FreshRSS · ${plan.feed ? `${plan.feed.name} · ` : ''}${plan.searchTerm ? `ищу «${plan.searchTerm}»` : 'читаю ленту'}`,
+                });
+                const fRes = await this.fetchImpl(`${base}/i/?${params.toString()}`, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+                httpStatus = fRes.status;
+                if (fRes.ok) targetHtml = await fRes.text();
+              }
+              const items = parseItems(targetHtml, 15);
+              if (items.length > 0) {
+                const lines = items.map((it) => {
+                  if (it.feed && it.link) return `- [${it.feed}] ${it.title} (${it.link})`;
+                  if (it.feed) return `- [${it.feed}] ${it.title}`;
+                  return `- ${it.title}`;
+                });
+                const scope = [
+                  plan.feed ? `лента «${plan.feed.name}»` : '',
+                  plan.searchTerm ? `поиск «${plan.searchTerm}»` : '',
+                ].filter(Boolean).join(', ') || 'свежие заголовки';
+                return {
+                  fenced: true,
+                  activitySummary: `получено статей: ${items.length}`,
+                  text: `FreshRSS (${base}, ${scope}):\n${lines.join('\n')}`,
+                };
+              }
+              if (plan.feed || plan.searchTerm) {
+                return {
+                  fenced: true,
+                  activitySummary: 'статей не найдено: 0',
+                  text: `FreshRSS (${base}): по запросу${plan.feed ? ` в ленте «${plan.feed.name}»` : ''}${plan.searchTerm ? ` «${plan.searchTerm}»` : ''} статей не найдено.`,
+                };
+              }
+            }
+          }
+        } catch (err) {
+          httpErr = err?.message || 'ошибка HTTP';
+        }
+
+        // Fallback: read-only SQLite SELECT inside capri-stack-freshrss-1 via SSH + php PDO
+        const keyPath = path.join(os.homedir(), '.ssh', 'capri_server');
+        const hasCustomExec = this.execFileImpl !== runExecFile;
+        if (hasCustomExec || fs.existsSync(keyPath)) {
+          try {
+            progress?.({ phase: 'read', text: 'FreshRSS · читаю последние статьи из контейнера на Lenovo .107' });
+            const sqlPlan = planQuery(q, rootFeeds);
+            const whereParts = [];
+            const sqlParams = [];
+            if (sqlPlan.searchTerm) {
+              whereParts.push('(e.title LIKE ? OR f.name LIKE ?)');
+              sqlParams.push(`%${sqlPlan.searchTerm}%`, `%${sqlPlan.searchTerm}%`);
+            }
+            const whereSql = whereParts.length ? `WHERE ${whereParts.join(' AND ')} ` : '';
+            const phpCode = sqlParams.length
+              ? `$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $stmt = $db->prepare("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ${whereSql}ORDER BY e.date DESC LIMIT 15"); $stmt->execute(json_decode(base64_decode("${Buffer.from(JSON.stringify(sqlParams), 'utf8').toString('base64')}"), true)); echo json_encode($stmt->fetchAll(PDO::FETCH_ASSOC), JSON_UNESCAPED_UNICODE);`
+              : '$db = new PDO("sqlite:/var/www/FreshRSS/data/users/DeNatrix/db.sqlite", null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]); $rows = $db->query("SELECT e.title, e.link, f.name AS feed FROM entry e LEFT JOIN feed f ON e.id_feed = f.id ORDER BY e.date DESC LIMIT 15")->fetchAll(PDO::FETCH_ASSOC); echo json_encode($rows, JSON_UNESCAPED_UNICODE);';
+            const b64 = Buffer.from(phpCode, 'utf8').toString('base64');
+            const remoteCmd = `docker exec capri-stack-freshrss-1 php -r 'eval(base64_decode("${b64}"));'`;
+            const sshArgs = [
+              '-o', 'BatchMode=yes',
+              '-o', 'ConnectTimeout=6',
+              '-i', keyPath,
+              'danyal@192.168.0.107',
+              remoteCmd,
+            ];
+            const out = await this.execFileImpl('ssh', sshArgs, { timeout: HTTP_TIMEOUT_MS, maxBuffer: 256 * 1024 });
+            const rows = JSON.parse(String(out?.stdout || '[]').trim() || '[]');
+            if (Array.isArray(rows) && rows.length > 0) {
+              const lines = rows.slice(0, 15).map((r) => {
+                const feed = String(r?.feed || 'RSS').replace(/\s+/g, ' ').trim().slice(0, 48);
+                const title = String(r?.title || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+                const link = String(r?.link || '').replace(/&amp;/g, '&').replace(/\s+/g, '').slice(0, 180);
+                return link ? `- [${feed}] ${title} (${link})` : `- [${feed}] ${title}`;
+              });
+              return {
+                fenced: true,
+                activitySummary: `получено статей: ${lines.length}`,
+                text: `FreshRSS (SQLite, последние ${lines.length}):\n${lines.join('\n')}`,
+              };
+            }
+          } catch (sshErr) {
+            if (httpErr) {
+              return { fenced: true, text: `FreshRSS (.107:8082) недоступен: ${httpErr}; SSH-резерв: ${sshErr.message}` };
+            }
+          }
+        }
+
+        if (httpErr) {
+          return { fenced: true, text: `FreshRSS (.107:8082) недоступен: ${httpErr}` };
+        }
+        if (httpStatus && httpStatus !== 200) {
+          return { fenced: true, text: `FreshRSS (${base}) вернул HTTP ${httpStatus}.` };
+        }
+        return {
+          fenced: true,
+          text: `FreshRSS работает (${base}), но публичная лента требует входа в веб-интерфейс (или включи чтение без пароля для LAN).`,
+        };
+      }
+
+      case 'freetube': {
+        if (typeof this.deps.openFreeTube === 'function') {
+          const res = await this.deps.openFreeTube(q || 'ComfyUI tutorial');
+          if (!res) return { fenced: false, text: 'Укажи, какое видео найти для FreeTube.' };
+          const title = res.title || q || 'поиск YouTube';
+          return {
+            fenced: false,
+            text: res.player === 'FreeTube'
+              ? `Запустила в FreeTube: «${title}»${res.url ? ` (${res.url})` : ''}`
+              : `Открыто в браузере (FreeTube.exe не найден): «${title}»${res.url ? ` (${res.url})` : ''}`,
+          };
+        }
+        return { fenced: false, text: 'Обработчик FreeTube не подключён.' };
+      }
+
+      case 'penpot': {
+        if (typeof this.deps.penpotQuery === 'function') {
+          const out = await this.deps.penpotQuery(q);
+          return { fenced: true, text: String(out || 'Penpot MCP не вернул данных.') };
+        }
+        return { fenced: true, text: 'Penpot MCP (:4401) не подключён.' };
+      }
+
+      case 'presenton': {
+        if (typeof this.deps.presentonCreate === 'function') {
+          const out = await this.deps.presentonCreate(q);
+          return { fenced: false, text: String(out || 'Presenton не вернул результата.') };
+        }
+        return { fenced: false, text: 'Presenton (:5100) вызывается через инструмент presenton_create.' };
+      }
+
+      case 'comfyui': {
+        const drawWant = /(?:сгенерир|нарисуй|сделай\s+картин|скинь\s+фото|выполни\s+генерац)/i.test(q);
+        if (drawWant && typeof this.deps.generateImage === 'function') {
+          const out = await this.deps.generateImage(q, { progress });
+          return { fenced: false, text: String(out || 'Генерация ComfyUI выполнена.') };
+        }
+        const st = typeof this.deps.comfyStatus === 'function' ? this.deps.comfyStatus() : null;
+        return {
+          fenced: false,
+          text: st?.installed
+            ? `ComfyUI Desktop установлен (${st.running ? 'сейчас запущен на порту Comfy' : 'готов к автозапуску при генерации, VRAM 8 ГБ делится с Ollama'}). Для запуска генерации опиши кадр или попроси «нарисуй ...».`
+            : 'ComfyUI Desktop не найден на этом ПК.',
+        };
+      }
+
+      case 'libreoffice': {
+        const pathMatch = /(?:[A-Za-z]:\\[^\s"'<>]+|\/[^\s"'<>]+)/.exec(q);
+        const fmtMatch = /\b(pdf|docx|png|txt)\b/i.exec(q);
+        if (pathMatch && typeof this.deps.convertDocument === 'function') {
+          const out = await this.deps.convertDocument({
+            inputPath: pathMatch[0],
+            targetFormat: fmtMatch ? fmtMatch[1].toLowerCase() : 'pdf',
+          });
+          return {
+            fenced: false,
+            text: out?.ok
+              ? `Сконвертировано (${out.format}): ${out.outputPath} (${out.bytes || 0} байт)`
+              : `Ошибка конвертации: ${out?.error || 'не удалось'}`,
+          };
+        }
+        const ok = typeof this.deps.hasLibreOffice === 'function' ? Boolean(this.deps.hasLibreOffice()) : false;
+        return {
+          fenced: false,
+          text: ok
+            ? 'LibreOffice (soffice.exe) и конвейер документов готовы: укажи путь к файлу и формат (pdf / docx / png / txt) для конвертации.'
+            : 'LibreOffice (soffice.exe) не найден на ПК.',
+        };
+      }
+
+      case 'docker': {
+        if (typeof this.deps.dockerEngine?.getStatus === 'function') {
+          const st = await this.deps.dockerEngine.getStatus({ refresh: true });
+          const fmtHost = (name, host) => {
+            if (!(host?.online ?? host?.available)) return `${name}: недоступен`;
+            const up = (host.stacks || []).filter((s) => s.running).map((s) => `${s.name}${s.port ? ` (:${s.port})` : ''}`);
+            const down = (host.stacks || []).filter((s) => !s.running).map((s) => s.name);
+            return `${name} — запущены: ${up.join(', ') || 'нет'}; остановлены: ${down.join(', ') || 'нет'}`;
+          };
+          return {
+            fenced: false,
+            text: [fmtHost('ПК', st.pc), fmtHost('Lenovo .107', st.lenovo)].join('\n'),
+          };
+        }
+        return { fenced: false, text: 'Docker-движок не подключён.' };
       }
 
       default: {
@@ -1998,11 +2823,11 @@ class ConnectorsEngine {
     }
   }
 
-  async queryConnector({ id, query = '', mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false } = {}) {
+  async queryConnector({ id, query = '', mode = 'chat', ephemeral = false, isCloud = false, torQuarantined = false, progress } = {}) {
     const def = this.findDefinition(id);
     if (!def) return { ok: false, error: `Коннектор «${id}» не найден.` };
 
-    const catalog = this.listConnectors({ mode, ephemeral, torQuarantined });
+    const catalog = this.listConnectors({ mode, ephemeral, isCloud, torQuarantined });
     const item = catalog.items.find((i) => i.id === def.id);
     if (!item?.enabled) return { ok: false, error: `Коннектор «${def.name}» выключен.` };
     if (item.pausedInMode) return { ok: false, error: item.pauseReason || `Коннектор «${def.name}» на паузе в этом режиме.` };
@@ -2010,14 +2835,22 @@ class ConnectorsEngine {
       return { ok: false, error: `Локальный коннектор «${def.name}» запрещён для облачных моделей.` };
     }
 
+    const queryTimeoutMs = ['capri-web', 'youtube'].includes(def.id)
+      ? Math.max(TURN_CONNECTOR_TIMEOUT_MS, 45000)
+      : def.id === 'nomad-kiwix'
+        ? Math.max(TURN_CONNECTOR_TIMEOUT_MS, 32000)
+        : (['comfyui', 'libreoffice', 'docker', 'opennotebook'].includes(def.id)
+          ? Math.max(TURN_CONNECTOR_TIMEOUT_MS, TOOL_QUERY_TIMEOUT_MS)
+          : HTTP_TIMEOUT_MS);
     try {
       const res = await withTimeout(
-        this.executeReadOnlyQuery(def, query, { mode, ephemeral, isCloud }),
-        HTTP_TIMEOUT_MS,
+        this.executeReadOnlyQuery(def, query, { mode, ephemeral, isCloud, progress }),
+        queryTimeoutMs,
         def.id,
       );
       const formatted = res.fenced ? fenceUntrusted(def.id, res.text) : String(res.text || '').slice(0, MAX_SNIPPET_CHARS);
-      return { ok: true, id: def.id, fenced: Boolean(res.fenced), reply: formatted };
+      return { ok: true, id: def.id, fenced: Boolean(res.fenced), reply: formatted,
+        activityLabel: safeText(`${def.name} · ${res.activitySummary || 'ответ получен'}`, 120) };
     } catch (err) {
       return { ok: false, id: def.id, error: err?.message || 'Ошибка чтения коннектора.' };
     }
@@ -2033,7 +2866,7 @@ class ConnectorsEngine {
     onActivity,
   } = {}) {
     const { ids: mentionedIds, cleanedText } = this.parseConnectorMentions(text);
-    const catalog = this.listConnectors({ mode, ephemeral, torQuarantined });
+    const catalog = this.listConnectors({ mode, ephemeral, isCloud, torQuarantined });
     const byId = new Map(catalog.items.map((i) => [i.id, i]));
 
     const isAllowed = (item) => Boolean(item && item.enabled && !item.pausedInMode && !(isCloud && item.localOnly));
@@ -2061,15 +2894,68 @@ class ConnectorsEngine {
       const results = await Promise.all(selectedIds.map(async (id) => {
         const def = this.findDefinition(id);
         if (!def) return null;
+        const stepId = `connector-ctx-${def.id}`;
+        const stepIcon = ICON_BY_CONNECTOR[def.id] || 'attach';
+        const logoId = activityLogo(def.id);
+        let last = -Infinity;
+        let finished = false;
+        const progress = ({ text, logoId: phaseLogo }) => {
+          if (!onActivity || finished || performance.now() - last < 500) return;
+          last = performance.now();
+          try { onActivity({
+            id: stepId,
+            kind: 'connector',
+            name: def.id,
+            icon: stepIcon,
+            logoId: phaseLogo || logoId,
+            label: safeText(text, 120),
+            detail: { input: safeText(queryInput, 200) },
+            state: 'running',
+          }); } catch {}
+        };
+        const stepTimeout = ['capri-web', 'youtube'].includes(def.id)
+          ? Math.max(timeoutMs, 45000)
+          : def.id === 'nomad-kiwix'
+            ? Math.max(timeoutMs, 32000)
+            : (['comfyui', 'libreoffice', 'docker', 'opennotebook'].includes(def.id)
+              ? Math.max(timeoutMs, TOOL_QUERY_TIMEOUT_MS)
+              : timeoutMs);
         try {
           const out = await withTimeout(
-            this.executeReadOnlyQuery(def, queryInput, { mode, ephemeral, isCloud }),
-            timeoutMs,
+            this.executeReadOnlyQuery(def, queryInput, { mode, ephemeral, isCloud, progress }),
+            stepTimeout,
             def.id,
           );
+          finished = true;
           const body = out.fenced ? fenceUntrusted(def.id, out.text) : String(out.text || '').slice(0, MAX_SNIPPET_CHARS);
+          try {
+            onActivity?.({
+              id: stepId,
+              kind: 'connector',
+              name: def.id,
+              icon: stepIcon,
+              logoId,
+              label: safeText(`${def.name} · ${out.activitySummary || 'ответ получен'}`, 120),
+              detail: { input: queryInput.slice(0, 200) },
+              state: 'done',
+            });
+          } catch {}
           return { id: def.id, name: def.name, body };
         } catch (err) {
+          finished = true;
+          try {
+            onActivity?.({
+              id: stepId,
+              kind: 'connector',
+              name: def.id,
+              icon: stepIcon,
+              logoId,
+              label: def.name,
+              detail: { input: queryInput.slice(0, 200) },
+              error: err?.message || 'ошибка',
+              state: 'failed',
+            });
+          } catch {}
           return {
             id: def.id,
             name: def.name,
@@ -2107,11 +2993,14 @@ module.exports = {
   ConnectorsEngine,
   CONNECTOR_CATEGORIES,
   CURATED_CONNECTORS,
+  CONNECTOR_IDS,
+  ICON_BY_CONNECTOR,
   STATUS_LABELS,
   HEALTH_TTL_MS,
   MAX_HINTS_TOKENS,
   isIsolatedMode,
   fenceUntrusted,
+  resolveConnectorAlias,
   parseModelUseTag,
   stripModelUseTags,
   sanitizeDigestMarkdown,

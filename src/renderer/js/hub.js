@@ -336,11 +336,62 @@ host.onPlansChanged(() => {
 
 const gridEl = document.querySelector('.gallery__grid');
 const bigEl = document.querySelector('.gallery__big');
+const bigActionsEl = bigEl.querySelector('.gallery__actions');
+let bigItem = null;
 document.querySelector('.gallery__note').textContent = t.galleryNote;
 bigEl.addEventListener('click', () => {
   bigEl.hidden = true;
   bigEl.querySelector('video')?.pause();
+  bigItem = null;
 });
+if (bigActionsEl) bigActionsEl.addEventListener('click', (e) => e.stopPropagation());
+
+function renderGalleryActions(p) {
+  if (!bigActionsEl) return;
+  bigActionsEl.replaceChildren();
+  if (!p) return;
+  if (typeof host.gallerySave === 'function') {
+    bigActionsEl.append(button(lang === 'ru' ? 'Сохранить' : 'Save', '', () => host.gallerySave(p.name)));
+  }
+  if (!p.video && typeof host.galleryCopy === 'function') {
+    const copyBtn = button(lang === 'ru' ? 'Копировать' : 'Copy', '', async () => {
+      if (await host.galleryCopy(p.name)) {
+        copyBtn.textContent = lang === 'ru' ? 'Скопировано' : 'Copied';
+        setTimeout(() => { copyBtn.textContent = lang === 'ru' ? 'Копировать' : 'Copy'; }, 1200);
+      }
+    });
+    bigActionsEl.append(copyBtn);
+  }
+  if (typeof host.galleryReveal === 'function') {
+    bigActionsEl.append(button(lang === 'ru' ? 'В папке' : 'Reveal', '', () => host.galleryReveal(p.name)));
+  }
+  if (typeof host.galleryDelete === 'function') {
+    let timer = null;
+    const delBtn = button(lang === 'ru' ? 'Удалить' : 'Delete', '', async () => {
+      if (delBtn.dataset.confirm !== '1') {
+        delBtn.dataset.confirm = '1';
+        delBtn.classList.add('is-danger');
+        delBtn.textContent = lang === 'ru' ? 'Удалить навсегда?' : 'Delete for good?';
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          delBtn.dataset.confirm = '';
+          delBtn.classList.remove('is-danger');
+          delBtn.textContent = lang === 'ru' ? 'Удалить' : 'Delete';
+        }, 2500);
+        return;
+      }
+      clearTimeout(timer);
+      const res = await host.galleryDelete(p.name);
+      if (res?.ok) {
+        bigEl.hidden = true;
+        bigEl.querySelector('video')?.pause();
+        bigItem = null;
+        loadGallery();
+      }
+    });
+    bigActionsEl.append(delBtn);
+  }
+}
 
 async function loadGallery() {
   const list = await host.galleryList().catch(() => []);
@@ -367,6 +418,8 @@ async function loadGallery() {
         bigImg.src = img.src;
       }
       bigEl.querySelector('figcaption').textContent = p.said;
+      bigItem = p;
+      renderGalleryActions(p);
       bigEl.hidden = false;
     });
     gridEl.append(item);

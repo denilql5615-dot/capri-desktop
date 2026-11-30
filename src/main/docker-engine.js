@@ -74,8 +74,8 @@ const PC_STACKS = Object.freeze([
     host: 'pc',
     name: 'Presenton',
     containers: ['presenton-presenton-1'],
-    port: 5000,
-    url: 'http://127.0.0.1:5000',
+    port: 5100,
+    url: 'http://127.0.0.1:5100',
     alwaysOn: false,
     critical: false,
     expandable: false,
@@ -96,7 +96,7 @@ const PC_STACKS = Object.freeze([
       'postiz-redis',
     ],
     port: 4007,
-    url: 'http://127.0.0.1:4007',
+    url: 'https://localhost:4007',
     alwaysOn: false,
     critical: false,
     expandable: false,
@@ -513,6 +513,7 @@ function decorateStacks(definitions, psMap, statsMap) {
       name: def.name,
       description: def.description,
       containers: [...def.containers],
+      containerStates: def.containers.map((name) => ({ name, state: psMap.get(name)?.state || 'missing' })),
       running,
       runningCount,
       totalCount: def.containers.length,
@@ -776,7 +777,7 @@ class DockerEngine {
     };
   }
 
-  async controlStack({ host, stackId, container = null, action, confirm = false } = {}) {
+  async controlStack({ host, stackId, container = null, action, confirm = false } = {}, { onVerify } = {}) {
     const validated = this.validateControlRequest({ host, stackId, container, action });
     if (!validated.ok) return validated;
 
@@ -819,6 +820,7 @@ class DockerEngine {
     }
 
     this.invalidateCache();
+    onVerify?.();
     const status = await this.getStatus({ refresh: true });
     const actionLabel = cleanAction === 'start' ? 'запущен' : cleanAction === 'stop' ? 'остановлен' : 'перезапущен';
     const targetName = cleanContainer || stack.name;

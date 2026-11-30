@@ -13,25 +13,26 @@ const { spawn, execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { PROTON_MAIL } = require('./desktop');
 const { claudeActivity, codexActivity, agyActivity } = require('./cloud-activity');
+const { isClaudeAuthError } = require('./claude-auth');
 
 // how speech-to-text spells them too; a letter just before is another word ("телеклод")
 const CLAUDE_RE = /(?<![а-яёa-z])(клод|клауд|клоуд|claude|антропик|anthropic)/i;
 const CODEX_RE = /(?<![а-яёa-z])(кодекс|кодэкс|codex)/i;
-const GEMINI_RE = /(?<![а-яёa-z])(гемини|джемини|gemini|аргон|argon|хидроген|гидроген|hydrogen|антиграв|antigravity)/i;
+const GEMINI_RE = /(?<![а-яёa-z])(гемини|джемини|gemini|карбон|carbon|аргон|argon|хидроген|гидроген|hydrogen|антиграв|antigravity)/i;
 // a model of Antigravity named at the start ("Опус, …", "Хидроген: …"): that one, first
-const AGY_RESERVE_RE = /^\s*(опус|opus|соннет|сонет|sonnet|флеш|флэш|flash|хидроген|гидроген|hydrogen|аргон|argon|осс|oss|gpt-oss)(?=\s*[,：:]|\s*$)/i;
+const AGY_RESERVE_RE = /^\s*(опус|opus|соннет|сонет|sonnet|флеш|флэш|flash|хидроген|гидроген|hydrogen|карбон|carbon|аргон|argon|осс|oss|gpt-oss)(?=\s*[,：:]|\s*$)/i;
 
 // Antigravity by how hard the task is (router tiers; the role map: vault GENESIS/Модели — роли агентов):
 //   mechanical — Flash for errands, GPT-OSS as the cheap reserve;
 //   routine    — Hydrogen (everyday code and agent work, fast), Claude Sonnet in Antigravity as a second Claude quota;
-//   complex    — Hydrogen high (its coding beats Argon's at the same cost), Opus, then Argon;
-//   deep       — Argon high (hardest reasoning and research, fewest made-up facts), Opus high, Hydrogen xhigh.
+//   complex    — Hydrogen high (its coding beats Argon's at the same cost), Opus, Carbon medium, then Argon;
+//   deep       — Carbon high (top flagship reasoning), Argon high, Opus high, Hydrogen xhigh.
 // Flash closes every chain: the last resort when the rest are out.
 const AGY_BY_TIER = {
   mechanical: ['gemini-3.8-flash-medium', 'gemini-4-hydrogen-low', 'gpt-oss-120b-medium'],
   routine: ['gemini-4-hydrogen-medium', 'claude-sonnet-5-5-medium', 'gemini-3.8-flash-high'],
-  complex: ['gemini-4-hydrogen-high', 'claude-opus-5-5-medium', 'gemini-4-argon-medium', 'gemini-3.8-flash-high'],
-  deep: ['gemini-4-argon-high', 'claude-opus-5-5-high', 'gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high'],
+  complex: ['gemini-4-hydrogen-high', 'claude-opus-5-5-medium', 'gemini-4-carbon-medium', 'gemini-4-argon-medium', 'gemini-3.8-flash-high'],
+  deep: ['gemini-4-carbon-high', 'gemini-4-argon-high', 'claude-opus-5-5-high', 'gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high'],
 };
 const agyTier = (tier) => (AGY_BY_TIER[tier] ? tier : 'routine');
 
@@ -43,11 +44,12 @@ function agyModel(text, tier = 'routine') {
   if (/^(соннет|сонет|sonnet)$/.test(name || '')) return hard ? 'claude-sonnet-5-5-high' : 'claude-sonnet-5-5-medium';
   if (/^(флеш|флэш|flash)$/.test(name || '')) return 'gemini-3.8-flash-high';
   if (/^(хидроген|гидроген|hydrogen)$/.test(name || '')) return t === 'deep' ? 'gemini-4-hydrogen-xhigh' : hard ? 'gemini-4-hydrogen-high' : 'gemini-4-hydrogen-medium';
+  if (/^(карбон|carbon)$/.test(name || '')) return t === 'mechanical' ? 'gemini-4-carbon-low' : hard ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium';
   if (/^(аргон|argon)$/.test(name || '')) return hard ? 'gemini-4-argon-high' : 'gemini-4-argon-medium';
   if (/^(осс|oss|gpt-oss)$/.test(name || '')) return 'gpt-oss-120b-medium';
   return AGY_BY_TIER[t][0];
 }
-const TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 0;
 
 // What's on this PC to make things with, so they don't spend a minute looking (Codex reads AGENTS.md,
 // Claude Code CLAUDE.md). Written once; yours to edit after that.
@@ -261,17 +263,54 @@ const exists = (file) => {
 };
 const onPath = (name) => (process.env.PATH || '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, name));
 
-/** Claude Code's executable (its native installer puts it in ~/.local/bin, often not on PATH), or null. */
+function findBinariesInTree(rootDir, exe, maxDepth = 3) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && entry.name.toLowerCase() === exe.toLowerCase()) found.push(full);
+      else if (entry.isDirectory() && depth < maxDepth) walk(full, depth + 1);
+    }
+  };
+  walk(rootDir, 0);
+  return found.sort((a, b) => {
+    try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
+  });
+}
+
+function claudeDesktopCodeRoots(appData, localAppData) {
+  const roots = [path.join(appData, 'Claude', 'claude-code')];
+  try {
+    for (const entry of fs.readdirSync(path.join(localAppData, 'Claude-Data'), { withFileTypes: true })) {
+      if (entry.isDirectory()) roots.push(path.join(localAppData, 'Claude-Data', entry.name, 'claude-code'));
+    }
+  } catch {}
+  try {
+    for (const entry of fs.readdirSync(path.join(localAppData, 'Packages'), { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.startsWith('Claude_')) {
+        roots.push(path.join(localAppData, 'Packages', entry.name, 'LocalCache', 'Roaming', 'Claude', 'claude-code'));
+      }
+    }
+  } catch {}
+  return roots;
+}
+
+/** Claude Code's executable (its native installer puts it in ~/.local/bin, or Claude Desktop keeps it under Claude-Data), or null. */
 function findClaude() {
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const desktopBuilds = claudeDesktopCodeRoots(appData, localAppData).flatMap((root) => findBinariesInTree(root, exe, 3));
   return [
     process.env.CAPRI_CLAUDE_PATH,
     path.join(home, '.local', 'bin', exe),
     path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exe),
     path.join(localAppData, 'Programs', 'claude', exe),
+    ...desktopBuilds,
     ...onPath(exe),
   ].find((c) => c && exists(c)) || null;
 }
@@ -351,37 +390,39 @@ const desktopNote = (cmd) => [
 
 const UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', CAPRI_WORKER_SUBPROCESS: '1' };
 
-// Claude: one-shot `claude -p` in her folder; edits there go through without asking (acceptEdits),
-// anything needing a yes (a command) is refused, and it says so. With `desktop`, agent-desktop is the one
-// command it may run.
-function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = null, model = null, effort = null, onQuota, onUsage, onActivity } = {}, find = findClaude) {
+// Claude: one-shot `claude -p` in her folder with full rights (bypassPermissions), plus D:\Capri when it exists.
+function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = null, model = null, effort = null, env: extraEnv = null, timeoutMs = DEFAULT_TIMEOUT_MS, onQuota, onUsage, onActivity } = {}, find = findClaude) {
   const exe = find();
-  if (!exe) return Promise.reject(new Error('Claude Code не найден на этом ПК: поставь его и войди.'));
+  if (!exe) return Promise.reject(Object.assign(new Error('Claude Code не найден на этом ПК: поставь его или подключи setup-token / API / Web Claude.'), { code: 'CLAUDE_AUTH' }));
   const cwd = workDir(cfg);
   const since = Date.now();
   const personaFile = path.join(os.tmpdir(), `capri-worker-${randomUUID()}.txt`);
   fs.writeFileSync(personaFile, [...messages.filter((m) => m.role === 'system').map((m) => m.content), folderNote(cwd),
     ...(desktop ? [desktopNote('agent-desktop')] : [])].join('\n\n'));
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
+  const args = ['-p', '--output-format', 'stream-json', '--verbose',
+    '--permission-mode', 'bypassPermissions', ...(fs.existsSync('D:\\Capri') ? ['--add-dir', 'D:\\Capri'] : []),
     '--append-system-prompt-file', personaFile, '--no-session-persistence',
     ...(onActivity ? ['--include-partial-messages'] : []),
     ...(model ? ['--model', model] : []), // the router's pick for how hard it is (router.js)
-    ...(effort ? ['--effort', effort] : []),
-    ...(desktop ? ['--allowedTools', 'Bash(agent-desktop:*)', 'Bash(agent-desktop.exe:*)'] : [])];
-  // agent-desktop on its PATH, found by name, so the one allowed command is just that; and her own home for
+    ...(effort ? ['--effort', effort] : [])];
+  // agent-desktop on its PATH, found by name; and her own home for
   // it (`home`): it refuses one whose files others could read
+  const baseEnv = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   const env = desktop
-    ? { ...process.env, ...UTF8_ENV, PATH: `${AGENT_DESKTOP_DIR}${path.delimiter}${process.env.PATH || ''}`, ...(home && { AGENT_DESKTOP_HOME: home }) }
-    : { ...process.env, ...UTF8_ENV };
+    ? { ...baseEnv, ...UTF8_ENV, PATH: `${AGENT_DESKTOP_DIR}${path.delimiter}${baseEnv.PATH || ''}`, ...(home && { AGENT_DESKTOP_HOME: home }) }
+    : { ...baseEnv, ...UTF8_ENV };
   const activity = onActivity && claudeActivity(cwd, onActivity);
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const kill = () => killTree(child);
     signal.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     let all = '';
     let result = null;
+    let firstCallPrompt = 0;
+    let lastCallPrompt = 0;
+    let lastCallEval = 0;
     let errors = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
@@ -395,6 +436,15 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
         if (activity && !signal.aborted) activity(msg);
         if (msg.type === 'rate_limit_event') onQuota?.(msg);
         if (msg.type === 'assistant') {
+          // the size of the window is the last call's input; result.usage sums every call of the run
+          // (a subagent's calls have their own window: skip them)
+          const cu = !msg.parent_tool_use_id && msg.message?.usage;
+          const prompt = cu ? (Number(cu.input_tokens) || 0) + (Number(cu.cache_creation_input_tokens) || 0) + (Number(cu.cache_read_input_tokens) || 0) : 0;
+          if (prompt > 0) {
+            if (!firstCallPrompt) firstCallPrompt = prompt;
+            lastCallPrompt = prompt;
+            lastCallEval = Number(cu.output_tokens) || 0;
+          }
           for (const block of msg.message?.content || []) {
             if (block.type !== 'text' || !block.text) continue;
             const piece = (all ? '\n' : '') + block.text;
@@ -403,15 +453,12 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
         } else if (msg.type === 'result') {
           result = msg;
           if (onUsage && (msg.usage || msg.modelUsage)) {
-            const u = msg.usage || {};
-            const promptTokens = (Number(u.input_tokens) || 0)
-              + (Number(u.cache_creation_input_tokens) || 0)
-              + (Number(u.cache_read_input_tokens) || 0);
-            const evalTokens = Number(u.output_tokens) || 0;
+            const promptTokens = lastCallPrompt;
+            const evalTokens = lastCallEval;
             const entries = msg.modelUsage && typeof msg.modelUsage === 'object' ? Object.values(msg.modelUsage) : [];
             const contextWindow = entries.map((e) => Number(e?.contextWindow) || 0).find((v) => v > 0) || null;
             if (promptTokens > 0 || evalTokens > 0 || contextWindow) {
-              try { onUsage({ promptTokens, evalTokens, ...(contextWindow && { maxTokens: contextWindow }) }); } catch {}
+              try { onUsage({ promptTokens, evalTokens, baseTokens: firstCallPrompt, ...(contextWindow && { maxTokens: contextWindow }) }); } catch {}
             }
           }
         }
@@ -424,7 +471,10 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
       clearTimeout(timer);
       if (signal.aborted) return reject(new Error('stopped'));
       const finalOut = String(result?.result || all || '').trim();
-      if (result?.is_error || /you've hit your .*limit|rate.?limit|quota exceeded/i.test(finalOut)) {
+      if (result?.is_error || /you've hit your .*limit|rate.?limit|quota exceeded/i.test(finalOut) || isClaudeAuthError(finalOut) || isClaudeAuthError(errors)) {
+        if (isClaudeAuthError(finalOut) || isClaudeAuthError(errors)) {
+          return reject(Object.assign(new Error('Claude требует повторного входа на ПК или настройки setup-token / API-ключа.'), { code: 'CLAUDE_AUTH' }));
+        }
         return reject(new Error(finalOut || 'Claude Code не справился'));
       }
       if (!result && !finalOut) return reject(new Error(errors.trim().slice(0, 300) || 'Claude Code ничего не ответил'));
@@ -438,7 +488,9 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
 
 // Codex: `codex exec` in its workspace-write sandbox. With `desktop` (a computer task, after your yes in
 // main.js handsFor): out of the sandbox, which can't see your windows, with agent-desktop to drive them.
-function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null, effort: picked = null, model = null, onUsage, onActivity } = {}, find = findCodex, spawnImpl = spawn) {
+const CODEX_TOOL_ITEMS = new Set(['command_execution', 'file_change', 'mcp_tool_call', 'web_search']);
+
+function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null, effort: picked = null, model = null, timeoutMs = DEFAULT_TIMEOUT_MS, onUsage, onActivity } = {}, find = findCodex, spawnImpl = spawn) {
   const exe = find();
   if (!exe) return Promise.reject(new Error('Codex не найден на этом ПК: поставь Codex и войди в него.'));
   const cwd = workDir(cfg);
@@ -473,9 +525,10 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     const agentMessages = [];
+    let toolSteps = 0;
     let errors = '';
     let settled = false;
     const readOutFallback = () => {
@@ -512,6 +565,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
           const step = codexActivity(msg, cwd);
           if (step) onActivity(step);
         }
+        if (msg.type === 'item.completed' && CODEX_TOOL_ITEMS.has(msg.item?.type)) toolSteps++;
         if (msg.type === 'item.completed' && msg.item?.type === 'agent_message' && typeof msg.item.text === 'string' && msg.item.text.trim()) {
           agentMessages.push(msg.item.text.trim());
         } else if (msg.type === 'error' && msg.message) {
@@ -520,10 +574,13 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
           errors = `${errors}\n${msg.error.message}`.slice(-4000);
         } else if (msg.type === 'turn.completed') {
           if (onUsage && msg.usage && typeof msg.usage === 'object') {
-            const promptTokens = Number(msg.usage.input_tokens) || 0;
-            const evalTokens = Number(msg.usage.output_tokens) || 0;
+            // usage sums the whole turn (each tool step is one more call with the whole context): with tools,
+            // the mean of one call, an estimate (parallel tools in one call make it low); with none, exact
+            const calls = toolSteps + 1;
+            const promptTokens = Math.round((Number(msg.usage.input_tokens) || 0) / calls);
+            const evalTokens = Math.round((Number(msg.usage.output_tokens) || 0) / calls);
             if (promptTokens > 0 || evalTokens > 0) {
-              try { onUsage({ promptTokens, evalTokens }); } catch {}
+              try { onUsage(calls === 1 ? { promptTokens, evalTokens, baseTokens: promptTokens } : { promptTokens, evalTokens, estimated: true }); } catch {}
             }
           }
           if (signal?.aborted) {
@@ -579,7 +636,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
   });
 }
 
-const parseAgyEvent = (line, onActivity, cwd) => {
+const parseAgyEvent = (line, onActivity, cwd, calls = null) => {
   let event;
   try {
     event = JSON.parse(line);
@@ -587,6 +644,8 @@ const parseAgyEvent = (line, onActivity, cwd) => {
     return null;
   }
   if (event?.event === 'result') return event.result;
+  const callUsage = event?.event === 'step_update' && event.step_update?.state === 'DONE' && event.step_update.usage;
+  if (calls && callUsage && typeof callUsage === 'object' && agyCallInput(callUsage) > 0) calls.push(callUsage);
   if (onActivity) {
     const step = agyActivity(event, cwd);
     if (step) onActivity(step);
@@ -594,7 +653,16 @@ const parseAgyEvent = (line, onActivity, cwd) => {
   return null;
 };
 
-function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli) {
+// one call's window is its whole input, fresh plus cached; with no step events fall back to the summed result
+const agyCallInput = (u) => (Number(u?.input_tokens ?? u?.prompt_tokens) || 0) + (Number(u?.cache_read_tokens) || 0);
+function agyUsage(calls, total) {
+  const last = calls?.at(-1);
+  if (last) return { promptTokens: agyCallInput(last), evalTokens: Number(last.output_tokens) || 0, baseTokens: agyCallInput(calls[0]) };
+  if (!total || typeof total !== 'object') return null;
+  return { promptTokens: agyCallInput(total), evalTokens: Number(total.output_tokens ?? total.completion_tokens) || 0, estimated: true };
+}
+
+function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const exe = find();
   if (!exe) return Promise.reject(new Error('Gemini CLI не найден: установи @google/gemini-cli и войди.'));
   const cwd = workDir(cfg);
@@ -613,7 +681,7 @@ function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli) {
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let out = '';
     let errors = '';
     child.stdout.setEncoding('utf8');
@@ -681,7 +749,7 @@ function createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl = spawn
     '--model', model,
     '--mode', 'accept-edits',
     '--dangerously-skip-permissions',
-    '--print-timeout', '10m',
+    '--print-timeout', '0',
   ], {
     cwd,
     env,
@@ -711,7 +779,7 @@ function createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl = spawn
       const line = entry.buffer.slice(0, nl).trim();
       entry.buffer = entry.buffer.slice(nl + 1);
       if (!line) continue;
-      const result = parseAgyEvent(line, entry.currentTurn?.onActivity, cwd);
+      const result = parseAgyEvent(line, entry.currentTurn?.onActivity, cwd, entry.currentTurn?.calls);
       if (result && entry.currentTurn) {
         entry.currentTurn.onResult(result);
       }
@@ -749,10 +817,11 @@ function askGemini(cfg, messages, onDelta, signal, {
   tier = 'routine',
   sessionId = null,
   sameProviderContiguous = false,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
   onUsage = null,
   onActivity,
 } = {}, find = findAgy, spawnImpl = spawn) {
-  if (forcedModel === 'gemini-cli-free') return askGeminiCli(cfg, messages, onDelta, signal);
+  if (forcedModel === 'gemini-cli-free') return askGeminiCli(cfg, messages, onDelta, signal, findGeminiCli, { timeoutMs });
   const exe = find();
   if (!exe) return Promise.reject(new Error('Antigravity не найден: поставь agy и войди в Google AI Pro.'));
   const cwd = workDir(cfg);
@@ -772,8 +841,10 @@ function askGemini(cfg, messages, onDelta, signal, {
     let entry = agyPool.get(key);
     if (!entry || entry.closed) {
       if (agyPool.size >= AGY_POOL_MAX) {
-        const oldest = [...agyPool.values()].sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
-        if (oldest) disposeAgyEntry(oldest.key);
+        const oldestIdle = [...agyPool.values()]
+          .filter((entryItem) => !entryItem.currentTurn)
+          .sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
+        if (oldestIdle) disposeAgyEntry(oldestIdle.key);
       }
       entry = createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl });
       agyPool.set(key, entry);
@@ -805,20 +876,22 @@ function askGemini(cfg, messages, onDelta, signal, {
         reject(new Error('stopped'));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => {
+      const timer = timeoutMs > 0 ? setTimeout(() => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
         entry.currentTurn = null;
         disposeAgyEntry(key);
         reject(new Error(`${model} не ответила за отведённое время`));
-      }, TIMEOUT_MS);
+      }, timeoutMs) : null;
       const cleanupTurn = () => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         entry.currentTurn = null;
       };
+      const turnCalls = [];
       entry.currentTurn = {
+        calls: turnCalls,
         onActivity: (step) => { if (!signal?.aborted) onActivity?.(step); },
         onResult: (result) => {
           if (settled) return;
@@ -829,12 +902,9 @@ function askGemini(cfg, messages, onDelta, signal, {
             return reject(new Error('stopped'));
           }
           const text = String(result?.response || '').trim();
-          if (onUsage && result?.usage && typeof result.usage === 'object') {
-            const promptTokens = Number(result.usage.input_tokens ?? result.usage.prompt_tokens) || 0;
-            const evalTokens = Number(result.usage.output_tokens ?? result.usage.completion_tokens) || 0;
-            if (promptTokens > 0 || evalTokens > 0) {
-              try { onUsage({ promptTokens, evalTokens }); } catch {}
-            }
+          const usage = onUsage && agyUsage(turnCalls, result?.usage);
+          if (usage && (usage.promptTokens > 0 || usage.evalTokens > 0)) {
+            try { onUsage(usage); } catch {}
           }
           if (result?.status === 'SUCCESS' && text) {
             entry.turns++;
@@ -880,14 +950,15 @@ function askGemini(cfg, messages, onDelta, signal, {
   const fastHome = agyHomeDir(cwd);
   return new Promise((resolve, reject) => {
     const child = spawnImpl(exe, ['--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--disable-slash-commands', '--model', model, '--mode', 'accept-edits', '--dangerously-skip-permissions', '--print-timeout', '10m'], {
+      '--disable-slash-commands', '--model', model, '--mode', 'accept-edits', '--dangerously-skip-permissions', '--print-timeout', '0'], {
       cwd, env: { ...process.env, ...UTF8_ENV, USERPROFILE: fastHome, HOME: fastHome }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
     const kill = () => killTree(child);
     signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, TIMEOUT_MS);
+    const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     let result = null;
+    const calls = [];
     let errors = '';
     let settled = false;
     const settleResult = (resObj) => {
@@ -901,12 +972,9 @@ function askGemini(cfg, messages, onDelta, signal, {
         return;
       }
       const text = String(resObj?.response || '').trim();
-      if (onUsage && resObj?.usage && typeof resObj.usage === 'object') {
-        const promptTokens = Number(resObj.usage.input_tokens ?? resObj.usage.prompt_tokens) || 0;
-        const evalTokens = Number(resObj.usage.output_tokens ?? resObj.usage.completion_tokens) || 0;
-        if (promptTokens > 0 || evalTokens > 0) {
-          try { onUsage({ promptTokens, evalTokens }); } catch {}
-        }
+      const usage = onUsage && agyUsage(calls, resObj?.usage);
+      if (usage && (usage.promptTokens > 0 || usage.evalTokens > 0)) {
+        try { onUsage(usage); } catch {}
       }
       if (resObj?.status === 'SUCCESS' && text) {
         settled = true;
@@ -923,7 +991,7 @@ function askGemini(cfg, messages, onDelta, signal, {
       buffer += chunk;
       let nl;
       while ((nl = buffer.indexOf('\n')) >= 0) {
-        const parsed = parseAgyEvent(buffer.slice(0, nl).trim(), signal?.aborted ? null : onActivity, cwd);
+        const parsed = parseAgyEvent(buffer.slice(0, nl).trim(), signal?.aborted ? null : onActivity, cwd, calls);
         buffer = buffer.slice(nl + 1);
         if (parsed) {
           result = parsed;
@@ -959,9 +1027,9 @@ function askGemini(cfg, messages, onDelta, signal, {
 
 const AGY_CHAIN = AGY_BY_TIER.routine;
 const AGY_LABEL = (id) => {
-  const m = String(id).match(/^(gemini-4-neon|gemini-4-argon|gemini-4-hydrogen|gemini-3\.8-flash|claude-opus-5-5|claude-sonnet-5-5|gpt-oss-120b)-(low|medium|high|xhigh)$/);
+  const m = String(id).match(/^(gemini-4-carbon|gemini-4-neon|gemini-4-argon|gemini-4-hydrogen|gemini-3\.8-flash|claude-opus-5-5|claude-sonnet-5-5|gpt-oss-120b)-(low|medium|high|xhigh)$/);
   if (!m) return null;
-  const name = { 'gemini-4-neon': 'Gemini Neon', 'gemini-4-argon': 'Gemini Argon', 'gemini-4-hydrogen': 'Gemini Hydrogen', 'gemini-3.8-flash': 'Gemini Flash', 'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'gpt-oss-120b': 'GPT-OSS 120B' }[m[1]];
+  const name = { 'gemini-4-carbon': 'Gemini Carbon', 'gemini-4-neon': 'Gemini Neon', 'gemini-4-argon': 'Gemini Argon', 'gemini-4-hydrogen': 'Gemini Hydrogen', 'gemini-3.8-flash': 'Gemini Flash', 'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'gpt-oss-120b': 'GPT-OSS 120B' }[m[1]];
   return m[2] === 'medium' ? name : `${name} (${m[2]})`;
 };
 const WORKER_LABELS = new Proxy({

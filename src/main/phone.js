@@ -1,4 +1,5 @@
 'use strict';
+const { scopeOf } = require('./turn-scope');
 
 // ALTAI:RE phone bridge (wire-compatible with Bridge.kt & GENESIS):
 //   GET  /ping                    -> { ok, pose, sprites }
@@ -16,15 +17,43 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { MAX_UPLOAD_BYTES } = require('./hub-artifacts');
+const { MAX_UPLOAD_TOTAL_BYTES, extractDocumentText } = require('./hub-artifacts');
+const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks } = require('./artifacts');
+const { createDocument } = require('./document-create');
+const videoEngine = require('./video-engine');
 
 const MAX_BODY = 64 * 1024;
+const MAX_CHAT_IMAGES = 10; // pictures in one phone message (references for ComfyUI, Danyal 2026-11-26)
+const MAX_CHAT_IMAGE_BYTES = 1.5 * 1024 * 1024;
+// files of a phone message (documents, video, music…): 10 in all with the pictures, 20 MB each (the phone refuses
+// bigger ones), the request as a whole up to ~60 MB of them
+const MAX_CHAT_FILES = 10;
+const MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_CHAT_FILES_TOTAL = 60 * 1024 * 1024;
+const AUDIO_RE = /^audio\/|\.(mp3|m4a|aac|ogg|opus|wav|flac|amr)$/i;
+const VIDEO_RE = /^video\/|\.(mp4|mov|mkv|webm|3gp|avi)$/i;
+
+/** Three stills of a video (start, middle, end) as base64 JPEG, by ffmpeg; [] if ffmpeg is not there. */
+async function videoStills(file, count = 3) {
+  const { execFile } = require('child_process');
+  const run = (bin, args) => new Promise((ok) => execFile(bin, args, { windowsHide: true, timeout: 60000, maxBuffer: 1 << 20 }, (err, out) => ok(err ? null : String(out))));
+  const dur = Number(await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file])) || 0;
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const at = dur > 0 ? (dur * (0.1 + 0.8 * (count === 1 ? 0.5 : i / (count - 1)))) : i;
+    const jpg = `${file}.${i}.jpg`;
+    await run('ffmpeg', ['-y', '-v', 'error', '-ss', at.toFixed(2), '-i', file, '-frames:v', '1', '-vf', 'scale=1280:-2', jpg]);
+    try { out.push(fs.readFileSync(jpg).toString('base64')); } catch {}
+  }
+  return out;
+}
 const MAX_RESEARCH_REPORT_BYTES = 256 * 1024;
 const AUDIO_TTL_MS = 10 * 60 * 1000;
 const AUDIO_MAX = 20;
 const TURNS = 12;
 const CHAT_REQUEST_LIMIT = 64;
 const CHAT_REQUEST_TTL_MS = 20 * 60 * 1000;
+const PHONE_ASK_TIMEOUT_MS = 2 * 60 * 1000; // her question on the phone: no answer in two minutes = no
 const ISOLATED_CHAT_REQUEST_TTL_MS = 2 * 60 * 1000;
 const CHAT_STOPPED = { reply: 'Запрос остановлен.', brain: 'stopped', pose: '' };
 const CHAT_ABORTED = { ...CHAT_STOPPED, brain: 'error' };
@@ -44,6 +73,8 @@ const { DockerEngine } = require('./docker-engine');
 const { PcToolsEngine } = require('./pc-tools-engine');
 const { PhoneControlEngine } = require('./phone-control-engine');
 const { ActivityJournal } = require('./activity-journal');
+const { publishContextActivity } = require('./activity-phase');
+const { ToolHarness } = require('./tool-harness');
 const SUGGESTIONS_TTL_MS = 45 * 60 * 1000; // 45 минут кэша подсказок от E4B
 const WORKER_COOLDOWN_MS = 30 * 60 * 1000; // 30 минут кулдауна для уставших воркеров Deep Research
 const RESEARCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -72,9 +103,9 @@ function addresses(port) {
     .map((ip) => `http://${ip}:${port}`);
 }
 
-const PHONE_NOTE = 'Канал: телефон (ALTAI:RE). Соразмеряй ответ с запросом: бытовая реплика коротко, сложная задача с нужными деталями. '
+const PHONE_NOTE = 'Канал: телефон (ALTAI:RE). Соразмеряй ответ с запросом: бытовая реплика, шутка или мем — 1–3 живых предложения без «разбора смысла» и «итогового вердикта»; сложная задача — с нужными деталями. '
   + 'Ничего опасного на ПК самовольно не запускай без подтверждения. '
-  + 'Никогда не утверждай, что записала заметку, создала задачу, нашла данные в Vault или передала работу агенту, если в контексте нет явного результата этого инструмента.';
+  + 'Никогда не утверждай, что записала заметку, создала задачу, нашла данные в Vault, прочитала сайт или передала работу агенту, если в контексте нет явного результата этого инструмента.';
 
 const SKILL_NOTES = {
   'i-have-adhd': 'Режим i-have-adhd: сначала дай конкретный следующий шаг, потом нумерованные пункты, без длинных вступлений и отвлечений.',
@@ -344,33 +375,14 @@ const DEFAULT_SUGGESTIONS = {
   ],
 };
 
-const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string' };
+const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean' };
 function controlPatch(body) {
   if (!body || typeof body !== 'object') return null;
   for (const [k, v] of Object.entries(body)) if (typeof v !== CONTROL_KEYS[k]) return null;
   return body;
 }
 
-function mimeFor(name) {
-  const ext = path.extname(name || '').toLowerCase();
-  switch (ext) {
-    case '.png': return 'image/png';
-    case '.jpg': case '.jpeg': return 'image/jpeg';
-    case '.webp': return 'image/webp';
-    case '.gif': return 'image/gif';
-    case '.mp4': return 'video/mp4';
-    case '.webm': return 'video/webm';
-    case '.mov': return 'video/quicktime';
-    case '.pdf': return 'application/pdf';
-    case '.txt': return 'text/plain; charset=utf-8';
-    case '.md': return 'text/markdown; charset=utf-8';
-    case '.csv': return 'text/csv; charset=utf-8';
-    case '.wav': return 'audio/wav';
-    case '.mp3': return 'audio/mpeg';
-    case '.json': return 'application/json; charset=utf-8';
-    default: return 'application/octet-stream';
-  }
-}
+// mimeFor is imported from ./artifacts
 
 function parsePromptFlags(rawText, body = {}) {
   const validMode = Object.hasOwn(DEFAULT_SUGGESTIONS, body.mode) || body.mode === 'tor';
@@ -428,6 +440,9 @@ class PhoneBridge {
     this.researchResults = new Map();
     // the feed in the reply (2.9 part 3): kept apart from the model's context, read by GET /activity
     this.journal = deps.activityJournal || new ActivityJournal();
+    this.liveActivity = new ActivityJournal();
+    this.recentEvents = [];
+    this.lastPingAt = 0;
     this.queue = Promise.resolve();
     this.chatRequests = new Map();
     this._fallbackSlash = null;
@@ -436,6 +451,45 @@ class PhoneBridge {
     this._fallbackConnectors = null;
     this._fallbackDocker = null;
     this._fallbackPhoneControl = null;
+    this._fallbackHarness = null;
+  }
+
+  toolHarness() {
+    if (this.d.toolHarness) return this.d.toolHarness;
+    if (!this._fallbackHarness) {
+      this._fallbackHarness = new ToolHarness({
+        penpotMcp: this.d.penpotMcp || null,
+        dockerEngine: this.dockerEngine(),
+        connectorsEngine: this.connectorsEngine(),
+        openSite: this.d.openSite || null,
+        webSearch: this.d.webSearch || null,
+        webRead: this.d.webRead || null,
+        webTabs: this.d.webTabs || null,
+        webAct: this.d.webAct || null,
+        webDownload: this.d.webDownload || null,
+        watchVideo: this.d.watchVideo || null,
+        webResearch: this.d.webResearch || null,
+        obsidianSearch: this.d.obsidianSearch || null,
+        memorySave: this.d.memorySave || null,
+        generateImage: this.d.photo ? ((prompt) => this.d.photo(prompt, 'photo', [])) : null,
+        comfyDraw: this.d.comfyDraw || null,
+        comfyInpaint: this.d.comfyInpaint || null,
+        comfyProfile: this.d.comfyProfile || null,
+        loraTrainer: this.d.loraTrainer || null,
+        loraLooks: this.d.loraLooks || null,
+        saveGalleryBuffer: this.d.saveGalleryBuffer || null,
+        getPresentonConfig: this.d.getPresentonConfig || null,
+        terminal: this.d.terminal || null,
+        askUser: this.d.askUser || null,
+        pcToolsEngine: this.d.pcToolsEngine || null,
+        phoneControlEngine: this.d.phoneControlEngine || null,
+        torState: this.d.torState || null,
+        createDocument,
+        registerArtifact,
+        extractLinks,
+      });
+    }
+    return this._fallbackHarness;
   }
 
   skillsEngine() {
@@ -685,7 +739,25 @@ class PhoneBridge {
 
   start(port, host = '0.0.0.0') {
     if (this.server) return Promise.resolve(this.server.address().port);
-    const server = http.createServer((req, res) => { this.handle(req, res); });
+    const server = http.createServer((req, res) => {
+      const startedAt = Date.now();
+      const rawPath = String(req.url || '/').split('?')[0];
+      res.on('finish', () => {
+        if (rawPath === '/ping' && res.statusCode === 200) this.lastPingAt = Date.now();
+        this.recentEvents.push({
+          at: new Date().toISOString(),
+          method: req.method,
+          path: rawPath,
+          status: res.statusCode,
+          ms: Date.now() - startedAt,
+        });
+        if (this.recentEvents.length > 30) this.recentEvents.shift();
+      });
+      this.handle(req, res);
+    });
+    server.keepAliveTimeout = 15_000;
+    server.headersTimeout = 20_000;
+    server.requestTimeout = 0;
     return new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, host, () => {
@@ -694,6 +766,17 @@ class PhoneBridge {
         resolve(server.address().port);
       });
     });
+  }
+
+  stats() {
+    return {
+      running: this.running,
+      port: this.server?.address()?.port || null,
+      lastPingAt: this.lastPingAt ? new Date(this.lastPingAt).toISOString() : null,
+      activeChatRequests: this.chatRequests?.size || 0,
+      activeResearchRequests: this.researchRequests?.size || 0,
+      recentEvents: this.recentEvents.slice(-15),
+    };
   }
 
   stop() {
@@ -999,10 +1082,12 @@ class PhoneBridge {
       const pack = this.d.sprites?.() || null;
       if (req.method === 'GET' && url.pathname === '/ping') {
         const contextLimits = typeof this.d.contextLimits === 'function' ? this.d.contextLimits() : getContextLimits();
+        const port = this.server?.address()?.port;
         return this.send(res, 200, {
           ok: true,
           pose: '',
           sprites: pack?.version || '',
+          addresses: port ? addresses(port) : [],
           isolatedChat: true,
           modelSelection: true,
           chatRecovery: true,
@@ -1014,6 +1099,7 @@ class PhoneBridge {
           pcToolsEngine: true,
           phoneControlEngine: true,
           privateVaultSave: Boolean(this.d.savePrivateChat),
+          showNsfw: Boolean(this.d.control?.().showNsfw),
           contextLimits,
         });
       }
@@ -1022,6 +1108,13 @@ class PhoneBridge {
         const epRaw = url.searchParams.get('ephemeral');
         const ephemeral = epRaw === 'true' || epRaw === '1';
         return this.send(res, 200, this.skillsEngine().listSkills({ mode, ephemeral }));
+      }
+      if (req.method === 'POST' && url.pathname === '/brain/verdict') {
+        const body = await this.readJson(req);
+        const v = body.v === 1 || body.v === -1 ? body.v : 0;
+        if (!v || typeof body.id !== 'string') return this.send(res, 400, { ok: false, error: 'Нужны id и v (1 или -1).' });
+        const accepted = typeof this.d.brainVerdict === 'function' ? this.d.brainVerdict(v, body.id) === true : false;
+        return this.send(res, 200, { ok: true, accepted });
       }
       if (req.method === 'POST' && url.pathname === '/skills/toggle') {
         const body = await this.readJson(req);
@@ -1216,6 +1309,37 @@ class PhoneBridge {
         const result = this.connectorsEngine().saveHealthSummary(body || {});
         return this.send(res, result.ok ? 200 : 400, result);
       }
+      // step 4 (2026-11-30): what the judge offers to move from the private branch into the common memory
+      if (req.method === 'GET' && url.pathname === '/memory/proposals') {
+        try {
+          return this.send(res, 200, { ok: true, proposals: this.d.memoryProposals ? this.d.memoryProposals() : [] });
+        } catch (err) {
+          return this.send(res, 503, { ok: false, error: err?.message || 'Приватный Vault недоступен.' });
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/memory/proposals/decide') {
+        const body = await this.readJson(req, MAX_BODY * 2);
+        if (!this.d.memoryDecide) return this.send(res, 503, { ok: false, error: 'Недоступно на ПК.' });
+        try {
+          const result = this.d.memoryDecide({ id: String(body.id || ''), decision: body.decision, ...(typeof body.text === 'string' && { text: body.text }) });
+          return this.send(res, result.ok ? 200 : 400, result);
+        } catch (err) {
+          return this.send(res, 503, { ok: false, error: err?.message || 'Приватный Vault недоступен.' });
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/memory/save-branch') {
+        const body = await this.readJson(req, MAX_BODY * 2);
+        if (!this.d.saveBranchMemory) {
+          return this.send(res, 503, { ok: false, error: 'Сохранение веток памяти недоступно на ПК.' });
+        }
+        const result = this.d.saveBranchMemory({
+          branch: body.branch || 'private',
+          said: body.said || '',
+          answer: body.answer || '',
+          summary: body.summary || '',
+        });
+        return this.send(res, result?.ok ? 200 : 400, result || { ok: false });
+      }
       if (req.method === 'POST' && url.pathname === '/connectors/configure') {
         const body = await this.readJson(req, MAX_BODY * 2);
         if (!body || typeof body !== 'object' || Array.isArray(body) || !String(body.id || '').trim()) {
@@ -1341,6 +1465,13 @@ class PhoneBridge {
         }
         return this.send(res, 200, result);
       }
+      if (req.method === 'POST' && url.pathname === '/chat/confirm') {
+        const body = await this.readJson(req);
+        const finish = typeof body.id === 'string' ? this.phoneAsks?.get(body.id) : null;
+        if (!finish) return this.send(res, 404, { error: 'Вопрос уже закрыт.' });
+        finish(body.answer === 'yes' ? 'yes' : 'no');
+        return this.send(res, 200, { ok: true });
+      }
       if (req.method === 'POST' && url.pathname === '/chat/compact') {
         const body = await this.readJson(req, MAX_BODY * 8);
         if (body.history !== undefined) {
@@ -1382,6 +1513,104 @@ class PhoneBridge {
         if (!file) return this.send(res, 404, { error: 'no picture' });
         res.writeHead(200, { 'content-type': /\.webm$/i.test(name) ? 'video/webm' : 'image/png', 'content-length': file.length });
         return res.end(file);
+      }
+      // the phone's gallery (2026-11-27): /media?scope=chat|private|nsfw — the list; /media/<scope>/<name>[?thumb=1]
+      if (req.method === 'GET' && url.pathname === '/media') {
+        const g = this.d.mediaGallery?.();
+        if (!g) return this.send(res, 503, { ok: false, error: 'Галерея недоступна.' });
+        return this.send(res, 200, { ok: true, ...g.list(url.searchParams.get('scope') || 'chat', { offset: url.searchParams.get('offset'), limit: url.searchParams.get('limit') }) });
+      }
+      if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
+        const g = this.d.mediaGallery?.();
+        const [scope, ...rest] = url.pathname.slice('/media/'.length).split('/');
+        const f = g?.file(decodeURIComponent(scope || ''), decodeURIComponent(rest.join('/')));
+        if (!f) return this.send(res, 404, { error: 'no picture' });
+        const thumb = url.searchParams.get('thumb') === '1' && !/^video\//.test(f.mime) ? this.d.mediaThumb?.(f.path) : null;
+        let body;
+        try { body = thumb || fs.readFileSync(f.path); } catch { return this.send(res, 404, { error: 'no picture' }); }
+        res.writeHead(200, { 'content-type': thumb ? 'image/jpeg' : f.mime, 'content-length': body.length, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
+        return res.end(body);
+      }
+      if (req.method === 'DELETE' && url.pathname.startsWith('/media/')) {
+        const g = this.d.mediaGallery?.();
+        if (!g) return this.send(res, 503, { ok: false, error: 'Галерея недоступна.' });
+        const [scope, ...rest] = url.pathname.slice('/media/'.length).split('/');
+        const decodedScope = decodeURIComponent(scope || '');
+        const removed = g.remove(decodedScope, decodeURIComponent(rest.join('/')));
+        if (!removed?.ok) return this.send(res, 404, { ok: false, error: removed?.error || 'no picture' });
+        if (decodedScope === 'chat') this.d.onGalleryChanged?.();
+        return this.send(res, 200, { ok: true, name: removed.name });
+      }
+      if (req.method === 'DELETE' && url.pathname.startsWith('/files/')) {
+        const id = decodeURIComponent(url.pathname.slice('/files/'.length));
+        const removed = removeArtifact(id, { deleteFile: true });
+        if (!removed?.ok) return this.send(res, 404, { ok: false, error: removed?.error || 'file not found' });
+        this.d.onGalleryChanged?.();
+        return this.send(res, 200, { ok: true, id: removed.id });
+      }
+      if (req.method === 'GET' && url.pathname.startsWith('/files/')) {
+        const id = decodeURIComponent(url.pathname.slice('/files/'.length));
+        const art = getArtifact(id);
+        if (!art) return this.send(res, 404, { error: 'file not found' });
+        let stat;
+        try {
+          stat = fs.statSync(art.path);
+          if (!stat.isFile()) return this.send(res, 404, { error: 'file not found' });
+        } catch {
+          return this.send(res, 404, { error: 'file not found' });
+        }
+        if (url.searchParams.get('thumb') === '1' && (VIDEO_RE.test(art.name) || String(art.mime || '').startsWith('video/'))) {
+          const thumbKey = crypto.createHash('sha1').update(`${id}:${stat.mtimeMs}:${stat.size}`).digest('hex').slice(0, 16);
+          const thumbPath = path.join(os.tmpdir(), `capri-vthumb-${thumbKey}.jpg`);
+          if (!fs.existsSync(thumbPath)) {
+            const { ffmpegBin } = videoEngine.defaultBins();
+            const tryFrame = (ss) => videoEngine.execFilePromise(ffmpegBin, [
+              '-y', '-v', 'error', '-ss', ss, '-i', art.path, '-frames:v', '1', '-vf', 'scale=480:-1', '-q:v', '5', thumbPath,
+            ], { timeout: 12000 }).catch(() => {});
+            await tryFrame('0.5');
+            if (!fs.existsSync(thumbPath)) await tryFrame('0');
+          }
+          if (!fs.existsSync(thumbPath)) return this.send(res, 404, { error: 'thumb unavailable' });
+          const thumbStat = fs.statSync(thumbPath);
+          res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': thumbStat.size,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=3600',
+          });
+          return fs.createReadStream(thumbPath).pipe(res);
+        }
+        const total = stat.size;
+        const headers = {
+          'Content-Type': art.mime || mimeFor(art.name),
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(art.name)}`,
+          'Accept-Ranges': 'bytes',
+        };
+        if (path.extname(art.name).toLowerCase() === '.svg' || art.mime === 'image/svg+xml') {
+          headers['Content-Security-Policy'] = "default-src 'none'";
+        }
+        const range = req.headers.range;
+        if (typeof range === 'string' && range.startsWith('bytes=')) {
+          const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+          if (!m || (!m[1] && !m[2])) {
+            res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+            return res.end();
+          }
+          const start = m[1] ? Number.parseInt(m[1], 10) : Math.max(0, total - Number.parseInt(m[2], 10));
+          const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || end >= total) {
+            res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+            return res.end();
+          }
+          headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+          headers['Content-Length'] = end - start + 1;
+          res.writeHead(206, headers);
+          return fs.createReadStream(art.path, { start, end }).pipe(res);
+        }
+        headers['Content-Length'] = total;
+        res.writeHead(200, headers);
+        return fs.createReadStream(art.path).pipe(res);
       }
       if (req.method === 'GET' && url.pathname.startsWith('/audio/')) {
         this.pruneAudio();
@@ -1461,7 +1690,13 @@ class PhoneBridge {
         // the feed of one turn; `since`: the last version the phone has (a reconnect asks only the rest)
         const id = url.searchParams.get('id') || '';
         if (!RESEARCH_ID.test(id)) return this.send(res, 400, { error: 'Неверный идентификатор хода.' });
-        const feed = this.journal.read(id, url.searchParams.get('since') || 0);
+        const since = url.searchParams.get('since') || 0;
+        const live = url.searchParams.get('live') === '1' && this.liveActivity.read(id, since);
+        if (live) {
+          res.setHeader('Cache-Control', 'no-store');
+          return this.send(res, 200, { ...live, transient: true });
+        }
+        const feed = this.journal.read(id, since);
         return this.send(res, 200, feed || { id, version: 0, done: false, state: 'missing', entries: [] });
       }
       if (req.method === 'GET' && url.pathname === '/deep-research/activity') {
@@ -1605,17 +1840,77 @@ class PhoneBridge {
         return this.send(res, 200, { state: entry.state });
       }
       if (req.method === 'POST' && url.pathname === '/chat') {
-        const body = await this.readJson(req, MAX_BODY + Math.ceil(MAX_UPLOAD_BYTES / 3) * 4);
+        // up to 10 attachments: pictures (shrunk to ~1600 px on the phone) and files (documents, video, music)
+        const body = await this.readJson(req, MAX_BODY + Math.ceil((MAX_CHAT_IMAGES * MAX_CHAT_IMAGE_BYTES + MAX_CHAT_FILES_TOTAL) / 3) * 4);
         if (body.text != null && typeof body.text !== 'string') return this.send(res, 400, { error: 'Некорректный текст сообщения.' });
         const rawText = (body.text ?? '').replace(/\u0000/g, '').trim();
         if (rawText.length > 24000) return this.send(res, 400, { error: 'Сообщение длиннее 24 000 символов.' });
         const images = Array.isArray(body.files)
-          ? body.files.filter((f) => f && String(f.mime || '').startsWith('image/') && f.data).map((f) => String(f.data)).slice(0, 4)
+          ? body.files.filter((f) => f && String(f.mime || '').startsWith('image/') && f.data).map((f) => String(f.data)).slice(0, MAX_CHAT_IMAGES)
           : [];
-        if (!rawText && !images.length) return this.send(res, 400, { error: 'empty' });
+        const docAttachments = Array.isArray(body.files)
+          ? body.files.filter((f) => f && !String(f.mime || '').startsWith('image/') && f.name && typeof f.data === 'string').slice(0, MAX_CHAT_FILES)
+          : [];
+        if (!rawText && !images.length && !docAttachments.length) return this.send(res, 400, { error: 'empty' });
         const imagePrompt = images.length > 1
-          ? 'Кратко опиши каждое прикреплённое изображение по порядку.'
-          : 'Кратко опиши прикреплённое изображение.';
+          ? 'Пользователь прислал несколько картинок без подписи. Реагируй коротко и по-человечески по сути (без длинных разборов каждого элемента).'
+          : 'Пользователь прислал картинку без подписи. Если это мем или шутка — отреагируй коротко и живо по сути, без лекций и «итоговых вердиктов»; если скрин/задача — коротко ответь по делу.';
+        const extractedBlocks = [];
+        for (const f of docAttachments) {
+          const safeName = path.basename(String(f.name)).replace(/[<>|"\x00-\x1f?*\\/]/g, '_');
+          if (!safeName) continue;
+          const bytes = Buffer.from(f.data, 'base64');
+          const mime = String(f.mime || '');
+          const sizeMb = (bytes.length / 1048576).toFixed(1);
+          // every file is named to the model, even one she cannot read (it was dropped silently before)
+          if (!bytes.length || bytes.length > MAX_CHAT_FILE_BYTES) {
+            extractedBlocks.push(`[Вложение: ${safeName} (${mime || 'файл'}, ${sizeMb} МБ) — слишком большое, не разбирала]`);
+            continue;
+          }
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-chat-att-'));
+          const tmpFile = path.join(tmpDir, safeName);
+          try {
+            fs.writeFileSync(tmpFile, bytes);
+            const isAudio = AUDIO_RE.test(mime) || AUDIO_RE.test(safeName);
+            const isVideo = !isAudio && (VIDEO_RE.test(mime) || VIDEO_RE.test(safeName));
+            if (isAudio || isVideo) {
+              // Contact sheets + timestamps (up to 18 frames) + Whisper transcript + AudioSet SFX/music timeline
+              const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'}, ${sizeMb} МБ)]`];
+              const customTrans = typeof this.d.transcribeMedia === 'function';
+              const mediaRes = typeof this.d.analyzeVideo === 'function'
+                ? await this.d.analyzeVideo(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null)
+                : await videoEngine.analyzeLocalMedia(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null);
+              if (isVideo && images.length < MAX_CHAT_IMAGES) {
+                let sheets = Array.isArray(mediaRes?.sheetsBase64) && mediaRes.sheetsBase64.length
+                  ? mediaRes.sheetsBase64.slice(0, MAX_CHAT_IMAGES - images.length)
+                  : [];
+                if (!sheets.length) sheets = await videoStills(tmpFile, Math.min(3, MAX_CHAT_IMAGES - images.length));
+                const firstIdx = images.length + 1;
+                images.push(...sheets);
+                if (sheets.length) {
+                  const labels = Array.isArray(mediaRes?.sheetLabels) && mediaRes.sheetLabels.length
+                    ? mediaRes.sheetLabels.join('; ')
+                    : `начало, середина, конец`;
+                  parts.push(`Контакт-листы кадров видео (${labels}) приложены картинками ${firstIdx}–${images.length}.`);
+                }
+              }
+              const tr = customTrans ? await this.d.transcribeMedia(tmpFile).catch(() => null) : null;
+              const speechText = (tr?.ok && tr.text) ? String(tr.text) : (mediaRes?.transcript || '');
+              if (speechText) parts.push(`Расшифровка речи:\n${speechText.slice(0, 6000)}`);
+              else parts.push('Речи не разобрала (тишина, музыка или нет распознавания).');
+              const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
+              if (eventsText) parts.push(`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`);
+              extractedBlocks.push(parts.join('\n'));
+            } else {
+              const { text: docText } = await extractDocumentText(tmpFile, { maxChars: 6000 });
+              extractedBlocks.push(docText
+                ? `[Вложение: ${safeName}]\n${docText}`
+                : `[Вложение: ${safeName} (${mime || 'файл'}, ${sizeMb} МБ) — прочитать содержимое не могу]`);
+            }
+          } catch { extractedBlocks.push(`[Вложение: ${safeName} — не открылось]`); } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+        }
         const flags = parsePromptFlags(rawText, body);
         if (body.model !== undefined && !PHONE_MODEL_KEYS.includes(body.model)) {
           return this.send(res, 400, { error: 'Выбранная модель недоступна на ПК.' });
@@ -1655,17 +1950,26 @@ class PhoneBridge {
           flags.history = body.history.map(({ role, content }) => ({ role, content }));
         }
         flags.images = images;
+        if (extractedBlocks.length) {
+          const attachmentText = extractedBlocks.join('\n\n').slice(0, 12000);
+          flags.text = flags.text
+            ? `${flags.text}\n\n${attachmentText}`
+            : `Проанализируй прикреплённые файлы.\n\n${attachmentText}`;
+        }
         if (!flags.text && !images.length) return this.send(res, 400, { error: 'empty' });
         if (!flags.text) flags.text = imagePrompt;
         if (body.privateChatId !== undefined) {
-          if (!flags.privateMode || flags.ephemeral || typeof body.privateChatId !== 'string' || !RESEARCH_ID.test(body.privateChatId)) {
-            return this.send(res, 400, { error: 'Некорректный идентификатор приватного чата.' });
-          }
+          // a message from a private chat is private, whatever mode flag an older chat reopened from the drawer
+          // carries (2026-11-30: such a chat got only "Некорректный идентификатор" and no answer at all)
+          if (flags.ephemeral) return this.send(res, 400, { error: 'Временный чат не сохраняется в приватный Vault.' });
+          flags.privateMode = true;
           if (!this.d.savePrivateChat) return this.send(res, 503, { error: 'Приватный Vault недоступен.' });
-          flags.privateChatId = body.privateChatId;
+          const chatId = typeof body.privateChatId === 'string' ? body.privateChatId.trim().toLowerCase() : '';
+          if (RESEARCH_ID.test(chatId)) flags.privateChatId = chatId;
+          else flags.privateSaveError = 'Этот приватный чат не сохраняется в Vault: у него старый идентификатор. Начни новый приватный чат.';
         }
         if (body.privateUserText !== undefined) {
-          if (!flags.privateChatId || typeof body.privateUserText !== 'string' || body.privateUserText.length > 24000) {
+          if (typeof body.privateUserText !== 'string' || body.privateUserText.length > 24000) {
             return this.send(res, 400, { error: 'Некорректный текст приватного чата.' });
           }
           flags.privateUserText = body.privateUserText.replace(/\u0000/g, '');
@@ -1695,12 +1999,91 @@ class PhoneBridge {
           entry = { owner, fingerprint, state: 'queued', abort: new AbortController(), timer: null, result: null };
           this.chatRequests.set(requestId, entry);
         }
-        const signal = entry?.abort.signal;
-        if (entry) {
-          // an isolated or Tor-touching turn keeps phases only, in memory (activity-journal.js)
-          this.journal.begin(requestId, { isolated: isolated || Boolean(this.d.externalBlocked?.(flags.text)) });
-          flags.onActivity = (event) => this.journal.add(requestId, `local:${event.id || event.name}`, { agent: 'altair', group: 'local', ...event });
+        const wantsStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+        let chatKeepAlive = null;
+        if (wantsStream) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          chatKeepAlive = setInterval(() => {
+            if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+          }, 8000);
+          chatKeepAlive.unref?.();
+          let streamHold = '';
+          let toolTagDetected = false;
+          const sendSse = (obj) => {
+            if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+          };
+          flags.onDelta = (piece) => {
+            if (!piece || toolTagDetected) return;
+            streamHold += piece;
+            if (streamHold.length < 10) {
+              if ('[[use:'.startsWith(streamHold.trimStart())) return;
+            }
+            if (/\[\[use:/i.test(streamHold)) {
+              toolTagDetected = true;
+              streamHold = '';
+              return;
+            }
+            sendSse({ type: 'delta', text: streamHold });
+            streamHold = '';
+          };
+          flags.onStreamReset = () => {
+            streamHold = '';
+            toolTagDetected = false;
+          };
+          // A red-line step asks on the phone itself: the question goes down this stream, the answer comes
+          // back as POST /chat/confirm. Without a stream there is nobody to ask, and the harness says no.
+          flags.askUser = ({ line, why } = {}, askSignal) => new Promise((resolve) => {
+            const asks = (this.phoneAsks ||= new Map());
+            const id = crypto.randomUUID();
+            const finish = (answer) => {
+              clearTimeout(timer);
+              askSignal?.removeEventListener?.('abort', cancel);
+              asks.delete(id);
+              resolve(answer === 'yes' ? 'yes' : 'no');
+            };
+            const cancel = () => finish('no');
+            const timer = setTimeout(cancel, PHONE_ASK_TIMEOUT_MS);
+            if (askSignal?.aborted || res.destroyed || res.writableEnded) return cancel();
+            askSignal?.addEventListener?.('abort', cancel, { once: true });
+            asks.set(id, finish);
+            sendSse({ type: 'confirm', id, line: String(line || ''), why: why ? String(why) : null });
+          });
         }
+        const signal = entry?.abort.signal;
+        const activityRunId = requestId || (typeof body.activityId === 'string' && RESEARCH_ID.test(body.activityId) ? body.activityId : null);
+        const privateActivity = isolated || Boolean(this.d.externalBlocked?.(flags.text));
+        if (activityRunId) {
+          this.journal.begin(activityRunId, { isolated: privateActivity });
+          if (privateActivity) this.liveActivity.begin(activityRunId);
+          const privateKeys = privateActivity ? new Map() : null;
+          flags.onActivity = (event) => {
+            let key = `local:${event.id || event.name}`;
+            if (privateKeys) {
+              if (!privateKeys.has(key)) privateKeys.set(key, `local:${privateKeys.size + 1}`);
+              key = privateKeys.get(key);
+            }
+            const info = { agent: 'altair', group: 'local', ...event };
+            this.journal.add(activityRunId, key, info);
+            if (privateActivity) this.liveActivity.add(activityRunId, key, info);
+          };
+        }
+        const finishActivity = (state) => {
+          this.journal.finish(activityRunId, state);
+          if (privateActivity) {
+            this.liveActivity.finish(activityRunId, state);
+            const live = this.liveActivity.turns.get(activityRunId);
+            const scheduleCleanup = () => setTimeout(() => {
+              if (this.liveActivity.turns.get(activityRunId) !== live) return;
+              if (this.liveActivity.read(activityRunId)?.pending) return scheduleCleanup();
+              this.liveActivity.turns.delete(activityRunId);
+            }, 30_000).unref();
+            scheduleCleanup(); // The phone does one last feed read after the reply (or while background runs).
+          }
+        };
         const turn = this.queue.then(() => {
           signal?.throwIfAborted();
           if (entry) entry.state = 'running';
@@ -1714,14 +2097,34 @@ class PhoneBridge {
           response = turn.catch(() => ({ reply: 'Не удалось завершить запрос.', brain: 'error', pose: '' })).then((result) => {
             const stopped = signal.aborted;
             entry.state = stopped ? 'stopped' : result.brain === 'error' ? 'error' : 'complete';
-            this.journal.finish(requestId, stopped ? 'stopped' : result.brain === 'error' ? 'failed' : 'done');
+            finishActivity(stopped ? 'stopped' : result.brain === 'error' ? 'failed' : 'done');
             entry.abort = null;
             this.expireChatRequest(requestId, entry, ttl);
             return stopped ? CHAT_STOPPED : result;
           });
           entry.result = response;
+        } else if (activityRunId) {
+          response = turn.then((result) => {
+            finishActivity(result.brain === 'error' ? 'failed' : 'done');
+            return result;
+          }, (err) => {
+            finishActivity('failed');
+            throw err;
+          });
         }
-        const result = await response;
+        let result;
+        try {
+          result = await response;
+        } finally {
+          if (chatKeepAlive) clearInterval(chatKeepAlive);
+        }
+        if (wantsStream) {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'done', ...result })}\n\n`);
+            res.end();
+          }
+          return;
+        }
         if (!res.destroyed) return this.send(res, 200, result);
         return;
       }
@@ -1735,6 +2138,18 @@ class PhoneBridge {
         const list = await this.d.agentSessions?.(agent);
         return this.send(res, 200, list || []);
       }
+      // archive / bin / restore / purge from the phone; the PC's list is the truth (chat-trash.js)
+      if (req.method === 'POST' && url.pathname === '/chats/state') {
+        const body = await this.readJson(req);
+        try {
+          return this.send(res, 200, await this.d.chatState?.({ id: body.id, state: body.state, kind: body.kind }));
+        } catch (err) {
+          return this.send(res, 409, { error: err.message });
+        }
+      }
+      if (req.method === 'GET' && url.pathname === '/chats/trash') {
+        return this.send(res, 200, (await this.d.chatTrash?.()) || []);
+      }
       if (req.method === 'POST' && url.pathname === '/agents/sessions') {
         const body = await this.readJson(req);
         const id = await this.d.agentCreate?.(body.agent);
@@ -1743,16 +2158,24 @@ class PhoneBridge {
       if (req.method === 'GET' && url.pathname === '/agents/session') {
         const id = url.searchParams.get('id') || '';
         const history = await this.d.agentHistory?.(id);
-        return this.send(res, 200, { id, messages: history || [] });
+        const pending = Boolean(await this.d.agentPending?.(id));
+        return this.send(res, 200, { id, messages: history || [], pending });
+      }
+      if (req.method === 'GET' && url.pathname === '/agents/export') {
+        const id = url.searchParams.get('id') || '';
+        const format = url.searchParams.get('format') || 'md';
+        const out = await this.d.agentExport?.({ id, format });
+        if (!out) return this.send(res, 404, { ok: false, error: 'Сессия не найдена.' });
+        return this.send(res, 200, out);
       }
       if (req.method === 'POST' && url.pathname === '/agents/send') {
-        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_BYTES / 3) * 4);
+        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_TOTAL_BYTES / 3) * 4);
         const rawText = typeof body.text === 'string' ? body.text : '';
         if (body.useVault !== undefined && typeof body.useVault !== 'boolean') {
           return this.send(res, 400, { ok: false, error: 'Некорректный режим чата.' });
         }
         if (body.ephemeral === true || body.privateMode === true || body.localOnly === true
-            || body.mode === 'private' || body.mode === 'nsfw'
+            || body.mode === 'private' || body.mode === 'nsfw' || body.mode === 'tor' || body.source === 'tor'
             || /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i.test(rawText)) {
           return this.send(res, 403, { ok: false, error: 'Облачные модели недоступны в этом режиме.' });
         }
@@ -1761,7 +2184,7 @@ class PhoneBridge {
             !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string'
             || !row.content.trim() || row.content.length > 24000
             || row.ephemeral === true || row.private === true || row.privateMode === true || row.localOnly === true
-            || row.mode === 'private' || row.mode === 'nsfw'
+            || row.mode === 'private' || row.mode === 'nsfw' || row.mode === 'tor' || row.source === 'tor' || row.tor === true
             || /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i.test(row.content))) {
             return this.send(res, 400, { ok: false, error: 'Некорректная история разговора.' });
           }
@@ -1792,6 +2215,24 @@ class PhoneBridge {
             };
           }
         }
+        const wantsAgentStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+        let keepAlive = null;
+        if (wantsAgentStream) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          keepAlive = setInterval(() => {
+            if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+          }, 8000);
+          keepAlive.unref?.();
+          sendPayload.onDelta = (piece) => {
+            if (piece && !res.destroyed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ type: 'delta', text: String(piece) })}\n\n`);
+            }
+          };
+        }
         const activityId = typeof body.activityId === 'string' && RESEARCH_ID.test(body.activityId) ? body.activityId : null;
         if (activityId) {
           this.journal.begin(activityId);
@@ -1800,10 +2241,32 @@ class PhoneBridge {
         }
         delete sendPayload.activityId;
         let result;
+        let sendErr = null;
         try {
           result = await this.d.agentSend?.(sendPayload);
+        } catch (err) {
+          sendErr = err;
         } finally {
-          if (activityId) this.journal.finish(activityId, result?.ok === false ? 'failed' : result?.stopped ? 'stopped' : 'done');
+          if (keepAlive) clearInterval(keepAlive);
+          if (activityId) this.journal.finish(activityId, (sendErr || result?.ok === false) ? 'failed' : result?.stopped ? 'stopped' : 'done');
+        }
+        if (sendErr) {
+          const payload = { ok: false, error: sendErr.message || 'Ошибка выполнения запроса.' };
+          if (wantsAgentStream) {
+            if (!res.destroyed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`);
+              res.end();
+            }
+            return;
+          }
+          return this.send(res, sendErr.status || 400, payload);
+        }
+        if (wantsAgentStream) {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'done', ...(result || { ok: false }) })}\n\n`);
+            res.end();
+          }
+          return;
         }
         return this.send(res, 200, result || { ok: false });
       }
@@ -1826,6 +2289,28 @@ class PhoneBridge {
         const quotas = url.searchParams.get('refresh') === 'true'
           ? await this.d.quotaRefresh?.() : this.d.quotaSnapshot?.();
         return this.send(res, 200, quotas || { groups: [] });
+      }
+      if (req.method === 'GET' && url.pathname === '/claude/auth') {
+        return this.send(res, 200, this.d.claudeAuthStatus?.() || { primaryMode: 'none' });
+      }
+      if (req.method === 'POST' && url.pathname === '/claude/auth') {
+        const body = await this.readJson(req);
+        if (body.action === 'setup-token' || body.action === 'login') {
+          return this.send(res, 200, this.d.claudeLaunchAuth?.(body.action) || { ok: false });
+        }
+        if (body.action === 'web-signin') {
+          await this.d.claudeWebSignIn?.();
+          return this.send(res, 200, { ok: true });
+        }
+        if (body.action === 'refresh') {
+          const quotas = await this.d.quotaRefresh?.();
+          return this.send(res, 200, { ok: true, auth: this.d.claudeAuthStatus?.(), quotas });
+        }
+        const status = this.d.claudeSetAuth?.({
+          ...(body.claudeOauth !== undefined && { claudeOauth: body.claudeOauth }),
+          ...(body.anthropic !== undefined && { anthropic: body.anthropic }),
+        });
+        return this.send(res, 200, { ok: true, auth: status });
       }
       if (req.method === 'POST' && url.pathname === '/agents/artifact') {
         const body = await this.readJson(req);
@@ -1899,11 +2384,15 @@ class PhoneBridge {
     if (ephemeral) baseSysParts.push('Временный чат: не ссылайся на долговременную память и не сохраняй факты.');
     if (privateMode) baseSysParts.push('Режим Приват (Vault): строго локальная обработка, данные и контекст только из Vault, выход в облако запрещён.');
     const skillMode = flags.localMode || (privateMode ? 'private' : 'chat');
+    // the mode's own rules (Obsidian GENESIS/Правила режимов): chat, task, 18+ (and 18+ RP), private
+    const modeRulesBlock = typeof this.d.modeRules === 'function' ? this.d.modeRules(skillMode) : '';
+    if (modeRulesBlock) baseSysParts.push(modeRulesBlock);
     const pluginCtx = this.pluginsEngine().buildPromptContext({
       mode: skillMode,
       ephemeral: Boolean(ephemeral),
       userText: text,
     });
+    publishContextActivity(flags.onActivity, 'plugin', pluginCtx.activePluginIds);
     if (pluginCtx.blocked) {
       return {
         reply: pluginCtx.blockReason || 'Запрос заблокирован правилом безопасности.',
@@ -1918,37 +2407,44 @@ class PhoneBridge {
       userText: text,
       isCloud: false,
     });
+    publishContextActivity(flags.onActivity, 'skill', skillCtx.activeSkillIds);
     const connCtx = await this.connectorsEngine().resolveTurnContext({
       text,
       mode: skillMode,
       ephemeral: Boolean(ephemeral),
       isCloud: false,
+      onActivity: flags.onActivity,
     });
     // 2.7a: the phone chat runs on local models only, so local-only styles and voices are fine here
     const styleTurn = this.d.stylesEngine?.resolveTurn({ text: connCtx.cleanedText || text, isCloud: false }) || null;
     const act = flags.onActivity;
-    if (act) {
-      for (const id of skillCtx.activeSkillIds || []) act({ id: `skill-${id}`, kind: 'skill', name: id, state: 'done' });
-      for (const id of connCtx.usedConnectorIds || []) act({ id: `connector-${id}`, kind: 'connector', name: id, state: 'done' });
-      if (styleTurn?.block) act({ id: 'style', kind: 'skill', name: styleTurn.styleName || styleTurn.name || 'Writing Style', state: 'done' });
-    }
+    if (styleTurn?.block) publishContextActivity(act, 'skill', [styleTurn.styleName || styleTurn.name || 'Writing Style']);
     const effectiveText = styleTurn?.cleanedText || connCtx.cleanedText || text;
     const missingFallback = (Array.isArray(flags.skills) ? flags.skills : [])
       .filter((sk) => !skillCtx.activeSkillIds.includes(sk) && !skillCtx.pausedSkillIds.includes(sk) && SKILL_NOTES[sk])
       .map((sk) => SKILL_NOTES[sk]);
     const baseSystemPrompt = baseSysParts.filter(Boolean).join('\n');
+    const toolActionHint = flags.btw !== true
+      ? 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова. '
+        + 'Для браузера, открытых вкладок, сайтов и скачивания медиа ВСЕГДА используй web_tabs, web_read, web_act, web_download и web_search (никогда не лезь в agent-desktop, pc_tool_run или терминал ради вкладок браузера!). '
+        + 'При обсуждении сайта, треда или ленты с фото и видео скачивание разрешено на автомате: сразу вызывай web_download (можно по коротким кодам mediaRefs: ["M1", "M2", ...] из web_read) для нужных картинок и видео и вставляй маркеры [[file:ID|имя]] прямо в нужные места ответа (пачкой подряд или рядом с каждой записью). Не выдумывай скачку словами и не вставляй ![...](http...).'
+      : '';
     const skillsText = [
       styleTurn?.block,
       skillCtx.text,
       pluginCtx.text,
       connCtx.contextBlock,
       connCtx.hintsBlock,
+      toolActionHint,
       ...missingFallback,
       flags.slashSystemHint,
     ].filter(Boolean).join('\n\n');
     const sysContent = [baseSystemPrompt, skillsText].filter(Boolean).join('\n');
 
-    const historySlice = flags.history ?? (isolated ? [] : this.turns.slice(-TURNS * 2));
+    const rawHistory = flags.history ?? (isolated ? [] : this.turns.slice(-TURNS * 2));
+    const historySlice = rawHistory.map((row) => (row?.role === 'assistant' && typeof row.content === 'string' && row.content.includes('[[file:')
+      ? { ...row, content: row.content.replace(/\[\[file:[A-Za-z0-9_-]{2,80}\|([^\]\n|]{1,180})\]\]/g, '[вложено: $1]') }
+      : row));
     const userMsg = { role: 'user', content: effectiveText, ...(flags.images?.length ? { images: flags.images } : {}) };
     const messages = [
       { role: 'system', content: sysContent },
@@ -1956,9 +2452,15 @@ class PhoneBridge {
       userMsg,
     ];
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(new Error('Модель не завершила ответ за 10 минут.')), 10 * 60 * 1000);
+    // one brain turn per message, however many tool rounds it takes (main.js opens it, this closes it)
+    const brainTurn = flags.btw === true ? null : {};
+    const endBrainTurn = (outcome) => { try { return this.d.brainTurnEnd?.(brainTurn, outcome) || null; } catch { return null; } };
     try {
+      // the turn's passport (turn-scope.js): its memory branch and Tor provenance, from the mode only
+      const scope = scopeOf({ localMode: flags.localMode, privateMode, ephemeral: ephemeral || flags.btw === true });
       const opts = {
+        ...(brainTurn && { brainTurn }),
+        scope,
         ephemeral: ephemeral || flags.btw === true,
         localOnly: isolated,
         source: privateMode ? 'vault' : undefined,
@@ -1972,75 +2474,94 @@ class PhoneBridge {
         ...(flags.localMode && { localMode: flags.localMode }),
       };
       opts.onActivity = flags.onActivity;
+      if (typeof flags.onDelta === 'function') opts.onDelta = flags.onDelta;
       const requestSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      const firstChat = await this.d.chat(messages, requestSignal, opts);
-      requestSignal.throwIfAborted();
-      let brain = firstChat?.brain;
-      let context = firstChat?.context;
-      let reply = String(firstChat?.text || '').trim();
-      const usedConnectors = [...connCtx.usedConnectorIds];
-
-      const useTag = parseModelUseTag(reply);
-      if (useTag) {
-        const step = { id: `connector-use-${useTag.id}`, kind: 'connector', name: useTag.id };
-        flags.onActivity?.({ ...step, state: 'running' });
-        const followRes = await this.connectorsEngine().queryConnector({
-          id: useTag.id,
-          query: useTag.query || effectiveText,
-          mode: skillMode,
-          ephemeral: Boolean(ephemeral),
-          isCloud: false,
-        });
-        flags.onActivity?.({ ...step, state: followRes.ok ? 'done' : 'failed', ...(followRes.ok ? {} : { error: followRes.error }) });
-        const followPayload = followRes.ok
-          ? followRes.reply
-          : `Коннектор ${useTag.id} не ответил: ${followRes.error || 'ошибка'}`;
-        const followMessages = [
-          ...messages,
-          { role: 'assistant', content: reply },
-          {
-            role: 'user',
-            content: `[Результат коннектора ${useTag.id} (только чтение)]\n${followPayload}\n\nДай итоговый ответ пользователю по этим данным, без тега [[use:...]].`,
+      const useTools = flags.btw !== true && typeof this.toolHarness === 'function';
+      let turnIndex = 0;
+      const harnessRes = useTools
+        ? await this.toolHarness().runLoop({
+          messages,
+          ctx: {
+            origin: flags.origin || 'phone',
+            mode: skillMode,
+            scope,
+            ephemeral: Boolean(ephemeral),
+            // Private and 18+ get every tool (Danyal 2026-11-25); the model stays local (localOnly above).
+            // The network: private and Tor mode only through the Tor isolator, 18+ the open web, a temporary
+            // chat or a message with a secret / Tor context none.
+            isolated: Boolean(ephemeral),
+            webNode: ephemeral ? null
+              : (privateMode || flags.localMode === 'tor') ? 'tor'
+                : (this.d.externalBlocked?.(text) ? null : 'main'),
+            // the general search log (Obsidian) only from ordinary chat
+            journal: !(ephemeral || privateMode || flags.localMode === 'nsfw' || flags.localMode === 'tor'),
+            // pictures attached to this message (base64): a pose / composition reference for ComfyUI
+            attachedImages: Array.isArray(flags.images) ? flags.images : [],
+            userText: text,
+            initialConnectors: connCtx.usedConnectorIds,
+            ...(typeof flags.askUser === 'function' && { askUser: flags.askUser }),
           },
-        ];
-        const secondChat = await this.d.chat(followMessages, requestSignal, opts);
-        requestSignal.throwIfAborted();
-        const cleanedFollow = stripModelUseTags(secondChat?.text || '');
-        if (cleanedFollow) {
-          reply = cleanedFollow;
-          brain = secondChat?.brain || brain;
-          context = secondChat?.context || context;
-        } else {
-          reply = stripModelUseTags(reply) || followPayload;
-        }
-        if (followRes.ok && !usedConnectors.includes(useTag.id)) {
-          usedConnectors.push(useTag.id);
-        }
-      }
+          runTurn: ({ messages: turnMsgs, tools, onDelta: turnDelta, signal: turnSignal }) => {
+            const isContinuation = turnIndex > 0;
+            turnIndex += 1;
+            return this.d.chat(turnMsgs, turnSignal, {
+              ...opts,
+              skipPrep: isContinuation,
+              tools,
+              onDelta: turnDelta,
+            });
+          },
+          onActivity: flags.onActivity,
+          onDelta: flags.onDelta,
+          onStreamReset: flags.onStreamReset,
+          parseUseTag: parseModelUseTag,
+          stripUseTags: stripModelUseTags,
+          fallbackQuery: effectiveText,
+          signal: requestSignal,
+        })
+        : await this.d.chat(messages, requestSignal, opts);
+      requestSignal.throwIfAborted();
+      const brain = harnessRes?.brain;
+      const context = harnessRes?.context;
+      const reply = stripModelUseTags(String(harnessRes?.text || '').trim());
+      const usedConnectors = Array.isArray(harnessRes?.connectors) ? harnessRes.connectors : [...connCtx.usedConnectorIds];
+      const toolImage = harnessRes?.image || null;
+      const artifacts = Array.isArray(harnessRes?.artifacts) ? harnessRes.artifacts : [];
+      const links = Array.isArray(harnessRes?.links) && harnessRes.links.length
+        ? harnessRes.links
+        : extractLinks(reply);
 
-      if (!reply) return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
+      if (!reply && !toolImage && !artifacts.length) {
+        endBrainTurn({ ok: false });
+        return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
+      }
+      const verdictId = endBrainTurn({ ok: true });
+      const finalReplyText = reply || 'Готово.';
       if (!isolated && flags.btw !== true && flags.history === undefined) {
-        this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+        this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: finalReplyText });
       }
       const contextStats = context || buildContextStats({
         model: brain || flags.requestedModel || 'auto',
         provider: 'ollama',
         systemPrompt: baseSystemPrompt,
         skillsText,
-        messages: [...historySlice, userMsg, { role: 'assistant', content: reply }],
+        messages: [...historySlice, userMsg, { role: 'assistant', content: finalReplyText }],
       });
       return {
-        reply,
+        reply: finalReplyText,
         brain,
         context: contextStats,
+        ...(toolImage && { image: toolImage }),
+        ...(artifacts.length && { artifacts }),
+        ...(links.length && { links }),
         ...(usedConnectors.length && { connectors: usedConnectors }),
         ...(pluginCtx.warnings?.length && { warnings: pluginCtx.warnings }),
         ...(flags.btw === true && { btw: true }),
+        ...(verdictId && { verdictId }),
       };
     } catch (err) {
+      endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
       return { reply: `Не вышло ответить: ${err.message}`, brain: 'error' };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -2063,8 +2584,9 @@ class PhoneBridge {
         return { reply: 'Браузерный поиск сейчас недоступен. Результатов нет.', brain: 'error', pose: '' };
       }
     }
-    const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : this.d.mediaKind?.(text));
-    const { reply, brain, image, context, warnings } = media ? await this.media(text, media, flags)
+    const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
+    const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
+    const { reply, brain, image, artifacts, links, context, connectors, warnings, verdictId } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply(flags, signal);
     if (signal?.aborted) return CHAT_ABORTED;
@@ -2072,15 +2594,28 @@ class PhoneBridge {
     // Временные чаты (ephemeral), приватный Vault (privateMode), 18+ (localOnly), btw и useVault: false не утекают в общий лог чатов
     if (brain !== 'error' && brain !== 'guard' && !isolated && !isBtw && flags.useVault !== false && !/^новый разговор/i.test(text)) {
       this.d.log?.({ said: text, answer: image ? `${reply}\n[[photo:${image}]]` : reply });
+      this.d.indexTurnMemory?.({ said: text, answer: reply });
+    } else if (brain !== 'error' && brain !== 'guard' && isolated && !isBtw && flags.ephemeral !== true) {
+      // useVault:false (the phone's 18+) is about the common notes; the branch keeps its own memory regardless
+      // private and 18+ keep their own memory (decision 2026-11-30): facts go encrypted into that branch only
+      const scope = scopeOf({ localMode: flags.localMode, privateMode: flags.privateMode === true });
+      if (scope.branch !== 'general') this.d.indexBranchMemory?.({ branch: scope.branch, said: text, answer: reply });
+    } else if (isolated && brain !== 'error' && process.argv.includes('--dev')) {
+      console.log(`[memory] closed-branch turn not indexed (btw=${isBtw} ephemeral=${flags.ephemeral === true} useVault=${flags.useVault})`);
     }
+    const finalLinks = Array.isArray(links) && links.length ? links : extractLinks(reply);
     const out = {
       reply,
       brain,
       pose: '',
       ...(isBtw && { btw: true }),
       ...(image && { image: `/gallery/${image}` }),
+      ...(artifacts?.length && { artifacts }),
+      ...(finalLinks.length && { links: finalLinks }),
       ...(context && { context }),
+      ...(connectors?.length && { connectors }),
       ...(warnings?.length && { warnings }),
+      ...(verdictId && { verdictId }),
     };
     if (voice && brain !== 'error') {
       const data = await this.d.speak(reply).catch(() => null);
@@ -2103,6 +2638,9 @@ class PhoneBridge {
         out.vaultSaved = false;
         out.vaultError = [403, 409, 413].includes(err?.status) ? err.message : 'Приватный Vault недоступен.';
       }
+    } else if (flags.privateSaveError && brain !== 'error') {
+      out.vaultSaved = false;
+      out.vaultError = flags.privateSaveError;
     }
     return out;
   }

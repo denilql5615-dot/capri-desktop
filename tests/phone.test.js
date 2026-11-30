@@ -110,6 +110,36 @@ test('the reply feed: local phases and a cloud turn reach GET /activity by their
   }
 });
 
+test('an isolated reply exposes details to the live feed only and keeps legacy clients redacted', async () => {
+  const id = randomUUID();
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_messages, _signal, { onActivity }) => {
+      onActivity({ id: 'tool-private', kind: 'tool', name: 'comfyui', state: 'done', label: 'Деталь приватной генерации' });
+      return { text: 'готово', brain: 'e4b' };
+    },
+  });
+  const url = `http://127.0.0.1:${await bridge.start(0, '127.0.0.1')}`;
+  const headers = { 'x-capri-token': 'k' };
+  try {
+    await fetch(`${url}/chat`, { method: 'POST', headers, body: JSON.stringify({ mode: 'nsfw', text: 'привет', requestId: id }) });
+    const legacy = await fetch(`${url}/activity?id=${id}`, { headers }).then((r) => r.json());
+    assert.ok(legacy.entries.length);
+    assert.ok(legacy.entries.every((event) => !event.label && !event.detail));
+    assert.ok(legacy.entries.every((event) => !event.key.includes('tool-private')));
+    const response = await fetch(`${url}/activity?id=${id}&live=1`, { headers });
+    const live = await response.json();
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(live.transient, true);
+    assert.ok(live.entries.some((event) => event.label === 'Деталь приватной генерации'));
+    const denied = await fetch(`${url}/activity?id=${id}&live=1`);
+    assert.notEqual(denied.status, 200);
+  } finally {
+    bridge.stop();
+  }
+});
+
 test('mobile chat carries model and isolated context, and retries one PC turn', async () => {
   const calls = [];
   const logged = [];
@@ -313,8 +343,17 @@ test('bridge: token, chat with the phone note, voice, events, control', async ()
     assert.strictEqual(seen.messages.length, 4); // persona, the first exchange, this message
 
     await post('/chat', { text: '[NO_MEMORY]', files: ['first', 'second'].map(data => ({ mime: 'image/png', data })) });
-    assert.equal(seen.messages.at(-1).content, 'Кратко опиши каждое прикреплённое изображение по порядку.');
+    assert.match(seen.messages.at(-1).content, /^Пользователь прислал несколько картинок без подписи/);
     assert.deepStrictEqual(seen.messages.at(-1).images, ['first', 'second']);
+
+    // ten attachments of a message all arrive: 4 pictures + 6 documents (documents were cut to 4)
+    const pics = ['p1', 'p2', 'p3', 'p4'].map((data) => ({ mime: 'image/png', data }));
+    const docs = [1, 2, 3, 4, 5, 6].map((i) => ({ name: `note${i}.txt`, mime: 'text/plain', data: Buffer.from(`текст номер ${i}`).toString('base64') }));
+    const unknown = { name: 'blob.bin', mime: 'application/octet-stream', data: Buffer.from([0, 1, 2]).toString('base64') };
+    await post('/chat', { text: 'что тут', files: [...pics, ...docs.slice(0, 5), unknown] });
+    const said = JSON.stringify(seen.messages);
+    for (const i of [1, 2, 3, 4, 5]) assert.match(said, new RegExp(`текст номер ${i}`));
+    assert.match(said, /blob\.bin \(application\/octet-stream/);
 
     await post('/event', { kind: 'pet' });
     await post('/event', { kind: 'rm -rf' });
@@ -1037,5 +1076,137 @@ test('bridge: /ping, /agents, /chat and /agents/send expose contextLimits and ad
     assert.ok(agentRes.context.breakdown.memory > 0);
   } finally {
     await bridge.stop();
+  }
+});
+
+test('PhoneBridge /activity keeps background updates live after turn reply in isolated mode without writing journal to disk', async () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-phone-bg-'));
+  let emitLate = null;
+  const bridge = new PhoneBridge({
+    token: () => 'bg-key',
+    persona: () => 'Персона.',
+    journalDir,
+    chat: async (_messages, _signal, opts) => {
+      opts?.onActivity?.({ id: 'tool-phone', kind: 'connector', name: 'phone-control', logoId: 'termux', background: true, state: 'running', detail: { progress: { phase: 'wait', text: 'Termux · жду результат' } } });
+      emitLate = (upd) => opts?.onActivity?.({ id: 'tool-phone', kind: 'connector', name: 'phone-control', logoId: 'termux', background: true, ...upd });
+      return { text: 'Команда отправлена.', brain: 'capri-e4b-stage9-v2:latest' };
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const activityId = '12345678-1234-4123-8123-1234567890ab';
+    const chat = await (await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'bg-key' },
+      body: JSON.stringify({ text: 'проверь в привате', mode: 'private', activityId }),
+    })).json();
+    assert.equal(chat.reply, 'Команда отправлена.');
+
+    let feed = await (await fetch(`http://127.0.0.1:${port}/activity?id=${activityId}&since=0&live=1`, {
+      headers: { 'x-capri-token': 'bg-key' },
+    })).json();
+    assert.equal(feed.done, true);
+    assert.equal(feed.pending, true);
+    assert.equal(feed.transient, true);
+    const bgEntry = feed.entries.find((e) => e.background);
+    assert.ok(bgEntry);
+    assert.equal(bgEntry.state, 'running');
+
+    emitLate({ state: 'done', label: 'Termux · код выхода 0', detail: { exitCode: 0, output: 'done ok' } });
+    feed = await (await fetch(`http://127.0.0.1:${port}/activity?id=${activityId}&since=${feed.version}&live=1`, {
+      headers: { 'x-capri-token': 'bg-key' },
+    })).json();
+    assert.equal(feed.pending, false);
+    assert.equal(feed.entries[0].state, 'done');
+    assert.equal(feed.entries[0].label, 'Termux · код выхода 0');
+    assert.deepEqual(fs.readdirSync(journalDir), []);
+  } finally {
+    fs.rmSync(journalDir, { recursive: true, force: true });
+    await bridge.stop();
+  }
+});
+
+test('brain turn: one per phone message across tool rounds, closed once (ok / error), none for /btw', async () => {
+  const seen = [];
+  const ends = [];
+  let fail = false;
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_messages, _signal, options) => {
+      seen.push(options.brainTurn);
+      return { text: 'ответ', brain: 'e4b' };
+    },
+    brainTurnEnd: (bt, outcome) => ends.push([bt, outcome.ok === true, Boolean(outcome.error)]),
+    toolHarness: {
+      runLoop: async ({ runTurn }) => {
+        await runTurn({ messages: [], tools: [] });
+        if (fail) throw new Error('boom');
+        const res = await runTurn({ messages: [], tools: [] });
+        return { text: res.text, brain: res.brain };
+      },
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  const post = (text) => fetch(`http://127.0.0.1:${port}/chat`, { method: 'POST', headers: { 'x-capri-token': 'k' }, body: JSON.stringify({ text, model: 'e4b' }) }).then((r) => r.json());
+  try {
+    await post('найди что-нибудь');
+    assert.strictEqual(seen.length, 2);
+    assert.ok(seen[0] && seen[0] === seen[1], 'both tool rounds share one brain turn');
+    assert.deepStrictEqual(ends, [[seen[0], true, false]]);
+    fail = true;
+    await post('ещё раз');
+    assert.strictEqual(ends.length, 2);
+    assert.deepStrictEqual(ends[1].slice(1), [false, true]);
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('brain verdict: the reply carries verdictId of the held turn and POST /brain/verdict passes it on', async () => {
+  const calls = [];
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async () => ({ text: 'ответ', brain: 'e4b' }),
+    brainTurnEnd: () => 'turn-42',
+    brainVerdict: (v, id) => { calls.push([v, id]); return id === 'turn-42'; },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${port}`;
+  const headers = { 'x-capri-token': 'k' };
+  const post = (p, body) => fetch(`${url}${p}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  try {
+    const reply = await (await post('/chat', { text: 'привет', model: 'e4b' })).json();
+    assert.strictEqual(reply.verdictId, 'turn-42');
+    assert.deepStrictEqual(await (await post('/brain/verdict', { id: 'turn-42', v: 1 })).json(), { ok: true, accepted: true });
+    assert.deepStrictEqual(await (await post('/brain/verdict', { id: 'old', v: -1 })).json(), { ok: true, accepted: false });
+    assert.strictEqual((await post('/brain/verdict', { id: 'turn-42', v: 5 })).status, 400);
+    assert.deepStrictEqual(calls, [[1, 'turn-42'], [-1, 'old']]);
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('an old private chat with a bad id still gets its answer, private and unsaved, with a note', async () => {
+  const seen = [];
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (_m, _s, opts) => { seen.push(opts.scope?.branch); return { text: 'ответ', brain: 'e4b' }; },
+    savePrivateChat: async () => { throw new Error('must not save'); },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const r = await (await fetch(`http://127.0.0.1:${port}/chat`, { method: 'POST', headers: { 'x-capri-token': 'k' }, body: JSON.stringify({ text: 'запомни правило', model: 'e4b', privateChatId: 'old-chat-42' }) })).json();
+    assert.strictEqual(r.reply, 'ответ');
+    assert.strictEqual(r.vaultSaved, false);
+    assert.match(r.vaultError, /старый идентификатор/);
+    assert.deepStrictEqual(seen, ['private']);
+  } finally {
+    bridge.stop();
   }
 });

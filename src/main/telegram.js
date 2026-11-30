@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 
 const LONG_MS = 8 * 60 * 1000;
@@ -66,6 +67,30 @@ class TelegramBot {
   async send(text) {
     if (!this.chatId || !clip(text)) return false;
     return Boolean(await this.request('sendMessage', { chat_id: this.chatId, text: clip(text, 900) }));
+  }
+
+  async sendDocument(filePath, { caption = '', filename = '' } = {}) {
+    if (!this.chatId || !/^\d{6,12}:[A-Za-z0-9_-]{30,}$/.test(this.token || '')) return { ok: false, error: 'telegram_unconfigured' };
+    try {
+      const buf = await fs.promises.readFile(filePath);
+      const targetName = filename || path.basename(filePath);
+      const mime = /\.zip$/i.test(targetName) ? 'application/zip' : 'application/vnd.android.package-archive';
+      const blob = new Blob([buf], { type: mime });
+      const form = new FormData();
+      form.append('chat_id', this.chatId);
+      if (clip(caption)) form.append('caption', clip(caption, 900));
+      form.append('document', blob, targetName);
+      const res = await this.fetch(`https://api.telegram.org/bot${this.token}/sendDocument`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(120000),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) return { ok: false, error: data?.description || `HTTP ${res.status}` };
+      return { ok: true, messageId: data.result?.message_id || null, fileSize: data.result?.document?.file_size || null };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'upload_failed' };
+    }
   }
 
   async pollCommands(onCommand) {

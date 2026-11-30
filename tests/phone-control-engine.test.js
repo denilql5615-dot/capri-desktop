@@ -14,8 +14,8 @@ const { ConnectorsEngine } = require('../src/main/connectors-engine');
 const { SlashCommandEngine, BUILTIN_COMMANDS } = require('../src/main/slash-commands');
 const { PhoneBridge } = require('../src/main/phone');
 
-test('PHONE_MODULES_CATALOG defines exact 8 privacy-safe modules with expected URLs and actions', () => {
-  assert.equal(PHONE_MODULES_CATALOG.length, 8);
+test('PHONE_MODULES_CATALOG defines 9 privacy-safe modules with expected URLs and actions', () => {
+  assert.equal(PHONE_MODULES_CATALOG.length, 9);
   assert.deepEqual(
     PHONE_MODULES_CATALOG.map((m) => m.id),
     [
@@ -26,11 +26,13 @@ test('PHONE_MODULES_CATALOG defines exact 8 privacy-safe modules with expected U
       'phone-fossify',
       'phone-wger',
       'phone-fmd',
+      'phone-twine',
       'phone-termux',
     ],
   );
 
   const byId = new Map(PHONE_MODULES_CATALOG.map((m) => [m.id, m]));
+  assert.deepEqual(byId.get('phone-twine').actions, ['open']);
   for (const mod of PHONE_MODULES_CATALOG) {
     assert.equal(mod.privacySafe, true, `${mod.id} must be privacySafe`);
     assert.ok(Array.isArray(mod.actions) && mod.actions.length > 0);
@@ -63,9 +65,9 @@ test('PhoneControlEngine tracks 5m online window, persists non-sensitive state o
 
     const initial = engine.getStatus();
     assert.equal(initial.online, false);
-    assert.equal(initial.totalCount, 8);
+    assert.equal(initial.totalCount, 9);
     assert.equal(initial.readyCount, 0);
-    assert.equal(initial.modules.length, 8);
+    assert.equal(initial.modules.length, 9);
 
     // Queue sensitive dial & sms actions before persisting state
     const dialQueued = engine.queueAction({
@@ -107,7 +109,7 @@ test('PhoneControlEngine tracks 5m online window, persists non-sensitive state o
     assert.equal(updated.ok, true);
     assert.equal(updated.status.online, true);
     assert.equal(updated.status.readyCount, 2);
-    assert.equal(updated.status.totalCount, 8);
+    assert.equal(updated.status.totalCount, 9);
     assert.equal(updated.status.healthSummary.steps, 9320);
     assert.equal(updated.status.pendingCount, 2);
 
@@ -299,7 +301,7 @@ test('/phone slash command, PhoneBridge endpoints, and IPC contracts in main.js 
       assert.equal(ping.phoneControlEngine, true);
 
       const statusBefore = await (await api('/phone-control/status')).json();
-      assert.equal(statusBefore.totalCount, 8);
+      assert.equal(statusBefore.totalCount, 9);
       assert.equal(statusBefore.online, false);
 
       // Confirmation guard over HTTP

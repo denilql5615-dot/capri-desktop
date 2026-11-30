@@ -11,6 +11,7 @@ const { randomUUID } = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const ollama = require('./ollama');
 const { findClaude } = require('./workers');
+const { resolveClaudeEnv, askAnthropicApi, isClaudeAuthError } = require('./claude-auth');
 const { stripBrainHints } = require('./brain/influence-glue');
 
 const PROVIDERS = {
@@ -27,11 +28,13 @@ const PROVIDERS = {
   deepseek: { label: 'DeepSeek', url: 'https://api.deepseek.com/v1', env: 'DEEPSEEK_API_KEY' },
   mistral: { label: 'Mistral', url: 'https://api.mistral.ai/v1', env: 'MISTRAL_API_KEY' },
   custom: { label: 'Custom (customUrl in config)' },
+  anthropic: { label: 'Anthropic API', url: 'https://api.anthropic.com/v1', env: 'ANTHROPIC_API_KEY', kind: 'anthropic' },
   claude: { label: 'Claude Code (sends to the terminal agent)', kind: 'claude' },
 };
 
-// no bypassPermissions: a chat bubble on the desktop shouldn't run anything without asking
-const CLAUDE_MODES = ['default', 'acceptEdits'];
+// the user chose full rights (2026-11-30): bypassPermissions is the default, the tray can still step down
+const CLAUDE_MODES = ['bypassPermissions', 'acceptEdits', 'default'];
+const EXTRA_DIR = 'D:\\Capri'; // the sources, next to her folder; only added when it exists
 
 function endpoint(id, cfg) {
   const p = PROVIDERS[id];
@@ -74,6 +77,10 @@ async function models(id, cfg) {
   const p = endpoint(id, cfg);
   if (p.kind === 'ollama') return ollama.models().catch(() => null);
   if (p.kind === 'claude') return claudeVersion().then(() => ['Claude Code']);
+  if (p.kind === 'anthropic') {
+    if (!p.key) throw Object.assign(new Error(`no API key (or ${p.env})`), { code: 'nokey' });
+    return ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5-20251001'];
+  }
   // what's missing has a code, so her setup knows what to ask for (setup.js)
   if (!p.url) throw Object.assign(new Error('no address set for this server'), { code: 'nourl' });
   if (p.env && !p.key) throw Object.assign(new Error(`no API key (or ${p.env})`), { code: 'nokey' });
@@ -151,13 +158,15 @@ function claudeChat(cfg, text, persona, onDelta, signal) {
   fs.writeFileSync(personaFile, persona);
   const { cmd, shell } = claudeCommand();
   const args = ['-p', '--output-format', 'stream-json', '--verbose',
-    '--permission-mode', CLAUDE_MODES.includes(cfg.claudeMode) ? cfg.claudeMode : 'default',
+    '--permission-mode', CLAUDE_MODES.includes(cfg.claudeMode) ? cfg.claudeMode : 'bypassPermissions',
+    ...(fs.existsSync(EXTRA_DIR) ? ['--add-dir', quote(EXTRA_DIR, shell)] : []),
     '--append-system-prompt-file', quote(personaFile, shell)];
   if (!claudeSession) claudeSession = randomUUID();
   args.push(claudeStarted ? '--resume' : '--session-id', claudeSession);
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd: cfg.claudeCwd || os.homedir(),
+      env: resolveClaudeEnv(cfg).env,
       shell,
       windowsHide: true,
     });
@@ -193,11 +202,20 @@ function claudeChat(cfg, text, persona, onDelta, signal) {
     });
     child.stderr.on('data', (chunk) => { errors += chunk; });
     child.stdin.end(text);
-    child.on('error', reject);
+    child.on('error', (err) => {
+      if (err?.code === 'ENOENT') err = Object.assign(new Error('Claude Code не найден на этом ПК'), { code: 'CLAUDE_AUTH' });
+      reject(err);
+    });
     child.on('close', () => {
       if (signal.aborted) return reject(new Error('stopped'));
-      if (result?.is_error) return reject(new Error(result.result || 'Claude Code failed'));
-      if (!result) return reject(new Error(errors.trim().slice(0, 300) || 'Claude Code gave no answer'));
+      if (result?.is_error) {
+        const msg = result.result || 'Claude Code failed';
+        return reject(isClaudeAuthError(msg) ? Object.assign(new Error(msg), { code: 'CLAUDE_AUTH' }) : new Error(msg));
+      }
+      if (!result) {
+        const msg = errors.trim().slice(0, 300) || 'Claude Code gave no answer';
+        return reject(isClaudeAuthError(msg) ? Object.assign(new Error(msg), { code: 'CLAUDE_AUTH' }) : new Error(msg));
+      }
       resolve(result.result || all);
     });
   });
@@ -217,7 +235,18 @@ function restoreClaude(saved) {
 
 const isChatSession = (id) => Boolean(id) && id === claudeSession;
 
-async function chat(id, cfg, { model, messages, numPredict, numCtx, onUsage }, onDelta, signal) {
+async function chatTurn(id, cfg, { model, messages, tools, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal) {
+  const p = endpoint(id, cfg);
+  // Stop hints apply strictly to local Ollama turns; filter them out for Ollama cloud/remote or other providers.
+  const cleaned = p.kind === 'ollama' && isLocal(id, cfg, model)
+    ? (Array.isArray(messages) ? messages : [])
+    : stripBrainHints(messages);
+  if (p.kind === 'ollama') return ollama.chatTurn({ model, messages: cleaned, tools, numPredict, numCtx, onUsage }, onDelta, signal);
+  const text = await chat(id, cfg, { model, messages, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal);
+  return { text, toolCalls: [], usage: null };
+}
+
+async function chat(id, cfg, { model, messages, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal) {
   const p = endpoint(id, cfg);
   // Stop hints apply strictly to local Ollama turns; filter them out for Ollama cloud/remote or other providers.
   const cleaned = p.kind === 'ollama' && isLocal(id, cfg, model)
@@ -225,7 +254,22 @@ async function chat(id, cfg, { model, messages, numPredict, numCtx, onUsage }, o
     : stripBrainHints(messages);
   if (p.kind === 'ollama') return ollama.chat({ model, messages: cleaned, numPredict, numCtx, onUsage }, onDelta, signal);
   // Claude Code keeps its own memory of the conversation: only her persona and your last message go
-  if (p.kind === 'claude') return claudeChat(cfg, cleaned.at(-1)?.content || '', cleaned[0]?.content || '', onDelta, signal);
+  if (p.kind === 'claude') {
+    try {
+      return await claudeChat(cfg, cleaned.at(-1)?.content || '', cleaned[0]?.content || '', onDelta, signal);
+    } catch (err) {
+      if (signal?.aborted || !(err?.code === 'CLAUDE_AUTH' || isClaudeAuthError(err))) throw err;
+      const resolved = resolveClaudeEnv(cfg);
+      if (resolved.apiKey) {
+        return askAnthropicApi(resolved.apiKey, cleaned, onDelta, signal, { model, onUsage });
+      }
+      if (typeof claudeWebFallback === 'function') {
+        return claudeWebFallback(cleaned, onDelta, signal);
+      }
+      throw err;
+    }
+  }
+  if (p.kind === 'anthropic') return askAnthropicApi(p.key, cleaned, onDelta, signal, { model, onUsage });
   return openaiChat(p, { model, messages: cleaned }, onDelta, signal);
 }
 
@@ -238,4 +282,4 @@ function isLocal(id, cfg, model) {
   return Boolean(PROVIDERS[id].local);
 }
 
-module.exports = { isLocal, PROVIDERS, CLAUDE_MODES, models, warm, chat, resetClaude, isChatSession, claudeMemory, restoreClaude };
+module.exports = { isLocal, PROVIDERS, CLAUDE_MODES, models, warm, chat, chatTurn, resetClaude, isChatSession, claudeMemory, restoreClaude };

@@ -2,7 +2,53 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkWorkflow, fillWorkflow } = require('../src/main/comfy');
+const { Comfy, checkWorkflow, fillWorkflow } = require('../src/main/comfy');
+
+test('ComfyUI uses matching WebSocket steps and gets the output over HTTP', async (t) => {
+  let peer;
+  class Socket extends EventTarget {
+    constructor(url) {
+      super();
+      this.client = url.searchParams.get('clientId');
+      peer = this;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(type, data) {
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, data }) }));
+    }
+    close() { this.closed = true; }
+  }
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = Socket;
+  t.after(() => { globalThis.WebSocket = originalSocket; });
+  const comfy = new Comfy({});
+  comfy.api = async (route, { body }) => {
+    assert.equal(route, '/prompt');
+    assert.equal(body.client_id, peer.client);
+    peer.send('executing', { prompt_id: 'our-job', node: '4' });
+    return { json: async () => ({ prompt_id: 'our-job' }) };
+  };
+  comfy.waitForOutput = async (id) => {
+    peer.send('progress', { prompt_id: 'another-job', value: 27, max: 30 });
+    peer.send('executing', { prompt_id: id, node: '5' });
+    peer.send('progress', { prompt_id: id, value: 2, max: 30 });
+    peer.send('executing', { prompt_id: id, node: '7' });
+    return Buffer.from('image');
+  };
+  const updates = [];
+  assert.equal(String(await comfy.submit({
+    3: { class_type: 'CLIPTextEncode', inputs: { text: 'sleeve' } },
+    4: { class_type: 'SAM3_Detect', inputs: { conditioning: ['3', 0] } },
+    5: { class_type: 'KSampler' },
+    7: { class_type: 'SaveImage' },
+  }, 5000, (progress) => updates.push(progress), { target: 'jacket, sleeve' })), 'image');
+  assert.deepEqual(updates.map(({ phase, current }) => [phase, current]), [
+    ['queue', undefined], ['masking', undefined], ['generation', undefined], ['generation', 2], ['saving', undefined],
+  ]);
+  assert.equal(updates[1].text, 'SAM 3 ищет «sleeve» для маски');
+  assert.equal(updates[3].total, 30);
+  assert.ok(peer.closed);
+});
 
 // a workflow as ComfyUI's Workflow → Export (API) writes it: two LoRAs, {prompt} in the positive text
 const yours = () => ({

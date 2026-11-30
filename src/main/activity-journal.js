@@ -18,8 +18,8 @@ const MAX_ENTRIES = 160;
 const MAX_TURNS = 400;
 const MAX_AGE_MS = 30 * 24 * 3600e3;
 const LIVE_MS = 15 * 60e3;
-const KINDS = new Set(['turn', 'phase', 'thinking', 'message', 'command', 'tool', 'file', 'skill', 'connector', 'service', 'search']);
-const STATES = new Set(['running', 'done', 'failed', 'stopped']);
+const KINDS = new Set(['turn', 'phase', 'thinking', 'message', 'command', 'tool', 'file', 'skill', 'plugin', 'connector', 'service', 'search', 'worker']);
+const STATES = new Set(['running', 'awaiting', 'done', 'failed', 'stopped']);
 
 const SECRET_PATTERNS = [
   /\b(?:sk|pk|rk|ghp|gho|ghs|github_pat|xox[abpr]|AIza|ya29)[-_A-Za-z0-9]{12,}/g,
@@ -43,20 +43,35 @@ function safeText(value, max = 600, { tail = false } = {}) {
 }
 
 const name = (value) => (typeof value === 'string' && /^[\p{L}\p{N} ._:/@()+-]{1,80}$/u.test(value) ? value : undefined);
+const logoId = (value) => typeof value === 'string' && /^[a-z0-9_]{1,48}$/.test(value) ? value : undefined;
+
+function cleanProgress(progress) {
+  const phase = name(progress?.phase);
+  const text = safeText(progress?.text, 240).replace(/\s+/g, ' ');
+  if (!phase || !text) return null;
+  const { current, total } = progress;
+  const logo = logoId(progress.logoId);
+  const counted = Number.isSafeInteger(current) && Number.isSafeInteger(total) && total > 0 && current >= 0 && current <= total;
+  return { phase, text, ...(counted && { current, total }), ...(logo && { logoId: logo }) };
+}
 
 /** One event as it is kept: only known fields, everything cut and cleaned. */
 function clean(event, { isolated }) {
   const kind = KINDS.has(event?.kind) ? event.kind : null;
   if (!kind) return null;
   const out = { kind, state: STATES.has(event.state) ? event.state : 'done' };
+  if (event.background === true) out.background = true;
   if (isolated) {
     if (kind === 'phase') out.name = name(event.name);
     return out;
   }
-  for (const key of ['name', 'agent', 'group', 'model']) {
+  for (const key of ['name', 'agent', 'group', 'model', 'icon']) {
     const v = name(event[key]);
     if (v) out[key] = v;
   }
+  if (logoId(event.logoId)) out.logoId = event.logoId;
+  const label = safeText(event.label, 120);
+  if (label) out.label = label;
   if (Array.isArray(event.files)) {
     const files = event.files.slice(0, 16).map((f) => name(String(f || '').split(/[\\/]/).slice(-3).join('/'))).filter(Boolean);
     if (files.length) out.files = files;
@@ -68,13 +83,19 @@ function clean(event, { isolated }) {
   const detail = event.detail && typeof event.detail === 'object' ? event.detail : null;
   if (detail) {
     const d = {};
+    const tool = safeText(detail.tool, 120);
+    const target = safeText(detail.target, 300);
     const command = safeText(detail.command, 600);
     const input = safeText(detail.input, 600);
-    const output = safeText(detail.output, 2000, { tail: true });
+    const output = safeText(detail.output, 1500, { tail: true });
+    if (tool) d.tool = tool;
+    if (target) d.target = target;
     if (command) d.command = command;
     if (input) d.input = input;
     if (output) d.output = output;
     if (Number.isInteger(detail.exitCode)) d.exitCode = detail.exitCode;
+    const progress = out.state === 'running' && cleanProgress(detail.progress);
+    if (progress) d.progress = progress;
     if (Object.keys(d).length) out.detail = d;
   }
   const error = safeText(event.error, 300);
@@ -105,19 +126,26 @@ class ActivityJournal {
   /** Records an event: { key, agent, group, kind, name, state, text, files, detail, error }. */
   add(id, key, event) {
     const turn = this.turns.get(id) || this.begin(id);
-    if (!turn || turn.done) return null;
-    const cleaned = clean(event, turn);
-    if (!cleaned) return null;
+    if (!turn) return null;
     const k = String(key || `e${turn.entries.size}`).slice(0, 160);
     const prev = turn.entries.get(k);
+    const activeBg = prev?.background === true && (prev.state === 'running' || prev.state === 'awaiting');
+    if (turn.done && !activeBg) return null;
+    const cleaned = clean(event, turn);
+    if (!cleaned) return null;
     const entry = { ...(prev || { key: k, at: this.now(), seq: ++turn.seq }), ...cleaned, v: ++turn.version };
+    if (prev?.background && cleaned.background === undefined) entry.background = true;
     if (prev?.text && !cleaned.text) entry.text = prev.text;
-    if (prev?.detail && !cleaned.detail) entry.detail = prev.detail;
+    if (prev?.detail && !cleaned.detail) {
+      const { progress, ...detail } = prev.detail;
+      entry.detail = entry.state === 'running' && progress ? prev.detail : detail;
+    }
     turn.entries.set(k, entry);
     if (turn.entries.size > MAX_ENTRIES) {
       const old = [...turn.entries.values()].find((e) => e.state !== 'running') || turn.entries.values().next().value;
       turn.entries.delete(old.key);
     }
+    if (turn.done && !turn.isolated) this.save(turn);
     return entry;
   }
 
@@ -126,7 +154,15 @@ class ActivityJournal {
     const turn = this.turns.get(id);
     if (!turn || turn.done) return;
     for (const e of turn.entries.values()) {
-      if (e.state === 'running') { e.state = state === 'done' ? 'done' : state; e.v = ++turn.version; }
+      if (e.state === 'running' || e.state === 'awaiting') {
+        if (e.background && state === 'done') {
+          e.state = 'running';
+          continue;
+        }
+        e.state = state === 'done' ? 'done' : state;
+        if (e.detail) delete e.detail.progress;
+        e.v = ++turn.version;
+      }
     }
     const last = [...turn.entries.values()].filter((e) => e.kind !== 'turn').at(-1);
     if (last?.kind === 'message' && state === 'done') turn.entries.delete(last.key);
@@ -137,13 +173,14 @@ class ActivityJournal {
     if (!turn.isolated) this.save(turn);
   }
 
-  /** What changed after `since`: { id, version, done, state, entries } — or null when unknown. */
+  /** What changed after `since`: { id, version, done, pending, state, entries } — or null when unknown. */
   read(id, since = 0) {
     const turn = this.turns.get(id) || this.load(id);
     if (!turn) return null;
     const after = Number.isFinite(Number(since)) ? Number(since) : 0;
     const entries = [...turn.entries.values()].filter((e) => e.v > after).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    return { id, version: turn.version, done: turn.done, state: turn.state || (turn.done ? 'done' : 'running'), entries };
+    const pending = !turn.fromDisk && [...turn.entries.values()].some((e) => Boolean(e.background) && (e.state === 'running' || e.state === 'awaiting'));
+    return { id, version: turn.version, done: turn.done, pending, state: turn.state || (turn.done ? 'done' : 'running'), entries };
   }
 
   file(id) { return this.dir && TURN_ID.test(id) ? path.join(this.dir, `${id}.json`) : null; }
@@ -165,14 +202,15 @@ class ActivityJournal {
     try {
       const body = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (body.id !== id || !Array.isArray(body.entries)) return null;
-      return { id, isolated: false, version: body.version, done: true, state: body.state, entries: new Map(body.entries.map((e) => [e.key, e])) };
+      return { id, isolated: false, fromDisk: true, version: body.version, done: true, state: body.state, entries: new Map(body.entries.map((e) => [e.key, e])) };
     } catch { return null; }
   }
 
   evict() {
     const now = this.now();
     for (const [id, t] of this.turns) {
-      if ((t.done && now - (t.finishedAt || 0) > LIVE_MS) || now - t.at > 6 * 3600e3) this.turns.delete(id);
+      const hasBg = [...t.entries.values()].some((e) => Boolean(e.background) && (e.state === 'running' || e.state === 'awaiting'));
+      if ((!hasBg && t.done && now - (t.finishedAt || 0) > LIVE_MS) || now - t.at > 6 * 3600e3) this.turns.delete(id);
     }
   }
 
@@ -186,4 +224,4 @@ class ActivityJournal {
   }
 }
 
-module.exports = { ActivityJournal, safeText, clean, TURN_ID };
+module.exports = { ActivityJournal, safeText, clean, cleanProgress, TURN_ID };

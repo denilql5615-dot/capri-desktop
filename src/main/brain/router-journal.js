@@ -22,7 +22,7 @@ const MODALITIES = Object.freeze(['text', 'voice']);
 const TARGETS = Object.freeze(['capri', 'computer', 'worker', 'none']);
 const TIERS = Object.freeze(['mechanical', 'routine', 'complex', 'deep']);
 const OUTCOMES = Object.freeze(['completed', 'failed', 'cancelled']);
-const VERDICT_SOURCES = Object.freeze(['button', 'dict', 'none']);
+const VERDICT_SOURCES = Object.freeze(['button', 'dict', 'judge', 'none']);
 
 const DEFAULT_QUEUE = 64;
 const DEFAULT_MAX_SEGMENT_BYTES = 8 * 1024 * 1024;

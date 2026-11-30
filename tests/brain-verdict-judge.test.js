@@ -465,3 +465,171 @@ test('judging with the 26B gets the longer timeout (it sits partly in RAM), the 
   await makeFromPs([FAST]).judge('верно');
   assert.deepEqual(seen, [6000, 1500, 6000, 1500]);
 });
+
+test('active judge: E4B PLUS/MINUS verifies the held turn, CLARIFY/NONE/errors leave it unverified, Tor drops it', async () => {
+  const replies = ['{"v":"PLUS"}', '{"v":"MINUS"}', '{"v":"CLARIFY"}'];
+  let idx = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => replies[idx++] || '{"v":"NONE"}' });
+  const verdicts = [];
+  const hook = createShadowHook({
+    dir: mkDir(), now: makeClock(), uuid: makeUuid(9100), verdictJudge: judge,
+    onVerdict: (_meta, v, info) => verdicts.push(`${v}:${info.source}`),
+  });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const turn = (q, reply) => {
+    const t = glue.startLocal({ worker: null }, [{ role: 'user', content: q }], cfg, new AbortController().signal);
+    glue.afterSuccess(t);
+    glue.beforeTurn([{ role: 'user', content: reply }], cfg);
+    glue.afterTurn(cfg);
+  };
+
+  turn('вопрос 1', 'ну вот, теперь норм'); // judge PLUS -> verified +1
+  await hook.flush();
+  turn('вопрос 2', 'опять мимо, то же самое'); // judge MINUS -> verified -1
+  await hook.flush();
+  turn('вопрос 3', 'а покороче можно'); // judge CLARIFY -> unverified
+  await hook.flush();
+  turn('вопрос 4', 'сработало'); // dictionary +1, judge not needed to verify
+  await hook.flush();
+  turn('вопрос 5', 'найди через тор новости'); // Tor context -> dropped, judge never runs
+  await hook.close();
+
+  const st = hook.stats();
+  assert.equal(st.published, 3); // t1, t2 by the judge, t4 by the dictionary
+  assert.equal(st.verified_pos, 2);
+  assert.equal(st.verified_neg, 1);
+  assert.equal(st.unverified, 1); // t3
+  assert.deepEqual(verdicts, ['1:judge', '-1:judge', '0:judge', '1:dict']);
+});
+
+test('active judge: a dropped deferred item cancels its held turn instead of leaking it', async () => {
+  let calls = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => { calls++; return '{"v":"PLUS"}'; } });
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9200), verdictJudge: judge });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const t = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal);
+  glue.afterSuccess(t);
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg); // deferred, not run yet
+  hook.dropPending();
+  glue.afterTurn(cfg);
+  await hook.close();
+  assert.equal(calls, 0);
+  assert.equal(hook.stats().published, 0);
+});
+
+test('button verdict with turnId counts only for that held turn', async () => {
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9300) });
+  hook.hold(hook.start({ worker: null }), { turnId: 'a' });
+  assert.strictEqual(hook.pendingTurnId(), 'a');
+  assert.strictEqual(hook.verdict(1, { turnId: 'b' }), false);
+  assert.strictEqual(hook.verdict(1, { turnId: 'a' }), true);
+  assert.strictEqual(hook.pendingTurnId(), null);
+  await hook.close();
+  assert.strictEqual(hook.stats().published, 1);
+});
+
+test('observation journal: every settled turn reported with outcome and source, Tor turns never', async () => {
+  const replies = ['{"v":"PLUS"}', '{"v":"NONE"}'];
+  let idx = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => replies[idx++] || '{"v":"NONE"}' });
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9400), verdictJudge: judge, onSettle: (r) => seen.push(r) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const answer = (q, meta) => {
+    const t = glue.startLocal({ worker: null }, [{ role: 'user', content: q }], cfg, new AbortController().signal, { meta });
+    glue.afterSuccess(t);
+  };
+  answer('вопрос 1', { turnId: 't1', origin: 'phone' });
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg, { origin: 'phone' }); glue.afterTurn(cfg); await hook.flush(); // judge PLUS
+  answer('вопрос 2', { turnId: 't2' });
+  glue.beforeTurn([{ role: 'user', content: 'расскажи про кошек' }], cfg); glue.afterTurn(cfg); await hook.flush(); // judge NONE
+  const stopped = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос 3' }], cfg, new AbortController().signal, { meta: { turnId: 't3' } });
+  stopped.cancel(); // stopped before an answer
+  answer('вопрос 4', { turnId: 't4' });
+  hook.torTouched(); // Tor: never observed
+  await hook.close();
+
+  assert.deepEqual(seen.map((r) => [r.turnId, r.origin, r.outcome, r.validation, r.verdict, r.verdict_source, r.published]), [
+    ['t1', 'phone', 'completed', 'verified', 1, 'judge', true],
+    ['t2', 'pc', 'completed', 'unverified', null, 'none', false],
+    ['t3', 'pc', 'cancelled', 'unverified', null, 'none', false],
+  ]);
+  for (const r of seen) assert.equal(JSON.stringify(r).includes('вопрос'), false);
+});
+
+test('a held phone turn is judged only by the next phone message, not by a PC one', async () => {
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9500) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'off', provider: 'ollama', rp: false };
+  const t = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal, { meta: { turnId: 'p1', origin: 'phone' } });
+  glue.afterSuccess(t);
+  glue.beforeTurn([{ role: 'user', content: 'сработало' }], cfg); // PC message: not about the phone answer
+  assert.equal(hook.pendingTurnId(), 'p1');
+  glue.beforeTurn([{ role: 'user', content: 'сработало' }], cfg, { origin: 'phone' });
+  assert.equal(hook.pendingTurnId(), null);
+  await hook.close();
+  assert.equal(hook.stats().verified_pos, 1);
+});
+
+test('startLocal reports why it gives no turn', () => {
+  const reasons = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9600) });
+  const cfg = { brainShadow: true, provider: 'ollama', rp: false };
+  const mk = (extra) => createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true, onRefuse: (r) => reasons.push(r), ...extra });
+  assert.equal(mk({ isChatTainted: () => true }).startLocal({ worker: null }, [{ role: 'user', content: 'привет' }], cfg, new AbortController().signal), null);
+  assert.equal(mk({ isLocalModel: () => false }).startLocal({ worker: null }, [{ role: 'user', content: 'привет' }], cfg, new AbortController().signal), null);
+  assert.deepEqual(reasons, ['chat tainted by tor', 'not a local model']);
+});
+
+test('review fixes: abandoned judge turns count, PC button never judges a phone turn, cloud turn keeps the deferred judge', async () => {
+  let calls = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => { calls++; return '{"v":"PLUS"}'; } });
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9700), verdictJudge: judge, onSettle: (r) => seen.push(r) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const held = (id, origin) => glue.afterSuccess(glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal, { meta: { turnId: id, origin } }));
+
+  // 1. deferred judge dropped -> counted as unverified, observed once
+  held('a');
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg);
+  hook.dropPending();
+  assert.equal(hook.stats().unverified, 1);
+
+  // 2. PC button does not touch a phone turn
+  held('p', 'phone');
+  assert.equal(hook.verdict(1, { origin: 'pc' }), false);
+  assert.equal(hook.pendingTurnId(), 'p');
+  hook.dropPending();
+
+  // 3. a non-local (cloud) turn right after keeps the deferred judge alive
+  held('b');
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg);
+  glue.onNonLocalTurn({ worker: 'claude' });
+  glue.afterTurn(cfg);
+  await hook.flush();
+  assert.equal(calls, 1);
+  assert.equal(hook.stats().verified_pos, 1);
+  await hook.close();
+  assert.deepEqual(seen.map((r) => [r.turnId, r.validation]), [['a', 'unverified'], ['p', 'unverified'], ['b', 'verified']]);
+});
+
+test('review fixes: a turn held or settled during a Tor quarantine never reaches the observation journal', async () => {
+  let torActive = false;
+  const seen = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9800), isTorActive: () => torActive, onSettle: (r) => seen.push(r) });
+  const t = hook.start({ worker: null });
+  torActive = true; // a tool call went through Tor during the turn
+  hook.hold(t, { turnId: 'x' });
+  assert.equal(hook.pendingTurnId(), null);
+  torActive = false;
+  hook.start({ worker: null }).complete(); // still in the 5-minute cooldown: no turn at all
+  await hook.close();
+  const hook2 = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9900), onSettle: (r) => seen.push(r) });
+  hook2.start({ worker: null }).torCancel(); // Tor found after prep
+  await hook2.close();
+  assert.deepEqual(seen, []);
+});

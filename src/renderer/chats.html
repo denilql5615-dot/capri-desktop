@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: capri://gallery; font-src 'self'; media-src 'self' capri: blob:; connect-src 'self' capri:">
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: capri:; font-src 'self'; media-src 'self' capri: blob:; connect-src 'self' capri:">
   <title>ALTAI:RE — Desktop Hub</title>
   <link rel="icon" href="../../assets/icons/capri.png">
   <link rel="stylesheet" href="styles/capri.css">
@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="styles/slash-menu.css">
   <link rel="stylesheet" href="styles/quotas.css">
   <link rel="stylesheet" href="styles/agent-activity.css">
+  <link rel="stylesheet" href="styles/artifact-cards.css">
   <link rel="stylesheet" href="styles/styles-library.css">
 </head>
 <body>
@@ -44,6 +45,19 @@
       <div class="hud__plate" data-tab="chats">
       <aside class="chats">
         <div class="chats__heading"><span>Разговоры</span><span class="hud__count"></span></div>
+        <nav class="chats__sources" aria-label="Источник чатов">
+          <button class="panel__action is-primary" type="button" data-chat-source="local" aria-pressed="true">Локальные</button>
+          <button class="panel__action" type="button" data-chat-source="gemini" aria-pressed="false">Antigravity</button>
+          <button class="panel__action" type="button" data-chat-source="gemini-web" aria-pressed="false">Web Gemini</button>
+          <button class="panel__action" type="button" data-chat-source="claude" aria-pressed="false">Claude</button>
+          <button class="panel__action" type="button" data-chat-source="codex" aria-pressed="false">Codex</button>
+        </nav>
+        <nav class="chats__sources chats__views" aria-label="Какие чаты показать">
+          <button class="panel__action is-primary" type="button" data-chat-view="active" aria-pressed="true">Чаты</button>
+          <button class="panel__action" type="button" data-chat-view="archived" aria-pressed="false">Архив</button>
+          <button class="panel__action" type="button" data-chat-view="service" aria-pressed="false">Служебные</button>
+          <button class="panel__action" type="button" data-chat-view="trash" aria-pressed="false">Корзина</button>
+        </nav>
         <button class="panel__action is-primary hud__new" type="button"></button>
         <input class="panel__input chats__search" type="search" maxlength="80" spellcheck="false" aria-label="Поиск по чатам Capri">
         <ol class="chats__list"></ol>
@@ -53,6 +67,7 @@
         <header class="log__meta">
           <span class="log__when"></span>
           <span class="log__live" hidden></span>
+          <button class="panel__action log__export" type="button" hidden>Экспорт .md</button>
           <button class="panel__action log__delete" type="button" hidden></button>
         </header>
         <div class="log__welcome" hidden>
@@ -70,7 +85,7 @@
           <span class="log__ask-actions"></span>
         </div>
         <form class="log__compose gem-composer" autocomplete="off">
-          <input class="log__images" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <input class="log__images" type="file" accept="image/png,image/jpeg,image/webp,.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.csv,.tsv,.txt,.md,.json,.js,.ts,.py,.html,.xml,.log" multiple hidden>
           <button class="panel__action log__image-list" type="button" hidden></button>
           <input class="panel__input log__input" type="text" maxlength="500" spellcheck="false">
           <div class="gem-composer__bar">
@@ -80,7 +95,7 @@
                 <div class="gem-popover gem-popover--plus" data-popover="chats-plus" role="menu" hidden>
                   <div class="gem-popover__title">Действия</div>
                   <button class="gem-popover__item" type="button" role="menuitem" data-plus-action="images">
-                    <span class="gem-popover__body"><strong>Прикрепить изображения</strong><small>Локальный анализ во временном чате</small></span>
+                    <span class="gem-popover__body"><strong>Прикрепить фото или файлы</strong><small>Локальный разбор (или Ctrl+V из буфера)</small></span>
                   </button>
                   <button class="gem-popover__item" type="button" role="menuitem" data-plus-action="search">
                     <span class="gem-popover__body"><strong>Поиск в сети</strong><small>Источники через браузер MAIN</small></span>
@@ -198,6 +213,7 @@
       <main class="log">
         <header class="log__meta agents__meta">
           <div><span class="agents__label"></span><h2 class="agents__title">Выбери разговор</h2></div>
+          <button class="panel__action agents__export-chat" type="button" hidden>Экспорт .md</button>
           <button class="panel__action agents__free-vram" type="button" title="Выгрузить локальные модели из VRAM и ОЗУ">🧹 Очистить VRAM</button>
           <span class="agents__run" hidden>В работе</span>
         </header>
@@ -208,6 +224,17 @@
               <label class="agents__quota-short-label">5 ч, остаток % <input class="agents__quota-short panel__input" type="number" min="0" max="100" step="0.01"></label>
               <label>Неделя, остаток % <input class="agents__quota-week panel__input" type="number" min="0" max="100" step="0.01" required></label>
               <button class="panel__action" type="submit">Записать</button>
+            </form>
+          </details>
+          <details class="agents__claude-auth" hidden>
+            <summary class="agents__claude-auth-summary">Подключение Claude</summary>
+            <form class="agents__claude-auth-form">
+              <label>setup-token <input class="agents__claude-oauth panel__input" type="password" placeholder="sk-ant-oat01-…" autocomplete="off"></label>
+              <label>API-ключ <input class="agents__claude-apikey panel__input" type="password" placeholder="sk-ant-api03-…" autocomplete="off"></label>
+              <button class="panel__action is-primary" type="submit">Сохранить</button>
+              <button class="panel__action agents__claude-launch-token" type="button">Создать setup-token</button>
+              <button class="panel__action agents__claude-launch-login" type="button">OAuth вход</button>
+              <button class="panel__action agents__claude-web-signin" type="button">Войти на claude.ai</button>
             </form>
           </details>
         </div>
@@ -308,7 +335,12 @@
       <section class="gallery">
         <p class="gallery__note"></p>
         <ol class="gallery__grid"></ol>
-        <figure class="gallery__big" hidden><img alt=""><video muted loop playsinline hidden></video><figcaption></figcaption></figure>
+        <figure class="gallery__big" hidden>
+          <img alt="">
+          <video muted loop playsinline hidden></video>
+          <figcaption></figcaption>
+          <div class="gallery__actions"></div>
+        </figure>
       </section>
     </div>
     <div class="hud__plate hud__plate--one" data-tab="settings" hidden>

@@ -43,12 +43,14 @@
 
 .agent-activity__step.is-running,
 .agent-activity__step.is-message { color: var(--hub-text); }
+.agent-activity__step.is-awaiting,
+.agent-activity__step.is-awaiting .agent-activity__status { color: var(--hub-warn, #fbbc04); }
 .agent-activity__step.is-failed,
 .agent-activity__step.is-failed .agent-activity__status { color: #f28b82; }
 .agent-activity__step[tabindex] { cursor: pointer; }
 .agent-activity__step .agent-activity__status { font-size: 12px; }
 .agent-activity__logo { display: inline-flex; width: 16px; height: 16px; margin-top: 2px; }
-.agent-activity__logo svg { width: 100%; height: 100%; }
+.agent-activity__logo svg, .agent-activity__logo img { width: 100%; height: 100%; }
 
 .agent-activity__detail {
   grid-column: 2 / -1;

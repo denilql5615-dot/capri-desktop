@@ -225,7 +225,8 @@ function markdownCandidate(parsed, title, relative, { privateRoot = false, histo
     status,
     topic: unquote(parsed.meta.topic),
     source: unquote(parsed.meta.source) || (privateRoot ? 'vault' : ''),
-    vault: privateRoot || unquote(parsed.meta.vault) === 'true',
+    branch: unquote(parsed.meta.branch),
+    vault: privateRoot || unquote(parsed.meta.vault) === 'true' || Boolean(unquote(parsed.meta.branch)),
     link: unquote(parsed.meta.link),
     quote: unquote(parsed.meta.quote),
     created: unquote(parsed.meta.created || parsed.meta['создано']) || fallbackDate,
@@ -233,8 +234,8 @@ function markdownCandidate(parsed, title, relative, { privateRoot = false, histo
   };
 }
 
-function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false } = {}) {
-  return memoryRag.rankCards(candidates, said, { limit, vaultOnly }).map((item) => ({
+function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false, includeTor = false, branch = '' } = {}) {
+  return memoryRag.rankCards(candidates, said, { limit, vaultOnly, includeTor, branch }).map((item) => ({
     title: item.title,
     text: item.text,
     score: item.score,
@@ -249,7 +250,7 @@ function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = fa
 
 // The rest of the Obsidian vault: only a few notes that match this message. Her own Capri/ notes are
 // still handled by list()/recall(), so their metadata and index keep their old meaning.
-function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journalDir = null, vaultOnly = false } = {}) {
+function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journalDir = null, vaultOnly = false, includeTor = false, branch = '' } = {}) {
   const words = stems(said);
   if (!words.size) return [];
   const root = path.basename(dir).toLowerCase() === 'capri' ? path.dirname(dir) : dir;
@@ -280,7 +281,7 @@ function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journa
     const title = path.basename(file, path.extname(file));
     return markdownCandidate(parsed, title, relative, { history, said });
   }).filter(Boolean);
-  return rankAndFormat(candidates, said, { limit, vaultOnly });
+  return rankAndFormat(candidates, said, { limit, vaultOnly, includeTor, branch });
 }
 
 function privateVaultRoot(dir, commonNotesDir) {
@@ -354,7 +355,9 @@ function chatCandidate(rows, relative, queryWords, fallbackDate) {
   };
 }
 
-function searchPrivateVault(dir, commonNotesDir, said, { key = null } = {}) {
+// branch: only that branch's cards (an unmarked vault file belongs to the private branch); private never sees 18+
+function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private', recentIfEmpty = 0 } = {}) {
+  const wantBranch = branch === 'nsfw' ? 'nsfw' : 'private';
   const root = privateVaultRoot(dir, commonNotesDir);
   if (key !== null && key !== undefined) assertPrivateKey(key);
   const words = stems(said);
@@ -370,6 +373,8 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null } = {}) {
         if (entryName === RAW_DIR.toLowerCase() || entryName === PENDING_REVIEW_DIR || entryName === MEMORY_ARCHIVE_DIR) continue;
       }
       const file = path.join(folder, entry.name);
+      // another branch's folder is never opened (a broken 18+ file cannot stop a private search)
+      if (entry.isDirectory() && path.relative(root, file).toLowerCase() === path.join('ветки', wantBranch === 'nsfw' ? 'private' : 'nsfw')) continue;
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
         if (entryName.endsWith('.md')) files.push({ file, kind: 'md' });
@@ -402,8 +407,14 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null } = {}) {
     try { rows = JSON.parse(decrypted); } catch { throw new Error('Приватный Vault недоступен.'); }
     if (!Array.isArray(rows)) throw new Error('Приватный Vault недоступен.');
     return chatCandidate(rows, relative, words, mtimeDate);
-  }).filter(Boolean);
-  return rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true });
+  }).filter(Boolean).filter((c) => ((c.branch || 'private') === wantBranch));
+  const ranked = rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch });
+  if (ranked.length || !recentIfEmpty) return ranked;
+  // a personal question ("что мне нравится?") shares no words with the cards: give the newest cards of the branch
+  return candidates.filter((c) => c.branch === wantBranch)
+    .sort((a, b) => String(b.updated || b.created || '').localeCompare(String(a.updated || a.created || '')))
+    .slice(0, recentIfEmpty)
+    .map((c) => ({ title: c.title, text: c.text || String(c.body || '').slice(0, 600), file: c.file, updated: c.updated || '', created: c.created || '', source: c.source || 'vault', layer: c.layer || '' }));
 }
 
 const PRIVATE_CHAT_BYTES = 2 * 1024 * 1024;
@@ -449,8 +460,13 @@ function savePrivateChat(dir, commonNotesDir, chatId, messages, { append = false
   return true;
 }
 
-function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
-  const root = privateVaultRoot(dir, commonNotesDir);
+// branch 'private' | 'nsfw': a branch memory card (decision 2026-11-30) in <vault>/Ветки/<branch>, encrypted,
+// found only from its own branch; meta adds topic / link / quote / source to its header
+function savePrivateNote(dir, commonNotesDir, title, content, { key, branch = '', meta = {} } = {}) {
+  const vaultRootDir = privateVaultRoot(dir, commonNotesDir);
+  const cleanBranch = ['private', 'nsfw'].includes(branch) ? branch : '';
+  const root = cleanBranch ? path.join(vaultRootDir, 'Ветки', cleanBranch) : vaultRootDir;
+  if (cleanBranch) fs.mkdirSync(root, { recursive: true });
   assertPrivateKey(key);
   const cleanTitle = String(title || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   const body = String(content || '').trim();
@@ -460,14 +476,16 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
   const base = fileName(cleanTitle);
   const slug = base.toLowerCase().replace(/[^a-zа-яё0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/g, '') || 'note';
   const shortId = crypto.randomBytes(4).toString('hex');
-  const name = `${slug}-${shortId}.md.enc`;
+  const name = cleanBranch ? `${crypto.randomBytes(8).toString('hex')}.md.enc` : `${slug}-${shortId}.md.enc`;
   const today = new Date().toISOString().slice(0, 10);
   const markdown = [
     '---',
     `title: ${sanitizeYamlLine(cleanTitle)}`,
     `created: ${sanitizeYamlLine(today)}`,
     `updated: ${sanitizeYamlLine(today)}`,
-    'source: vault',
+    `source: ${sanitizeYamlLine(meta.source || 'vault')}`,
+    ...(cleanBranch ? [`branch: ${cleanBranch}`, 'vault: true', 'status: verified'] : []),
+    ...['topic', 'link', 'quote'].filter((k) => meta[k]).map((k) => `${k}: ${sanitizeYamlLine(String(meta[k]).slice(0, 320))}`),
     '---',
     '',
     body,
@@ -475,7 +493,7 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key } = {}) {
   ].join('\n');
   const payload = privateVaultCrypto.encryptBuffer(key, markdown);
   writeAtomic(path.join(root, name), payload);
-  return name;
+  return cleanBranch ? path.join('Ветки', cleanBranch, name) : name;
 }
 
 function vaultPrompt(matches) {
@@ -636,6 +654,7 @@ const SMALL_TALK_WORDS = new Set([
   'ок', 'окей', 'ok', 'okay', 'хорошо', 'ладно', 'ясно', 'понял', 'поняла', 'понятно', 'принято',
   'угу', 'ага', 'да', 'нет', 'неа', 'нормально', 'норм', 'отлично', 'супер', 'класс', 'круто', 'молодец',
   'спасибо', 'спс', 'благодарю', 'пожалуйста', 'извини', 'прости', 'сорян', 'ку', 'мяу', 'тест', 'test', 'ping',
+  'лол', 'кек', 'ахах', 'ахаха', 'хаха', 'хахах', 'ору', 'жиза', 'база', 'кринж', 'пон', 'мем', 'хз',
   'как', 'дела', 'ты', 'что', 'нового', 'до', 'ну', 'а', 'и', 'в', 'на', 'по',
 ]);
 
@@ -649,8 +668,19 @@ function isSmallTalk(said) {
   if (!cleaned) return true;
   if (stems(raw).size === 0) return true;
   const words = cleaned.split(' ').filter(Boolean);
-  return words.length <= 4 && words.every((w) => SMALL_TALK_WORDS.has(w));
+  if (words.length <= 4 && words.every((w) => SMALL_TALK_WORDS.has(w))) return true;
+  // a casual opener («как ты тама, я так поболтать зашёл», «йоу, чё как»): chat, not a task for her notes
+  return words.length <= 14 && CASUAL_OPENER_RE.test(cleaned) && !TASK_WORD_RE.test(cleaned);
 }
+
+const NOT_LETTER = '(?![а-яёa-z0-9])';
+const CASUAL_OPENER_RE = new RegExp([
+  `^(?:(?:йоу|йо|ку|хай|халоу|хелоу|хэлло|привет\\S*|здаров\\S*|дарова|салам|хей|эй)${NOT_LETTER}`,
+  `(?:ну\\s+)?как\\s+(?:ты|вы|сама?|дела|оно|жизнь|настроени\\S*|поживаешь)${NOT_LETTER}`,
+  `(?:ч[её]|что)\\s+(?:как|нового|делаешь)${NOT_LETTER}`,
+  `(?:я\\s+)?(?:так\\s+)?(?:поболтать|попиздеть|потрещать|поговорить)${NOT_LETTER})`,
+].join('|'));
+const TASK_WORD_RE = /(?:найди|поищи|сделай|напиши|нарисуй|запусти|открой|покажи|проверь|скачай|посчитай|переведи|объясни|расскажи\s+про|думаешь|считаешь|стоит\s+ли|посоветуй|подскажи|помоги|сколько|почему|зачем|когда|где|заметк|обсидиан|vault|задач|код|файл|проект)/;
 
 const ISOLATED_MSG_RE = /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i;
 
@@ -736,7 +766,21 @@ const EXTRACT_SCHEMA = {
   required: ['facts'],
 };
 
-function extractMessages(conversation, known, today = new Date().toISOString().slice(0, 10)) {
+// what each closed branch keeps (decision 2026-11-30): its facts are exactly what the common memory must not hold
+const BRANCH_EXTRACT = Object.freeze({
+  nsfw: [
+    'This is the user\'s private 18+ chat; its notes are encrypted and never leave it. Intimate details are expected here and are exactly what to keep.',
+    'Keep: what turns the user on (fetishes, clothing, materials, colours, aesthetics), liked and disliked scenes and roles, characters and names from their stories, events worth continuing, boundaries they set.',
+    'A preference said in passing ("обожаю X", "Y заходит больше, чем Z") is a fact to keep, as is a correction of an older one.',
+  ].join('\n'),
+  private: [
+    'This is the user\'s private research chat; its notes are encrypted and never leave it.',
+    'Keep: opsec rules, honeypots and traps to avoid, sites and tools they trust or distrust and why, findings of their research and analysis, briefing conclusions, preferences in how to work.',
+  ].join('\n'),
+});
+
+function extractMessages(conversation, known, today = new Date().toISOString().slice(0, 10), { branch = '' } = {}) {
+  const branchRule = BRANCH_EXTRACT[branch] || '';
   const said = conversation.filter((m) => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')
     .map((m) => `${m.role === 'user' ? 'USER' : 'CAPRI'}: ${m.content.slice(0, 800)}`).join('\n');
   return [
@@ -749,7 +793,7 @@ function extractMessages(conversation, known, today = new Date().toISOString().s
         'title: 2-5 words in Russian naming the fact itself, not its kind (reuse an existing title exactly to update that note). type: one of "о тебе", "проект", "договорённость", "вкус". text: 1-2 short sentences in Russian addressed to the user as "ты" (never "пользователь").',
         'Example: {"facts": [{"title": "Кот Барсик", "type": "о тебе", "text": "У тебя кот Барсик, рыжий, ему три года."}, {"title": "Любит синтвейв", "type": "вкус", "text": "Тебе нравится синтвейв, особенно под работу."}]}',
         `Today is ${today}: write dates as dates ("4 ноября 2026"), never "завтра" or "на следующей неделе", which mean nothing a week later.`,
-        'Nothing concrete worth keeping: {"facts": []}. That is the usual answer.',
+        branchRule ? `${branchRule}\nNothing of that kind in this exchange: {"facts": []}.` : 'Nothing concrete worth keeping: {"facts": []}. That is the usual answer.',
       ].join('\n'),
     },
     { role: 'user', content: `Notes she already has: ${known.length ? known.join('; ') : 'none'}\n\nConversation:\n${said}` },
@@ -837,8 +881,70 @@ function writePendingCandidate(dir, payload = {}, today = new Date().toISOString
   return name;
 }
 
+/**
+ * Saves verified knowledge cards directly into 20_Крона (or an isolated branch under 20_Крона/Ветки/<branch>)
+ * so the 5-factor RAG immediately indexes every council, deep-research, or confirmed chat turn.
+ */
+function indexKnowledgeFacts({
+  dir,
+  facts = [],
+  topicPrefix = '',
+  source = 'council_verdict',
+  link = '',
+  branch = '',
+  today = new Date().toISOString().slice(0, 10),
+} = {}) {
+  if (!dir || !Array.isArray(facts) || !facts.length) return [];
+  const root = vaultRoot(dir);
+  const cleanBranch = String(branch || '').replace(/[^a-zа-яё0-9_-]+/gi, '').toLowerCase();
+  const targetDir = cleanBranch
+    ? path.join(root, '20_Крона', 'Ветки', cleanBranch)
+    : path.join(root, '20_Крона');
+  fs.mkdirSync(targetDir, { recursive: true });
+  const created = String(today || new Date().toISOString().slice(0, 10)).trim();
+  const saved = [];
+
+  for (const item of facts.slice(0, 15)) {
+    const rawText = typeof item === 'string' ? item : (item?.text || item?.claim || '');
+    const text = String(rawText || '').trim().slice(0, MAX_TEXT);
+    if (!text) continue;
+    const rawTopic = typeof item === 'object' && item?.topic
+      ? item.topic
+      : (typeof item === 'object' && item?.title ? item.title : `${topicPrefix ? `${topicPrefix} — ` : ''}${text.split(/\s+/).slice(0, 5).join(' ')}`);
+    const topic = String(rawTopic || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
+    const baseName = fileName(topic);
+    if (!baseName) continue;
+
+    const quote = String((typeof item === 'object' && item?.quote) || text).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+    const uid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const slug = baseName.toLowerCase().replace(/[^a-zа-яё0-9]+/gi, '-').replace(/^-+|-+$/g, '') || 'fact';
+    const cardId = `${slug}-${uid}`;
+    const frontmatter = [
+      '---',
+      `id: ${sanitizeYamlLine(cardId)}`,
+      'status: verified',
+      'layer: "20_крона"',
+      `topic: ${sanitizeYamlLine(topic)}`,
+      `source: ${sanitizeYamlLine(source)}`,
+      `link: ${sanitizeYamlLine(link || `capri://${source}/${created}`)}`,
+      `quote: ${sanitizeYamlLine(quote)}`,
+      ...(cleanBranch ? [`branch: ${sanitizeYamlLine(cleanBranch)}`, 'vault: true'] : []),
+      `created: ${sanitizeYamlLine(created)}`,
+      `updated: ${sanitizeYamlLine(created)}`,
+      '---',
+      '',
+      text,
+      '',
+    ].join('\n');
+
+    const { name } = writeUniquePendingFile(targetDir, baseName, frontmatter);
+    saved.push(name);
+  }
+  return saved;
+}
+
 module.exports = {
-  INDEX, TYPES, EXTRACT_SCHEMA, PLAN_DIR, RAW_DIR, OUT_DIR, PENDING_REVIEW_DIR, dirOf, fileName, list, searchVault, searchPrivateVault, savePrivateChat, savePrivateNote, write, writePendingCandidate, writeIndex, writePlanNote,
+  INDEX, TYPES, EXTRACT_SCHEMA, PLAN_DIR, RAW_DIR, OUT_DIR, PENDING_REVIEW_DIR, dirOf, fileName, list, searchVault, searchPrivateVault, savePrivateChat, savePrivateNote, write, writePendingCandidate, indexKnowledgeFacts, writeIndex, writePlanNote,
   appendChat, appendSearch, writeOutput,
   recall, prompt, vaultPrompt, extractMessages, parseFacts,
   isSmallTalk, prepareCloudObsidianMessages, extractRelevantExcerpt,

@@ -10,6 +10,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn, execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { once } = require('node:events');
 
 const PORT = 8189; // not Comfy Desktop's own: the two can't clash
 // Comfy Desktop's own ComfyUI, while its window is open: the port it wrote down last (comfy-procs), else its default
@@ -79,6 +81,309 @@ function workflow({ prompt, her = true, seed = Math.floor(Math.random() * 2 ** 4
     graph[8] = { class_type: 'LoraLoader', inputs: { lora_name: LORA, strength_model: 1.05, strength_clip: 1, model: ['11', 0], clip: ['11', 1] } };
   }
   return { graph, positive };
+}
+
+/**
+ * A picture by Danyal's profile (comfy-profile.js) and the model's own settings, for her tool harness:
+ * the plain NoobAI graph, no LoRA of her, the profile's words added to the prompt and its negative to the
+ * negative, size / steps / CFG / seed as asked (a seed given again = the same picture, changed only as asked).
+ */
+const PROFILE_NEGATIVE = 'blurry, text, watermark, signature, worst quality, low quality, bad anatomy, bad hands, extra fingers';
+const PHOTO_NEGATIVE = 'cartoon, anime, illustration, painting, drawing, 3d render, cgi, plastic skin, deformed, disfigured, bad anatomy, bad hands, extra fingers, extra limbs, blurry, watermark, text, signature, low quality';
+
+// The drawers (Danyal 2026-11-26): NoobAI for art and anime, Juggernaut XI for photos (scenes, full body,
+// motion), RealVisXL V5 for close portraits. The model picks one by what is asked; settings per drawer.
+const DRAWERS = {
+  art: { checkpoint: CHECKPOINT, sampler: 'euler_ancestral', scheduler: 'normal', cfg: 6.5, steps: 30, negative: PROFILE_NEGATIVE, label: 'NoobAI XL (арт, аниме)' },
+  photo: { checkpoint: 'Juggernaut-XI-byRunDiffusion.safetensors', sampler: 'dpmpp_2m', scheduler: 'karras', cfg: 4.5, steps: 32, negative: PHOTO_NEGATIVE, label: 'Juggernaut XI (фото)' },
+  portrait: { checkpoint: 'RealVisXL_V5.0_fp16.safetensors', sampler: 'dpmpp_2m_sde', scheduler: 'karras', cfg: 4, steps: 30, negative: PHOTO_NEGATIVE, label: 'RealVisXL V5 (портрет)' },
+};
+// Framing → SDXL-friendly size (about one megapixel).
+const FRAMES = { portrait: [832, 1216], full_body: [768, 1344], scene: [1216, 832], wide: [1344, 768], square: [1024, 1024] };
+
+// A face from his own photos (IP-Adapter FaceID Plus v2 for SDXL with its LoRA, InsightFace on the CPU).
+const FACEID = { ipadapter: 'ip-adapter-faceid-plusv2_sdxl.bin', lora: 'ip-adapter-faceid-plusv2_sdxl_lora.safetensors', clipVision: 'clip_vision_h.safetensors' };
+
+// A pose from his reference (Danyal 2026-11-26): one xinsir ControlNet Union ProMax for all three drawers.
+// A photo or a drawn figure → DWPose skeleton (openpose); a rough sketch or stick figure → scribble lines.
+const CONTROLNET_UNION = 'xinsir-union-promax-sdxl.safetensors';
+const LOOK_IPADAPTER = 'ip-adapter-plus_sdxl_vit-h.safetensors';
+const FACE_DETECTOR = 'bbox/face_yolov8m.pt'; // Impact Subpack, in the shared models\ultralytics\bbox
+
+/** The ReActor face model of a person LoRA (models\reactor\faces\<slug>.safetensors of the ComfyUI install, built
+ *  from her own photos), or null when there is none. */
+function faceModelFor(slug, appData) {
+  const where = locate(appData);
+  const file = `${String(slug || '').toLowerCase()}.safetensors`;
+  if (!where || !slug) return null;
+  return fs.existsSync(path.join(where.root, 'ComfyUI', 'models', 'reactor', 'faces', file)) ? file : null;
+}
+
+/** Comfy Desktop's model-paths file has no ultralytics folders, so the face detector of the shared models isn't
+ *  seen: a second paths file (ours, in temp) adds them. Null when there's nothing to add. */
+function extraModelPaths(modelsYaml, dir = os.tmpdir()) {
+  try {
+    const base = (fs.readFileSync(modelsYaml, 'utf8').match(/^\s+base_path:\s*'([^']+)'/m) || [])[1]; // not the commented example above it
+    if (!base || !fs.existsSync(path.join(base, 'ultralytics'))) return null;
+    const file = path.join(dir, 'capri-comfy-extra-paths.yaml');
+    fs.writeFileSync(file, `capri_extra:\n  base_path: '${base}'\n  ultralytics: ultralytics/\n  ultralytics_bbox: ultralytics/bbox/\n  ultralytics_segm: ultralytics/segm/\n`);
+    return file;
+  } catch {
+    return null;
+  }
+}
+const POSE_MODES = {
+  pose: { type: 'openpose', strength: 0.85, end: 0.8 },
+  sketch: { type: 'hed/pidi/scribble/ted', strength: 0.6, end: 0.7 },
+};
+
+/** LoadImage for each name and ImageBatch them together (ImageBatch scales each next one to the first): the batch's ref. */
+function batchImages(graph, base, names, pad = 0) {
+  const src = (i) => (pad > 0 ? String(base + 500 + i) : String(base + i));
+  names.forEach((name, i) => {
+    graph[base + i] = { class_type: 'LoadImage', inputs: { image: name } };
+    // a tight close-up: a gray margin around it so InsightFace finds the face (retry after "No face detected")
+    if (pad > 0) graph[base + 500 + i] = { class_type: 'ImagePadForOutpaint', inputs: { image: [String(base + i), 0], left: pad, top: pad, right: pad, bottom: pad, feathering: 0 } };
+  });
+  let ref = [src(0), 0];
+  for (let i = 1; i < names.length; i += 1) {
+    const id = base + 10 + i;
+    graph[id] = { class_type: 'ImageBatch', inputs: { image1: ref, image2: [src(i), 0] } };
+    ref = [String(id), 0];
+  }
+  return ref;
+}
+
+// Inpaint (Danyal 2026-11-26): redraw only a part of a finished picture. SAM 3.1 finds the part by words
+// ("jacket", "left leg, right leg"), parts to keep are cut out of the mask ("shoes, belt"), the mask is shrunk a
+// little and blurred (soft edges, no halo), the pose of the original holds arms, hips and legs where they were
+// (ControlNet union, openpose), and the original pixels are pasted back everywhere else.
+// Checked 2026-11-26: without the pose a hand on the hip vanished with the sleeve; with it the jacket comes off clean.
+const SAM3 = 'sam3.1_multiplex_fp16.safetensors';
+const words = (t) => [...new Set(String(t || '').split(/[,;]/).map((x) => x.trim().toLowerCase()).filter(Boolean))].slice(0, 6);
+function inpaintWorkflow({
+  image, target, prompt, negative = '', checkpoint = CHECKPOINT, sampler = 'euler_ancestral', scheduler = 'normal',
+  steps = 30, cfg = 6.5, seed, loras = [], denoise = 1.0, grow = 24, threshold = 0.3, negativeBase = PROFILE_NEGATIVE,
+  keep = '', fill = null, width = 832, height = 1216, pose = true,
+} = {}) {
+  const s = Number.isFinite(Number(seed)) && Number(seed) >= 0 ? Math.floor(Number(seed)) : Math.floor(Math.random() * 2 ** 48);
+  const positive = String(prompt || '').trim();
+  const neg = [String(negative || '').trim(), negativeBase].filter(Boolean).join(', ');
+  let model = ['1', 0];
+  let clipRef = ['1', 1];
+  const graph = {
+    1: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: checkpoint } },
+    10: { class_type: 'LoadImage', inputs: { image } },
+    20: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: SAM3 } },
+  };
+  const detect = (id, text) => {
+    graph[id] = { class_type: 'CLIPTextEncode', inputs: { text, clip: ['20', 1] } };
+    graph[id + 1] = { class_type: 'SAM3_Detect', inputs: { model: ['20', 0], image: ['10', 0], conditioning: [String(id), 0], threshold, refine_iterations: 2, individual_masks: false } };
+    return [String(id + 1), 0];
+  };
+  // several parts at once ("left leg, right leg"): one detection each, the masks added together
+  let maskRef = null;
+  words(target).forEach((part, i) => {
+    const m = detect(100 + i * 3, part);
+    if (!maskRef) maskRef = m;
+    else {
+      graph[102 + i * 3] = { class_type: 'MaskComposite', inputs: { destination: maskRef, source: m, x: 0, y: 0, operation: 'add' } };
+      maskRef = [String(102 + i * 3), 0];
+    }
+  });
+  graph[23] = { class_type: 'GrowMask', inputs: { mask: maskRef, expand: Math.round(grow), tapered_corners: true } };
+  let m = ['23', 0];
+  // what must stay exactly as it is (shoes, a belt, a strap): cut out of the mask
+  words(keep).forEach((part, i) => {
+    const id = 70 + i * 4;
+    const k = detect(id, part);
+    graph[id + 2] = { class_type: 'GrowMask', inputs: { mask: k, expand: 6, tapered_corners: true } };
+    graph[id + 3] = { class_type: 'MaskComposite', inputs: { destination: m, source: [String(id + 2), 0], x: 0, y: 0, operation: 'subtract' } };
+    m = [String(id + 3), 0];
+  });
+  // shrink, then blur: soft edges that stay inside the part (no halo over the background or the kept parts)
+  graph[27] = { class_type: 'GrowMask', inputs: { mask: m, expand: -6, tapered_corners: true } };
+  graph[26] = { class_type: 'ImpactGaussianBlurMask', inputs: { mask: ['27', 0], kernel_size: 13, sigma: 4 } };
+  (Array.isArray(loras) ? loras : []).slice(0, 4).forEach((l, i) => {
+    const id = 30 + i;
+    const w = Number.isFinite(Number(l?.strength)) ? Math.min(1.5, Math.max(0, Number(l.strength))) : 0.9;
+    graph[id] = { class_type: 'LoraLoader', inputs: { lora_name: l.name, strength_model: w, strength_clip: w, model, clip: clipRef } };
+    model = [String(id), 0];
+    clipRef = [String(id), 1];
+  });
+  graph[2] = { class_type: 'CLIPTextEncode', inputs: { text: positive, clip: clipRef } };
+  graph[3] = { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: clipRef } };
+  let cond = { positive: ['2', 0], negative: ['3', 0] };
+  if (pose) {
+    graph[50] = { class_type: 'DWPreprocessor', inputs: { image: ['10', 0], detect_hand: 'enable', detect_body: 'enable', detect_face: 'disable', resolution: 1024, bbox_detector: 'yolox_l.onnx', pose_estimator: 'dw-ll_ucoco_384_bs5.torchscript.pt', scale_stick_for_xinsr_cn: 'enable' } };
+    graph[51] = { class_type: 'ControlNetLoader', inputs: { control_net_name: CONTROLNET_UNION } };
+    graph[52] = { class_type: 'SetUnionControlNetType', inputs: { control_net: ['51', 0], type: 'openpose' } };
+    graph[53] = { class_type: 'ControlNetApplyAdvanced', inputs: { positive: cond.positive, negative: cond.negative, control_net: ['52', 0], image: ['50', 0], strength: 0.8, start_percent: 0, end_percent: 0.8, vae: ['1', 2] } };
+    cond = { positive: ['53', 0], negative: ['53', 1] };
+  }
+  // a new colour (white tights over blue): a flat fill under the mask shows the drawer which colour to keep
+  let pixels = ['10', 0];
+  if (Number.isInteger(fill)) {
+    graph[61] = { class_type: 'EmptyImage', inputs: { width, height, batch_size: 1, color: fill } };
+    graph[62] = { class_type: 'ImageCompositeMasked', inputs: { destination: ['10', 0], source: ['61', 0], x: 0, y: 0, resize_source: false, mask: ['27', 0] } };
+    pixels = ['62', 0];
+  }
+  graph[60] = { class_type: 'DifferentialDiffusion', inputs: { model } };
+  graph[24] = { class_type: 'InpaintModelConditioning', inputs: { positive: cond.positive, negative: cond.negative, vae: ['1', 2], pixels, mask: ['26', 0], noise_mask: true } };
+  graph[5] = { class_type: 'KSampler', inputs: { seed: s, steps, cfg, sampler_name: sampler, scheduler, denoise: Math.min(1, Math.max(0.3, Number(denoise) || 1.0)), model: ['60', 0], positive: ['24', 0], negative: ['24', 1], latent_image: ['24', 2] } };
+  graph[6] = { class_type: 'VAEDecode', inputs: { samples: ['5', 0], vae: ['1', 2] } };
+  // pasted back by a nearly sharp mask a little wider than the part: no glow over the background, no rim of the old thing
+  graph[28] = { class_type: 'GrowMask', inputs: { mask: m, expand: 3, tapered_corners: true } };
+  graph[29] = { class_type: 'ImpactGaussianBlurMask', inputs: { mask: ['28', 0], kernel_size: 5, sigma: 1.5 } };
+  graph[25] = { class_type: 'ImageCompositeMasked', inputs: { destination: ['10', 0], source: ['6', 0], x: 0, y: 0, resize_source: false, mask: ['29', 0] } };
+  graph[7] = { class_type: 'SaveImage', inputs: { filename_prefix: 'capri_inpaint', images: ['25', 0] } };
+  return { graph, positive, negative: neg, seed: s, steps, cfg };
+}
+
+function profileWorkflow({
+  prompt, positiveExtra = [], negative = '', width = 832, height = 1216, steps = 30, cfg = 6.5, seed,
+  checkpoint = CHECKPOINT, sampler = 'euler_ancestral', scheduler = 'normal', negativeBase = PROFILE_NEGATIVE, faceImage = null, faceWeight = 0.85,
+  poseImage = null, poseMode = 'pose', lookImage = null, faceImages = null, lookImages = null, facePad = 0, loras = [],
+  faceDetail = null, faceSwap = null,
+} = {}) {
+  // several angles of the face or the look (Danyal 2026-11-26): batched, the adapter averages them
+  const faces = (faceImages && faceImages.length ? faceImages : (faceImage ? [faceImage] : [])).slice(0, 10);
+  const looks = (lookImages && lookImages.length ? lookImages : (lookImage ? [lookImage] : [])).slice(0, 10);
+  const s = Number.isFinite(Number(seed)) && Number(seed) >= 0 ? Math.floor(Number(seed)) : Math.floor(Math.random() * 2 ** 48);
+  const positive = [String(prompt || '').trim(), ...positiveExtra].filter(Boolean).join(', ');
+  const neg = [String(negative || '').trim(), negativeBase].filter(Boolean).join(', ');
+  let model = ['1', 0];
+  const graph = {
+    1: { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: checkpoint } },
+    2: { class_type: 'CLIPTextEncode', inputs: { text: positive, clip: ['1', 1] } },
+    3: { class_type: 'CLIPTextEncode', inputs: { text: neg, clip: ['1', 1] } },
+    4: { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: 1 } },
+    6: { class_type: 'VAEDecode', inputs: { samples: ['5', 0], vae: ['1', 2] } },
+    7: { class_type: 'SaveImage', inputs: { filename_prefix: 'capri_profile', images: ['6', 0] } },
+  };
+  // his own LoRAs (a character or a style trained in OneTrainer, lora-trainer.js): chained on the checkpoint,
+  // model and text encoder both, before the adapters
+  let clipRef = ['1', 1];
+  (Array.isArray(loras) ? loras : []).slice(0, 4).forEach((l, i) => {
+    const id = 30 + i;
+    const w = Number.isFinite(Number(l?.strength)) ? Math.min(1.5, Math.max(0, Number(l.strength))) : 0.9;
+    graph[id] = { class_type: 'LoraLoader', inputs: { lora_name: l.name, strength_model: w, strength_clip: w, model, clip: clipRef } };
+    model = [String(id), 0];
+    clipRef = [String(id), 1];
+  });
+  graph[2].inputs.clip = clipRef;
+  graph[3].inputs.clip = clipRef;
+  if (faces.length) {
+    graph[40] = { class_type: 'LoraLoaderModelOnly', inputs: { model, lora_name: FACEID.lora, strength_model: 0.6 } };
+    graph[41] = { class_type: 'IPAdapterModelLoader', inputs: { ipadapter_file: FACEID.ipadapter } };
+    graph[42] = { class_type: 'CLIPVisionLoader', inputs: { clip_name: FACEID.clipVision } };
+    graph[43] = { class_type: 'IPAdapterInsightFaceLoader', inputs: { provider: 'CPU', model_name: 'buffalo_l' } };
+    const faceRef = batchImages(graph, 70, faces, facePad);
+    graph[45] = {
+      class_type: 'IPAdapterFaceID',
+      inputs: {
+        model: ['40', 0], ipadapter: ['41', 0], image: faceRef, weight: faceWeight, weight_faceidv2: 1.0, weight_type: 'linear',
+        combine_embeds: faces.length > 1 ? 'average' : 'concat', start_at: 0, end_at: 1, embeds_scaling: 'V only', clip_vision: ['42', 0], insightface: ['43', 0],
+      },
+    };
+    model = ['45', 0];
+  }
+  const faceModel = model; // the face pass: LoRA (+FaceID), never the look adapter (it paints the costume into the face)
+  // the look of a character (build, clothes, colours) from another picture: IP-Adapter Plus on content, ending
+  // early and lighter when a pose is given, so the picture's own pose doesn't fight the pose reference
+  if (looks.length) {
+    graph[60] = { class_type: 'IPAdapterModelLoader', inputs: { ipadapter_file: LOOK_IPADAPTER } };
+    graph[61] = { class_type: 'CLIPVisionLoader', inputs: { clip_name: FACEID.clipVision } };
+    const lookRef = batchImages(graph, 90, looks);
+    graph[63] = {
+      class_type: 'IPAdapterAdvanced',
+      inputs: {
+        model, ipadapter: ['60', 0], image: lookRef, weight: poseImage ? 0.55 : 0.7, weight_type: 'linear',
+        combine_embeds: looks.length > 1 ? 'average' : 'concat', start_at: 0, end_at: poseImage ? 0.65 : 0.85, embeds_scaling: 'V only', clip_vision: ['61', 0],
+      },
+    };
+    model = ['63', 0];
+  }
+  let cond = { positive: ['2', 0], negative: ['3', 0] };
+  if (poseImage) {
+    const mode = POSE_MODES[poseMode] || POSE_MODES.pose;
+    const res = Math.max(width, height);
+    graph[50] = { class_type: 'LoadImage', inputs: { image: poseImage } };
+    graph[51] = mode.type === 'openpose'
+      ? {
+        class_type: 'DWPreprocessor',
+        inputs: {
+          image: ['50', 0], detect_hand: 'enable', detect_body: 'enable', detect_face: 'enable', resolution: res,
+          bbox_detector: 'yolox_l.onnx', pose_estimator: 'dw-ll_ucoco_384_bs5.torchscript.pt', scale_stick_for_xinsr_cn: 'enable',
+        },
+      }
+      : { class_type: 'ScribblePreprocessor', inputs: { image: ['50', 0], resolution: res } };
+    graph[52] = { class_type: 'ControlNetLoader', inputs: { control_net_name: CONTROLNET_UNION } };
+    graph[53] = { class_type: 'SetUnionControlNetType', inputs: { control_net: ['52', 0], type: mode.type } };
+    graph[54] = {
+      class_type: 'ControlNetApplyAdvanced',
+      inputs: {
+        positive: ['2', 0], negative: ['3', 0], control_net: ['53', 0], image: ['51', 0],
+        strength: mode.strength, start_percent: 0, end_percent: mode.end, vae: ['1', 2],
+      },
+    };
+    cond = { positive: ['54', 0], negative: ['54', 1] };
+  }
+  graph[5] = {
+    class_type: 'KSampler',
+    inputs: { seed: s, steps, cfg, sampler_name: sampler, scheduler, denoise: 1, model, ...cond, latent_image: ['4', 0] },
+  };
+  // the face pass (Danyal 2026-11-26, a person LoRA): on a full-body frame her face is 60–80 px and no LoRA can draw
+  // her features that small. The face is found (YOLO), cut out, redrawn big with the LoRA and pasted back; light
+  // denoise keeps the wig, the pose and the light.
+  if (faceDetail) {
+    const fd = typeof faceDetail === 'object' ? faceDetail : {};
+    const facePrompt = String(fd.prompt || `close-up, face focus, portrait, ${positive}`);
+    graph[80] = { class_type: 'UltralyticsDetectorProvider', inputs: { model_name: FACE_DETECTOR } };
+    graph[81] = { class_type: 'CLIPTextEncode', inputs: { text: facePrompt, clip: clipRef } };
+    graph[82] = {
+      class_type: 'FaceDetailer',
+      inputs: {
+        image: ['6', 0], model: faceModel, clip: clipRef, vae: ['1', 2], guide_size: 1024, guide_size_for: true, max_size: 1024,
+        seed: s, steps: Math.min(steps, 30), cfg, sampler_name: sampler, scheduler, positive: ['81', 0], negative: ['3', 0],
+        denoise: Number.isFinite(Number(fd.denoise)) ? Number(fd.denoise) : 0.45, feather: 8, noise_mask: true, force_inpaint: true,
+        bbox_threshold: 0.5, bbox_dilation: 10, bbox_crop_factor: 2.5, sam_detection_hint: 'center-1', sam_dilation: 0,
+        sam_threshold: 0.93, sam_bbox_expansion: 0, sam_mask_hint_threshold: 0.7, sam_mask_hint_use_negative: 'False',
+        drop_size: 10, bbox_detector: ['80', 0], wildcard: '', cycle: 1,
+      },
+    };
+    graph[7].inputs.images = ['82', 0];
+  }
+  // her real face (Danyal 2026-11-26, ReActor): a face model built from her own photos
+  // (models\reactor\faces\<slug>.safetensors) swapped onto the drawn face, GFPGAN on top — the LoRA and the face
+  // pass draw the head, the wig and the light, the swap brings her features
+  if (faceSwap?.model) {
+    graph[84] = { class_type: 'ReActorLoadFaceModel', inputs: { face_model: faceSwap.model } };
+    graph[85] = {
+      class_type: 'ReActorFaceSwap',
+      inputs: {
+        enabled: true, input_image: graph[7].inputs.images, swap_model: 'inswapper_128.onnx', facedetection: 'retinaface_resnet50',
+        face_restore_model: 'GFPGANv1.4.pth', face_restore_visibility: Number.isFinite(Number(faceSwap.restore)) ? Number(faceSwap.restore) : 0.7,
+        codeformer_weight: 0.5, detect_gender_input: 'no', detect_gender_source: 'no', input_faces_index: '0', source_faces_index: '0',
+        console_log_level: 1, face_model: ['84', 0],
+      },
+    };
+    graph[7].inputs.images = ['85', 0];
+  }
+  return { graph, positive, negative: neg, seed: s, width, height, steps, cfg };
+}
+
+/** The frame (comfy FRAMES) closest to a reference picture's proportions, so the pose isn't stretched. */
+function frameFor(refWidth, refHeight) {
+  const r = Number(refWidth) / Number(refHeight);
+  if (!Number.isFinite(r) || r <= 0) return 'portrait';
+  let best = 'portrait';
+  let diff = Infinity;
+  for (const [name, [w, h]] of Object.entries(FRAMES)) {
+    const d = Math.abs(Math.log((w / h) / r));
+    if (d < diff) { diff = d; best = name; }
+  }
+  return best;
 }
 
 /**
@@ -345,15 +650,18 @@ class Comfy {
   }
 
   /** Up and answering: already running, or started now (a minute or so the first time). */
-  async up() {
+  async up(progress) {
     clearTimeout(this.idleTimer);
     if (await this.alive()) return;
     if (this.starting) return this.starting;
     const where = locate(this.d.appData);
     if (!where) throw new Error('ComfyUI не найден: поставь Comfy Desktop');
+    progress?.({ phase: 'startup', text: 'Запускаю ComfyUI' });
     this.starting = (async () => {
       const args = ['-s', path.join('ComfyUI', 'main.py'), '--listen', '127.0.0.1', '--port', String(PORT), '--disable-auto-launch',
         '--extra-model-paths-config', where.models, '--input-directory', where.input, '--output-directory', where.output];
+      const extra = extraModelPaths(where.models);
+      if (extra) args.push('--extra-model-paths-config', extra);
       this.proc = spawn(where.python, args, { cwd: where.root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
       let tail = '';
       this.proc.stderr.setEncoding('utf8');
@@ -381,9 +689,48 @@ class Comfy {
     this.proc = null;
   }
 
+  /** One picture by profile and settings (profileWorkflow): { png, prompt, negative, seed, width, height, steps, cfg }. */
+  /** Redraw a part of a picture (inpaintWorkflow): { png, prompt, negative, seed, steps, cfg }. */
+  inpaint(request) {
+    const { progress, model, target } = request;
+    return this.enqueue(() => this.session(async () => {
+      const image = await this.upload(request.imageBuffer);
+      const w = inpaintWorkflow({ ...request, image });
+      const png = await this.submit(w.graph, JOB_MS, progress, { model, target });
+      return { png, prompt: w.positive, negative: w.negative, seed: w.seed, steps: w.steps, cfg: w.cfg };
+    }, progress));
+  }
+
+  drawCustom(request) {
+    const { progress, model } = request;
+    return this.enqueue(() => this.session(async () => {
+      // his face photo goes into ComfyUI's input folder for LoadImage, only for this picture
+      const faceBufs = (request.faceBuffers && request.faceBuffers.length ? request.faceBuffers
+        : [request.faceBuffer || (request.faceFile ? fs.readFileSync(request.faceFile) : null)]).filter(Boolean);
+      const faceImages = [];
+      for (const b of faceBufs) faceImages.push(await this.upload(b));
+      // his references from the chat (pose: photo or sketch; look: build and clothes) go the same way
+      const poseImage = request.poseBuffer ? await this.upload(request.poseBuffer) : null;
+      const lookImages = [];
+      for (const b of (request.lookBuffers || (request.lookBuffer ? [request.lookBuffer] : []))) lookImages.push(await this.upload(b));
+      let w = profileWorkflow({ ...request, faceImages, poseImage, lookImages });
+      let png;
+      try {
+        png = await this.submit(w.graph, JOB_MS, progress, { model });
+      } catch (err) {
+        if (!faceImages.length || !/no face detected/i.test(String(err?.message))) throw err;
+        // the face fills the whole photo (a close-up): once more with a margin around it, same seed
+        w = profileWorkflow({ ...request, faceImages, poseImage, lookImages, seed: w.seed, facePad: 384 });
+        progress?.({ phase: 'retry', text: 'Повторяю генерацию с полями вокруг лица' });
+        png = await this.submit(w.graph, JOB_MS, progress, { model });
+      }
+      return { png, prompt: w.positive, negative: w.negative, seed: w.seed, width: w.width, height: w.height, steps: w.steps, cfg: w.cfg };
+    }, progress));
+  }
+
   /** One picture: { png (Buffer), prompt (what was drawn) }. In turn with any other. */
   draw(request) {
-    return this.enqueue(() => this.session(() => this.picture(request)));
+    return this.enqueue(() => this.session(() => this.picture(request), request.progress));
   }
 
   /** A short clip of her: { png (the still it starts from), webm, prompt }. The still is drawn like a picture
@@ -459,7 +806,7 @@ class Comfy {
     return job;
   }
 
-  async picture({ prompt, her = true, style = null }) {
+  async picture({ prompt, her = true, style = null, progress }) {
     if (style) {
       const up = async (file) => this.upload(fs.readFileSync(file));
       const refImages = [];
@@ -467,11 +814,11 @@ class Comfy {
       const objectImages = [];
       for (const f of style.objects || []) objectImages.push(await up(f));
       const { graph, positive } = styledWorkflow({ prompt, recipe: style, refImages, objectImages });
-      return { png: await this.submit(graph), prompt: positive };
+      return { png: await this.submit(graph, JOB_MS, progress), prompt: positive };
     }
     const yours = her ? loadWorkflow(this.d.workflowFile?.()) : null;
     const { graph, positive } = yours ? fillWorkflow(yours, { prompt }) : workflow({ prompt, her });
-    return { png: await this.submit(graph), prompt: positive };
+    return { png: await this.submit(graph, JOB_MS, progress), prompt: positive };
   }
 
   /** A picture into ComfyUI's input folder (for LoadImage): its name there. */
@@ -488,8 +835,67 @@ class Comfy {
   }
 
   /** A graph run to its first saved file (a picture or a video): that file. */
-  async submit(graph, timeout = JOB_MS) {
-    const { prompt_id: id } = await (await this.api('/prompt', { method: 'POST', body: { prompt: graph, client_id: 'capri' } })).json();
+  async submit(graph, timeout = JOB_MS, progress, { model, target } = {}) {
+    const client = progress ? randomUUID() : 'capri';
+    let socket;
+    let id;
+    let nodeId;
+    const pending = [];
+    const withModel = (text) => model ? `${text} · ${model}` : text;
+    const generation = withModel(target ? 'Перерисовываю область' : 'Генерирую изображение');
+    const report = ({ type, data }) => {
+      if (!data || data.prompt_id !== id) return;
+      if (type === 'executing') {
+        nodeId = data.node;
+        const node = graph[nodeId];
+        const kind = node?.class_type;
+        if (kind === 'CheckpointLoaderSimple' && node.inputs.ckpt_name !== SAM3) {
+          progress({ phase: 'checkpoint', text: withModel(`Загружаю чекпоинт ${node.inputs.ckpt_name}`) });
+        } else if (kind === 'SAM3_Detect') {
+          const part = graph[node.inputs.conditioning[0]]?.inputs?.text || target;
+          progress({ phase: 'masking', text: part ? `SAM 3 ищет «${part}» для маски` : 'SAM 3 строит маску' });
+        } else if (kind === 'KSampler') {
+          progress({ phase: 'generation', text: generation });
+        } else if (kind === 'FaceDetailer') {
+          progress({ phase: 'face-detail', text: 'Уточняю детали лица' });
+        } else if (kind === 'ReActorFaceSwap') {
+          progress({ phase: 'face-swap', text: 'Переношу лицо через ReActor' });
+        } else if (kind === 'SaveImage') {
+          progress({ phase: 'saving', text: 'Сохраняю изображение' });
+        }
+      } else if (type === 'progress' && graph[data.node ?? nodeId]?.class_type === 'KSampler') {
+        progress({ phase: 'generation', text: generation, current: data.value, total: data.max });
+      }
+    };
+    try {
+      if (progress) {
+        const url = new URL('/ws', this.base);
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        url.searchParams.set('clientId', client);
+        try {
+          socket = new WebSocket(url);
+          socket.addEventListener('message', ({ data }) => {
+            if (typeof data !== 'string') return; // ComfyUI also sends binary previews
+            let event;
+            try { event = JSON.parse(data); } catch { return; }
+            if (event?.type !== 'executing' && event?.type !== 'progress') return;
+            if (id) report(event);
+            else if (pending.length < 32) pending.push(event);
+          });
+          await once(socket, 'open', { signal: AbortSignal.timeout(1200) });
+        } catch { socket?.close(); } // HTTP history still retrieves the result without a socket
+      }
+      progress?.({ phase: 'queue', text: withModel('Отправляю задание в ComfyUI') });
+      ({ prompt_id: id } = await (await this.api('/prompt', { method: 'POST', body: { prompt: graph, client_id: client } })).json());
+      if (typeof id !== 'string' || !id) throw new Error('ComfyUI не вернул идентификатор задания');
+      for (const event of pending) report(event);
+      return await this.waitForOutput(id, timeout);
+    } finally {
+      socket?.close();
+    }
+  }
+
+  async waitForOutput(id, timeout) {
     const until = Date.now() + timeout;
     while (Date.now() < until) {
       await wait(1500);
@@ -509,17 +915,18 @@ class Comfy {
 
   // the GPU for the job, from ComfyUI: Comfy Desktop's while it's open (you trying your workflow: the same
   // models and nodes, a second one wouldn't fit in 8 GB beside it), else her own, started now
-  async session(work) {
+  async session(work, progress) {
+    if (this.d.beforeJob) progress?.({ phase: 'gpu', text: 'Освобождаю видеопамять от моделей Ollama' });
     await this.d.beforeJob?.();
     const desktop = `http://127.0.0.1:${desktopPort(this.d.appData)}`;
     const own = this.base;
     if (!this.proc && await this.aliveAt(desktop)) this.base = desktop;
-    else await this.up();
+    else await this.up(progress);
     try {
       return await work();
     } finally {
-      // the GPU back at once; the process goes after a few idle minutes (the next picture starts faster)
-      this.api('/free', { method: 'POST', body: { unload_models: true, free_memory: true } }).catch(() => {});
+      // Wait for ComfyUI to finish unloading models / freeing CUDA memory before Ollama reloads a chat brain.
+      await this.api('/free', { method: 'POST', body: { unload_models: true, free_memory: true }, timeout: 5000 }).catch(() => {});
       const borrowed = this.base !== own;
       this.base = own;
       if (!borrowed) {
@@ -531,5 +938,5 @@ class Comfy {
 }
 
 module.exports = {
-  Comfy, locate, workflow, styledWorkflow, checkWorkflow, fillWorkflow, loadWorkflow, videoGraph, missingVideoModels, has14BVideoModels, VIDEO_MODELS, VIDEO_MODELS_14B, PLACEHOLDER, PORT, HER,
+  Comfy, locate, desktopPort, extraModelPaths, faceModelFor, FACE_DETECTOR, workflow, profileWorkflow, inpaintWorkflow, SAM3, frameFor, DRAWERS, FRAMES, FACEID, CONTROLNET_UNION, POSE_MODES, styledWorkflow, checkWorkflow, fillWorkflow, loadWorkflow, videoGraph, missingVideoModels, has14BVideoModels, VIDEO_MODELS, VIDEO_MODELS_14B, PLACEHOLDER, PORT, HER,
 };

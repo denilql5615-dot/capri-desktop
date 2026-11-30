@@ -36,7 +36,7 @@ test('phone vision releases the fast model and restores it after the vision mode
   } });
   assert.equal(await brains.see([{ role: 'user', content: 'colors', images: ['red', 'blue'] }]), 'red, blue');
   assert.equal(brains.visionRunning, false);
-  assert.deepEqual(calls, [['unload', FAST], ['chat', VISION, 2, 2048], ['unload', VISION], ['warm', FAST, -1]]);
+  assert.deepEqual(calls, [['unload', FAST], ['chat', VISION, 2, 4096], ['unload', VISION], ['warm', FAST, -1]]);
 });
 
 test('Qwen stays loaded across replies and unloads on a model switch', async () => {

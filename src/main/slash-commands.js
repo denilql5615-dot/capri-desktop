@@ -1503,7 +1503,11 @@ class SlashCommandEngine {
         const b = stats.breakdown || {};
         const reply = [
           `Контекст (${stats.model || 'auto'}): ${stats.usedTokens} / ${stats.maxTokens} токенов (${stats.percent}%, свободно ${stats.freeTokens}).`,
-          `Разбивка: сообщения ${b.messages || 0} · системный ${b.systemPrompt || 0} · навыки ${b.skills || 0} · память ${b.memory || 0} · инструменты ${b.tools || 0}.`,
+          stats.split === 'cloud' && !b.systemPrompt
+            ? `Разбивки нет: агент сообщил только размер окна (${stats.source === 'actual' ? 'факт' : 'оценка'}).`
+            : stats.split === 'cloud'
+            ? `Разбивка (${stats.source === 'actual' ? 'факт' : 'оценка'}): старт ответа ${b.systemPrompt || 0} · работа агента ${b.messages || 0}.`
+            : `Разбивка: сообщения ${b.messages || 0} · системный ${b.systemPrompt || 0} · навыки ${b.skills || 0} · память ${b.memory || 0} · инструменты ${b.tools || 0}.`,
         ].join('\n');
         return { handled: true, instant: true, context: stats, reply };
       }
