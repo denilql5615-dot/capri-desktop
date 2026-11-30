@@ -766,7 +766,21 @@ const EXTRACT_SCHEMA = {
   required: ['facts'],
 };
 
-function extractMessages(conversation, known, today = new Date().toISOString().slice(0, 10)) {
+// what each closed branch keeps (decision 2026-11-30): its facts are exactly what the common memory must not hold
+const BRANCH_EXTRACT = Object.freeze({
+  nsfw: [
+    'This is the user\'s private 18+ chat; its notes are encrypted and never leave it. Intimate details are expected here and are exactly what to keep.',
+    'Keep: what turns the user on (fetishes, clothing, materials, colours, aesthetics), liked and disliked scenes and roles, characters and names from their stories, events worth continuing, boundaries they set.',
+    'A preference said in passing ("обожаю X", "Y заходит больше, чем Z") is a fact to keep, as is a correction of an older one.',
+  ].join('\n'),
+  private: [
+    'This is the user\'s private research chat; its notes are encrypted and never leave it.',
+    'Keep: opsec rules, honeypots and traps to avoid, sites and tools they trust or distrust and why, findings of their research and analysis, briefing conclusions, preferences in how to work.',
+  ].join('\n'),
+});
+
+function extractMessages(conversation, known, today = new Date().toISOString().slice(0, 10), { branch = '' } = {}) {
+  const branchRule = BRANCH_EXTRACT[branch] || '';
   const said = conversation.filter((m) => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string')
     .map((m) => `${m.role === 'user' ? 'USER' : 'CAPRI'}: ${m.content.slice(0, 800)}`).join('\n');
   return [
@@ -779,7 +793,7 @@ function extractMessages(conversation, known, today = new Date().toISOString().s
         'title: 2-5 words in Russian naming the fact itself, not its kind (reuse an existing title exactly to update that note). type: one of "о тебе", "проект", "договорённость", "вкус". text: 1-2 short sentences in Russian addressed to the user as "ты" (never "пользователь").',
         'Example: {"facts": [{"title": "Кот Барсик", "type": "о тебе", "text": "У тебя кот Барсик, рыжий, ему три года."}, {"title": "Любит синтвейв", "type": "вкус", "text": "Тебе нравится синтвейв, особенно под работу."}]}',
         `Today is ${today}: write dates as dates ("4 ноября 2026"), never "завтра" or "на следующей неделе", which mean nothing a week later.`,
-        'Nothing concrete worth keeping: {"facts": []}. That is the usual answer.',
+        branchRule ? `${branchRule}\nNothing of that kind in this exchange: {"facts": []}.` : 'Nothing concrete worth keeping: {"facts": []}. That is the usual answer.',
       ].join('\n'),
     },
     { role: 'user', content: `Notes she already has: ${known.length ? known.join('; ') : 'none'}\n\nConversation:\n${said}` },

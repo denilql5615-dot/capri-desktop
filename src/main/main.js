@@ -3720,9 +3720,10 @@ async function applyPhone() {
         if (!model || brains.visionRunning) return;
         const privateDir = cfg.privateVaultDir;
         const conv = [{ role: 'user', content: said }, { role: 'assistant', content: answer }];
-        void ollama.jsonChat({ model, messages: notes.extractMessages(conv, []), schema: notes.EXTRACT_SCHEMA })
+        void ollama.jsonChat({ model, messages: notes.extractMessages(conv, [], undefined, { branch }), schema: notes.EXTRACT_SCHEMA })
           .then((raw) => {
             const facts = notes.parseFacts(raw);
+            if (DEV) console.log(`[memory] ${branch} branch: ${facts.length} fact(s) from this turn`);
             if (!facts.length) return;
             const key = privateVaultKey(privateDir);
             const today = new Date().toISOString().slice(0, 10);
@@ -3735,7 +3736,7 @@ async function applyPhone() {
               if (branch === 'private') proposeMemoryExport({ branch, file: saved, title: f.title, text: f.text });
             }
           })
-          .catch(() => {});
+          .catch((err) => { if (DEV) console.log(`[memory] ${branch} branch extract failed: ${err?.message || err}`); });
       },
       memoryProposals: () => getMemoryExport().list(),
       memoryDecide: (args) => getMemoryExport().decide(args),
