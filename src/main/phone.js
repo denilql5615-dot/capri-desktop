@@ -1107,6 +1107,13 @@ class PhoneBridge {
         const ephemeral = epRaw === 'true' || epRaw === '1';
         return this.send(res, 200, this.skillsEngine().listSkills({ mode, ephemeral }));
       }
+      if (req.method === 'POST' && url.pathname === '/brain/verdict') {
+        const body = await this.readJson(req);
+        const v = body.v === 1 || body.v === -1 ? body.v : 0;
+        if (!v || typeof body.id !== 'string') return this.send(res, 400, { ok: false, error: 'Нужны id и v (1 или -1).' });
+        const accepted = typeof this.d.brainVerdict === 'function' ? this.d.brainVerdict(v, body.id) === true : false;
+        return this.send(res, 200, { ok: true, accepted });
+      }
       if (req.method === 'POST' && url.pathname === '/skills/toggle') {
         const body = await this.readJson(req);
         const result = this.skillsEngine().toggleSkill({
@@ -2424,7 +2431,7 @@ class PhoneBridge {
     const abort = new AbortController();
     // one brain turn per message, however many tool rounds it takes (main.js opens it, this closes it)
     const brainTurn = flags.btw === true ? null : {};
-    const endBrainTurn = (outcome) => { try { this.d.brainTurnEnd?.(brainTurn, outcome); } catch {} };
+    const endBrainTurn = (outcome) => { try { return this.d.brainTurnEnd?.(brainTurn, outcome) || null; } catch { return null; } };
     try {
       const opts = {
         ...(brainTurn && { brainTurn }),
@@ -2501,7 +2508,7 @@ class PhoneBridge {
         endBrainTurn({ ok: false });
         return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
       }
-      endBrainTurn({ ok: true });
+      const verdictId = endBrainTurn({ ok: true });
       const finalReplyText = reply || 'Готово.';
       if (!isolated && flags.btw !== true && flags.history === undefined) {
         this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: finalReplyText });
@@ -2523,6 +2530,7 @@ class PhoneBridge {
         ...(usedConnectors.length && { connectors: usedConnectors }),
         ...(pluginCtx.warnings?.length && { warnings: pluginCtx.warnings }),
         ...(flags.btw === true && { btw: true }),
+        ...(verdictId && { verdictId }),
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
@@ -2551,7 +2559,7 @@ class PhoneBridge {
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
     const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply, brain, image, artifacts, links, context, connectors, warnings } = media ? await this.media(text, media, flags)
+    const { reply, brain, image, artifacts, links, context, connectors, warnings, verdictId } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply(flags, signal);
     if (signal?.aborted) return CHAT_ABORTED;
@@ -2573,6 +2581,7 @@ class PhoneBridge {
       ...(context && { context }),
       ...(connectors?.length && { connectors }),
       ...(warnings?.length && { warnings }),
+      ...(verdictId && { verdictId }),
     };
     if (voice && brain !== 'error') {
       const data = await this.d.speak(reply).catch(() => null);

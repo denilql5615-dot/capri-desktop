@@ -1165,3 +1165,28 @@ test('brain turn: one per phone message across tool rounds, closed once (ok / er
     bridge.stop();
   }
 });
+
+test('brain verdict: the reply carries verdictId of the held turn and POST /brain/verdict passes it on', async () => {
+  const calls = [];
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async () => ({ text: 'ответ', brain: 'e4b' }),
+    brainTurnEnd: () => 'turn-42',
+    brainVerdict: (v, id) => { calls.push([v, id]); return id === 'turn-42'; },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${port}`;
+  const headers = { 'x-capri-token': 'k' };
+  const post = (p, body) => fetch(`${url}${p}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  try {
+    const reply = await (await post('/chat', { text: 'привет', model: 'e4b' })).json();
+    assert.strictEqual(reply.verdictId, 'turn-42');
+    assert.deepStrictEqual(await (await post('/brain/verdict', { id: 'turn-42', v: 1 })).json(), { ok: true, accepted: true });
+    assert.deepStrictEqual(await (await post('/brain/verdict', { id: 'old', v: -1 })).json(), { ok: true, accepted: false });
+    assert.strictEqual((await post('/brain/verdict', { id: 'turn-42', v: 5 })).status, 400);
+    assert.deepStrictEqual(calls, [[1, 'turn-42'], [-1, 'old']]);
+  } finally {
+    bridge.stop();
+  }
+});

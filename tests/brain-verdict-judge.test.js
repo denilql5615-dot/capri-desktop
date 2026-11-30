@@ -518,3 +518,14 @@ test('active judge: a dropped deferred item cancels its held turn instead of lea
   assert.equal(calls, 0);
   assert.equal(hook.stats().published, 0);
 });
+
+test('button verdict with turnId counts only for that held turn', async () => {
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9300) });
+  hook.hold(hook.start({ worker: null }), { turnId: 'a' });
+  assert.strictEqual(hook.pendingTurnId(), 'a');
+  assert.strictEqual(hook.verdict(1, { turnId: 'b' }), false);
+  assert.strictEqual(hook.verdict(1, { turnId: 'a' }), true);
+  assert.strictEqual(hook.pendingTurnId(), null);
+  await hook.close();
+  assert.strictEqual(hook.stats().published, 1);
+});

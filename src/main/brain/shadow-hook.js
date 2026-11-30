@@ -474,10 +474,12 @@ function createShadowHook({
     } catch {}
   }
 
-  function verdict(v) {
+  // a 👍/👎 press; with turnId it counts only for that held turn (a late phone tap never hits a newer one)
+  function verdict(v, { turnId } = {}) {
     try {
       if (v !== 1 && v !== -1) return false;
       if (disabled || closed || !pending) return false;
+      if (turnId !== undefined && pending.meta?.turnId !== turnId) return false;
       if (inTorQuarantine()) {
         dropPending({ outcome: 'tor' });
         return false;
@@ -753,6 +755,7 @@ function createShadowHook({
     dropPending,
     torTouched,
     isTorBlocked: inTorQuarantine,
+    pendingTurnId: () => (pending ? pending.meta?.turnId || null : null),
     peekChannels,
     withTurn,
     stats: () => ({

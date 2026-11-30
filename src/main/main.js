@@ -3450,8 +3450,11 @@ async function applyPhone() {
         if (!turn) return;
         bt.turn = null;
         const glue = getBrainChatGlue();
+        let held = null;
         if (outcome.ok) {
           glue.afterSuccess(turn, { ...bt.meta, model: bt.usedMain ? '26b' : 'e4b' });
+          const id = brainShadowHook?.pendingTurnId?.();
+          if (id && id === bt.meta?.turnId) held = id;
           const inf = bt.influence;
           if (inf && (inf.escalated || inf.hint)) {
             try {
@@ -3468,6 +3471,13 @@ async function applyPhone() {
           try { turn.cancel(); } catch {}
         }
         glue.afterTurn(config.load());
+        return held;
+      },
+      // 👍/👎 from the phone for the turn it was shown under (POST /brain/verdict)
+      brainVerdict: (v, turnId) => {
+        if (v !== 1 && v !== -1) return false;
+        if (!brainShadowHook || config.load().brainShadow !== true || typeof turnId !== 'string' || !turnId) return false;
+        try { return brainShadowHook.verdict(v, { turnId }) === true; } catch { return false; }
       },
       saveObsidianResearch: async ({ query, markdown }) => {
         const dir = notesDir();
