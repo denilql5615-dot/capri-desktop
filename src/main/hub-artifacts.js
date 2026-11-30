@@ -8,7 +8,8 @@ const { execFile } = require('node:child_process');
 
 const CODE_EXTS = ['.py', '.js', '.ts', '.kt', '.ps1', '.json', '.html', '.css', '.yml', '.yaml', '.xml', '.sh', '.sql', '.log'];
 const ALLOWED = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.mp4', '.webm', '.mov',
-  '.pdf', '.docx', '.xlsx', '.pptx', '.txt', '.md', '.csv', '.wav', '.mp3', ...CODE_EXTS]);
+  '.pdf', '.docx', '.xlsx', '.pptx', '.txt', '.md', '.csv', '.wav', '.mp3',
+  '.mkv', '.3gp', '.avi', '.m4a', '.aac', '.ogg', '.opus', '.flac', '.amr', ...CODE_EXTS]);
 const TEXT_EXTS = new Set(['.txt', '.md', '.csv', ...CODE_EXTS]);
 const MARKITDOWN_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx']);
 const validRun = (run) => typeof run === 'string' && /^[0-9a-f-]{36}$/i.test(run);
@@ -55,6 +56,11 @@ async function listArtifacts(root, run) {
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_UPLOAD_FILES = 10;
+// video and audio from the phone: 20 MB each (as the phone allows), 60 MB per message in all
+const MEDIA_UPLOAD_RE = /\.(mp4|mov|mkv|webm|3gp|avi|mp3|m4a|aac|ogg|opus|wav|flac|amr)$/i;
+const MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 60 * 1024 * 1024;
+const uploadLimit = (name) => (MEDIA_UPLOAD_RE.test(String(name || '')) ? MAX_MEDIA_UPLOAD_BYTES : MAX_UPLOAD_BYTES);
 
 async function saveUploads(root, sessionId, files) {
   const folderName = safeUploadFolder(sessionId);
@@ -62,17 +68,20 @@ async function saveUploads(root, sessionId, files) {
     throw new Error('Недопустимое вложение.');
   }
   const decoded = [];
+  let total = 0;
   for (const file of files) {
     if (!validName(file?.name) || /[<>|"\x00-\x1f?*]/.test(file.name) ||
         /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(file.name) ||
-        typeof file.data !== 'string' || file.data.length > Math.ceil(MAX_UPLOAD_BYTES / 3) * 4) {
+        typeof file.data !== 'string' || file.data.length > Math.ceil(uploadLimit(file.name) / 3) * 4) {
       throw new Error('Недопустимое вложение.');
     }
     const cleanB64 = file.data.replace(/[\r\n]+/g, '');
     const bytes = Buffer.from(cleanB64, 'base64');
-    if (!bytes.length || bytes.length > MAX_UPLOAD_BYTES || bytes.toString('base64') !== cleanB64) {
+    if (!bytes.length || bytes.length > uploadLimit(file.name) || bytes.toString('base64') !== cleanB64) {
       throw new Error('Недопустимое вложение.');
     }
+    total += bytes.length;
+    if (total > MAX_UPLOAD_TOTAL_BYTES) throw new Error('Вложения больше 60 МБ на сообщение.');
     decoded.push({ name: file.name, bytes });
   }
   await fs.mkdir(root, { recursive: true });
@@ -147,4 +156,4 @@ async function extractDocumentText(filePath, { maxChars = 12000, markitdownBin =
   return { text: stdout.slice(0, maxChars), extractedFile };
 }
 
-module.exports = { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText, findMarkItDown, MAX_UPLOAD_BYTES };
+module.exports = { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText, findMarkItDown, MAX_UPLOAD_BYTES, MAX_UPLOAD_TOTAL_BYTES, MEDIA_UPLOAD_RE };

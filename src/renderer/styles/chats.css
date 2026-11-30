@@ -180,6 +180,24 @@ body {
   background: var(--ink-2);
 }
 
+/* archive / bin buttons on a chat: shown on hover or focus */
+.chats__acts {
+  display: none;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.chats__item:hover .chats__acts,
+.chats__item:focus-within .chats__acts,
+.chats__item.is-binned .chats__acts {
+  display: flex;
+}
+
+.chats__acts .panel__action {
+  padding: 2px 8px;
+  font-size: var(--text-meta);
+}
+
 .chats__item.is-current {
   background: var(--ink-2);
   box-shadow: inset 2px 0 0 var(--accent);

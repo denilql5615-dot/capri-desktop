@@ -51,7 +51,7 @@ const DEFAULTS = {
   persona: '',       // how you want her, in your words (her chat)
   myLines: [],       // lines of yours she says now and then, with hers
   memories: [],      // things you asked her to remember (her chat)
-  claudeMode: 'default', // Claude Code's permission mode in her chat: 'default' only reads, 'acceptEdits' edits without asking
+  claudeMode: 'bypassPermissions', // Claude Code's permission mode in her chat: 'bypassPermissions' runs anything, 'acceptEdits' edits without asking, 'default' only reads
   claude: true,      // she watches Claude Code (off: she just keeps you company, no word of it)
   agyTurbo: true,    // Turbo mode: ignore hook permission_prompt alerts, react only to thinking/work and final Stop answer
   rest: 'corner',    // where she rests when nothing's going on: 'corner', or 'taskbar' (sitting on it)

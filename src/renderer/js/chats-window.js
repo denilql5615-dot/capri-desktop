@@ -88,6 +88,9 @@ let toolBusy = false;
 let toolStopping = false;
 let showNsfw = false;
 let sourceFilter = 'local'; // 'local' | 'gemini' | 'gemini-web' | 'claude' | 'codex'
+let chatView = 'active';    // 'active' | 'archived' | 'service' (subagent and review runs) | 'trash'
+let trashItems = [];
+const viewButtons = document.querySelectorAll('[data-chat-view]');
 let cloudSessions = [];
 let currentCloudId = null;
 let cloudMessages = [];
@@ -227,6 +230,91 @@ function sourceBadge(item) {
   return 'Hub';
 }
 
+const inView = (item) => chatView === 'archived' ? Boolean(item.archived)
+  : chatView === 'service' ? !item.archived && item.origin === 'agent'
+  : !item.archived && item.origin !== 'agent';
+
+// the lists come back through chats:changed (main.js setChatState)
+async function changeState(id, kind, state) {
+  try {
+    await host.chatsSetState({ id, kind, state });
+    if (state === 'deleted' && id === currentCloudId) {
+      currentCloudId = null;
+      cloudMessages = [];
+      renderLog();
+    }
+  } catch (err) {
+    hintEl.textContent = String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  }
+}
+
+// sure: for what can't be undone, the first click only asks
+function actButton(label, onClick, danger = false, sure = false) {
+  const b = el('button', `panel__action${danger ? ' is-danger' : ''}`, label);
+  b.type = 'button';
+  let asked = false;
+  b.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (sure && !asked) {
+      asked = true;
+      b.textContent = `${label}?`;
+      return;
+    }
+    onClick();
+  });
+  return b;
+}
+
+// archive / bin row under a chat in the list
+function chatActs(id, kind, archived) {
+  const acts = el('div', 'chats__acts');
+  acts.append(
+    actButton(archived ? 'Из архива' : 'В архив', () => changeState(id, kind, archived ? 'active' : 'archived')),
+    actButton('В корзину', () => changeState(id, kind, 'deleted'), true),
+  );
+  return acts;
+}
+
+async function loadTrash() {
+  if (typeof host?.chatsTrash !== 'function') return;
+  trashItems = await host.chatsTrash().catch(() => trashItems);
+  if (chatView === 'trash') renderList();
+}
+
+// the bin: 30 days, then gone; restore or forget each, or all of this source at once
+function renderTrash(q) {
+  const pool = trashItems.filter((x) => (sourceFilter === 'local' ? x.kind === 'local' : x.agent === sourceFilter));
+  const shown = pool.filter((x) => !q || String(x.title || '').toLowerCase().includes(q));
+  const rows = shown.map((x) => {
+    const item = el('li', 'chats__item is-binned');
+    const when = el('div', 'chats__when');
+    const left = Math.max(0, Math.ceil((x.purgeAt - Date.now()) / 86400000));
+    when.append(el('span', '', `удалён ${day(x.deletedAt)}`), el('span', 'chats__n', `ещё ${left} дн.`));
+    const title = el('div', 'chats__title');
+    title.append(marked(x.title || 'Без названия', q));
+    const acts = el('div', 'chats__acts');
+    acts.append(
+      actButton('Восстановить', () => changeState(x.id, x.kind, 'restore')),
+      actButton('Удалить навсегда', () => changeState(x.id, x.kind, 'purge'), true, true),
+    );
+    item.append(when, title, acts);
+    return item;
+  });
+  if (shown.length > 1) {
+    const all = el('li', 'chats__item is-binned');
+    const acts = el('div', 'chats__acts');
+    acts.append(actButton(`Очистить корзину (${shown.length})`, async () => {
+      for (const x of shown) await host.chatsSetState({ id: x.id, kind: x.kind, state: 'purge' }).catch(() => {});
+    }, true, true));
+    all.append(acts);
+    rows.push(all);
+  }
+  listEl.replaceChildren(...rows);
+  emptyEl.hidden = shown.length > 0;
+  emptyEl.textContent = pool.length ? t.none : 'Корзина пуста.';
+  $('.hud__count').textContent = pool.length ? String(pool.length) : '';
+}
+
 function renderList() {
   const q = query();
   for (const b of sourceButtons) {
@@ -234,8 +322,14 @@ function renderList() {
     b.classList.toggle('is-primary', active);
     b.setAttribute('aria-pressed', String(active));
   }
+  for (const b of viewButtons) {
+    const active = b.dataset.chatView === chatView;
+    b.classList.toggle('is-primary', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
+  if (chatView === 'trash') return renderTrash(q);
   if (sourceFilter !== 'local') {
-    const pool = cloudSessions.filter((s) => s.agent === sourceFilter);
+    const pool = cloudSessions.filter((s) => s.agent === sourceFilter && inView(s));
     const shown = pool.filter((s) => !q
       || String(s.title || '').toLowerCase().includes(q)
       || String(s.model || '').toLowerCase().includes(q)
@@ -247,13 +341,13 @@ function renderList() {
       when.append(el('span', '', `${s.updated ? day(s.updated) : ''} · ${sourceBadge(s)}`), el('span', 'chats__n', countText));
       const title = el('div', 'chats__title');
       title.append(marked(s.title || 'Новый разговор', q));
-      item.append(when, title);
+      item.append(when, title, chatActs(s.id, 'session', s.archived));
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
       item.setAttribute('aria-pressed', String(s.id === currentCloudId));
       item.addEventListener('click', () => openCloudChat(s.id));
       item.addEventListener('keydown', (event) => {
-        if (!['Enter', ' '].includes(event.key)) return;
+        if (event.target !== item || !['Enter', ' '].includes(event.key)) return;
         event.preventDefault();
         openCloudChat(s.id);
       });
@@ -264,7 +358,7 @@ function renderList() {
     $('.hud__count').textContent = pool.length ? String(pool.length) : '';
     return;
   }
-  const visibleLocal = chats.filter((chat) => showNsfw || chat.mode !== 'nsfw');
+  const visibleLocal = chats.filter((chat) => (showNsfw || chat.mode !== 'nsfw') && inView(chat));
   const shown = visibleLocal.filter((chat) => matches(chat, q));
   listEl.replaceChildren(...shown.map((chat) => {
     const item = el('li', `chats__item${chat.id === current ? ' is-current' : ''}${chat.id === live ? ' is-live' : ''}`);
@@ -272,13 +366,13 @@ function renderList() {
     when.append(el('span', '', `${day(chat.started)} · ${time(chat.started)}`), el('span', 'chats__n', t.messages(chat.count)));
     const title = el('div', 'chats__title');
     title.append(marked(chat.title, q));
-    item.append(when, title);
+    item.append(when, title, chatActs(chat.id, 'local', chat.archived));
     item.tabIndex = 0;
     item.setAttribute('role', 'button');
     item.setAttribute('aria-pressed', String(chat.id === current));
     item.addEventListener('click', () => show(chat.id));
     item.addEventListener('keydown', (event) => {
-      if (!['Enter', ' '].includes(event.key)) return;
+      if (event.target !== item || !['Enter', ' '].includes(event.key)) return;
       event.preventDefault();
       show(chat.id);
     });
@@ -1284,7 +1378,23 @@ search.addEventListener('input', () => {
   renderLog();
 });
 
-host.onChatsChanged(() => load());
+// one reload for a burst of changes (emptying the bin sends one per chat)
+let changedTimer = null;
+host.onChatsChanged(() => {
+  clearTimeout(changedTimer);
+  changedTimer = setTimeout(() => {
+    load();
+    loadCloudSessions();
+    loadTrash();
+  }, 150);
+});
+for (const btn of viewButtons) {
+  btn.addEventListener('click', () => {
+    chatView = btn.dataset.chatView || 'active';
+    renderList();
+    if (chatView === 'trash') loadTrash();
+  });
+}
 host.onChatsDelta((piece) => {
   streamed += piece;
   if (current === live || current === null) renderLog({ keepScroll: true });

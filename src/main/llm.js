@@ -32,8 +32,9 @@ const PROVIDERS = {
   claude: { label: 'Claude Code (sends to the terminal agent)', kind: 'claude' },
 };
 
-// no bypassPermissions: a chat bubble on the desktop shouldn't run anything without asking
-const CLAUDE_MODES = ['default', 'acceptEdits'];
+// the user chose full rights (2026-11-30): bypassPermissions is the default, the tray can still step down
+const CLAUDE_MODES = ['bypassPermissions', 'acceptEdits', 'default'];
+const EXTRA_DIR = 'D:\\Capri'; // the sources, next to her folder; only added when it exists
 
 function endpoint(id, cfg) {
   const p = PROVIDERS[id];
@@ -157,7 +158,8 @@ function claudeChat(cfg, text, persona, onDelta, signal) {
   fs.writeFileSync(personaFile, persona);
   const { cmd, shell } = claudeCommand();
   const args = ['-p', '--output-format', 'stream-json', '--verbose',
-    '--permission-mode', CLAUDE_MODES.includes(cfg.claudeMode) ? cfg.claudeMode : 'default',
+    '--permission-mode', CLAUDE_MODES.includes(cfg.claudeMode) ? cfg.claudeMode : 'bypassPermissions',
+    ...(fs.existsSync(EXTRA_DIR) ? ['--add-dir', quote(EXTRA_DIR, shell)] : []),
     '--append-system-prompt-file', quote(personaFile, shell)];
   if (!claudeSession) claudeSession = randomUUID();
   args.push(claudeStarted ? '--resume' : '--session-id', claudeSession);

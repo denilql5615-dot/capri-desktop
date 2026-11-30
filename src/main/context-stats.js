@@ -229,6 +229,8 @@ function buildContextStats({
   messages = [],
   actualPromptTokens = null,
   actualEvalTokens = null,
+  actualBaseTokens = null,
+  actualEstimated = false,
   ctxFor = ollama.ctxFor,
 } = {}) {
   const resolvedMax = toPosInt(maxTokens) || resolveContextLimit(model, provider, { ctxFor });
@@ -249,7 +251,16 @@ function buildContextStats({
   let usedTokens;
   let source;
   let parts;
-  if (hasActual) {
+  // An agent CLI's window holds its own system prompt, tools and skills that Capri never sees, so her
+  // texts can't split it: only what the agent reports. Start = its first call of this answer, work = the rest.
+  // (an API chat is all Capri's own text, so that one still splits by her texts)
+  const cloud = hasActual && (actualBaseTokens != null || actualEstimated === true);
+  if (cloud) {
+    usedTokens = (promptActual || 0) + (evalActual || 0);
+    source = actualEstimated ? 'estimated' : 'actual';
+    const base = Math.min(toNonNegInt(actualBaseTokens) || 0, usedTokens);
+    parts = { messages: usedTokens - base, systemPrompt: base, skills: 0, memory: 0, tools: 0 };
+  } else if (hasActual) {
     usedTokens = (promptActual || 0) + (evalActual || 0);
     source = 'actual';
     parts = scaleBreakdown(rawCounts, usedTokens);
@@ -270,6 +281,7 @@ function buildContextStats({
     freeTokens,
     percent,
     source,
+    ...(cloud && { split: 'cloud' }),
     breakdown: {
       messages: parts.messages,
       systemPrompt: parts.systemPrompt,

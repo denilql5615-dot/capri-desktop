@@ -28,6 +28,7 @@ const policy = require('./policy');
 const desktop = require('./desktop');
 const agent = require('./agent');
 const chatLog = require('./chats');
+const chatTrash = require('./chat-trash');
 const { AgentSessions, MODELS: SESSION_MODELS, CATALOG: SESSION_CATALOG, isAllowedModel } = require('./agent-sessions');
 const { CloudHistoryIndex, PROVIDER_TITLES, formatSessionExport, normalizeExternalModel } = require('./cloud-history');
 const { isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
@@ -50,7 +51,7 @@ const { readClaudeUsage, mergeClaudeWindows } = require('./quota-claude');
 const claudeAuth = require('./claude-auth');
 const claudeWeb = require('./claude-web');
 const { duringActivity, publishContextActivity } = require('./activity-phase');
-const { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText } = require('./hub-artifacts');
+const { artifactPath, listArtifacts, saveUpload, saveUploads, extractDocumentText, MEDIA_UPLOAD_RE } = require('./hub-artifacts');
 const notes = require('./notes');
 const privateVaultCrypto = require('./private-vault-crypto');
 const { registerMemoryPromotionIpc } = require('./memory-promotion');
@@ -431,8 +432,87 @@ function ensureCloudHistory() {
   cloudHistory ??= new CloudHistoryIndex();
   return cloudHistory;
 }
+const chatTrashFile = () => path.join(app.getPath('userData'), 'chat-trash.json');
+function chatsChanged() {
+  chatsWin?.webContents.send('chats:changed');
+}
+// the bin, with what is past 30 days already gone (and saved so)
+function readChatTrash() {
+  const trash = chatTrash.read(chatTrashFile());
+  if (chatTrash.purge(trash)) chatTrash.write(chatTrashFile(), trash);
+  return trash;
+}
+// One door for archive / bin / restore / forget, from her window, slash commands and the phone.
+// kind: 'local' (chats.json) or a session id (hub, or ext:… genesis-src); state: active | archived | deleted | restore | purge
+function setChatState({ id, state, kind = '' } = {}) {
+  const sid = String(id || '');
+  if (!sid) throw new Error('Нет id чата.');
+  if (!['active', 'archived', 'deleted', 'restore', 'purge'].includes(state)) throw new Error('Неизвестное состояние чата.');
+  const trash = readChatTrash();
+  if (state === 'restore' || state === 'purge') {
+    const entry = chatTrash.take(trash, sid);
+    if (!entry) throw new Error('В корзине такого чата нет.');
+    if (state === 'purge') chatTrash.forget(trash, entry);
+    // back in the usual list, not in the archive it may have come from
+    const item = { ...entry.item };
+    delete item.archived;
+    if (state === 'restore' && entry.kind === 'local') {
+      const store = chatLog.read(chatsFile());
+      if (store.chats.some((c) => c.id === sid)) throw new Error('Такой чат уже есть в списке.');
+      chatLog.write(chatsFile(), chatLog.restore(store, item));
+    } else if (state === 'restore' && entry.kind === 'session') {
+      if (!ensureAgentSessions().restore(item)) throw new Error('Такая сессия уже есть в списке.');
+    } else if (state === 'restore' && entry.kind === 'external' && ensureAgentSessions().sessions.some((s) => s.id === sid)) {
+      ensureAgentSessions().setArchived(sid, false);
+    }
+    chatTrash.write(chatTrashFile(), trash);
+    chatsChanged();
+    return { ok: true, id: sid, state: state === 'restore' ? 'active' : 'purged' };
+  }
+  const store = chatLog.read(chatsFile());
+  const localChat = kind === 'session' || sid.startsWith('ext:') ? null : store.chats.find((c) => c.id === sid);
+  if (kind === 'local' && !localChat) throw new Error('Чат не найден.');
+  if (localChat) {
+    if (state === 'deleted') {
+      chatTrash.write(chatTrashFile(), chatTrash.add(trash, { id: sid, kind: 'local', item: localChat }));
+      chatLog.write(chatsFile(), chatLog.remove(store, sid));
+    } else {
+      chatLog.setArchived(store, sid, state === 'archived');
+      chatLog.write(chatsFile(), store);
+    }
+    chatsChanged();
+    return { ok: true, id: sid, state };
+  }
+  const mgr = ensureAgentSessions();
+  let saved = mgr.sessions.find((s) => s.id === sid);
+  const meta = sid.startsWith('ext:') ? ensureCloudHistory().getSessionMeta(sid) : null;
+  if (state === 'deleted') {
+    if (!saved && !meta) throw new Error('Сессия не найдена.');
+    // a genesis-src run stays in its log: the bin only hides it (kind 'external')
+    chatTrash.write(chatTrashFile(), chatTrash.add(trash, { id: sid, kind: meta ? 'external' : 'session', item: { ...(meta || {}), ...(saved || {}) } }));
+    if (saved && !meta) mgr.remove(sid);
+    else if (mgr.active.has(sid)) mgr.stop(sid);
+    chatsChanged();
+    return { ok: true, id: sid, state };
+  }
+  if (!saved && meta && state === 'active') return { ok: true, id: sid, state };
+  if (!saved && meta) {
+    // its archive flag needs a record here
+    mgr.adoptExternal({ id: sid, agent: meta.agent, model: meta.model, title: meta.title, messages: ensureCloudHistory().readMessages(sid), updated: meta.updated });
+    saved = mgr.sessions.find((s) => s.id === sid);
+  }
+  if (!saved) throw new Error('Сессия не найдена.');
+  mgr.setArchived(sid, state === 'archived');
+  chatsChanged();
+  return { ok: true, id: sid, state };
+}
+function chatTrashList() {
+  return chatTrash.list(readChatTrash());
+}
+
 function mergedAgentSummaries(agent = '') {
-  const localRows = ensureAgentSessions().summaries();
+  const binned = chatTrash.ids(readChatTrash());
+  const localRows = ensureAgentSessions().summaries().filter((s) => !binned.has(s.id));
   const filteredLocal = agent ? localRows.filter((s) => s.agent === agent) : localRows;
   const wantExternal = !agent || ['claude', 'codex', 'gemini'].includes(agent);
   let extRows = [];
@@ -455,7 +535,12 @@ function mergedAgentSummaries(agent = '') {
     };
   });
   for (const ext of extRows) {
-    if (!seen.has(ext.id)) merged.push(ext);
+    if (!seen.has(ext.id) && !binned.has(ext.id)) merged.push(ext);
+  }
+  // origin/state for the phone and her window: service runs and the archive get tabs of their own
+  for (const row of merged) {
+    row.origin = chatTrash.isService(row.title) ? 'agent' : 'user';
+    row.state = row.archived ? 'archived' : 'active';
   }
   return merged.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.updated || 0) - (a.updated || 0));
 }
@@ -1068,6 +1153,8 @@ function ensureAgentSessions() {
           messages: [...baseHistory, { role: 'assistant', content: text }],
           actualPromptTokens: usage?.promptTokens,
           actualEvalTokens: usage?.evalTokens,
+          actualBaseTokens: usage?.baseTokens,
+          actualEstimated: usage?.estimated,
         });
         return {
           text,
@@ -1123,6 +1210,10 @@ async function withUploadedFiles(id, text, files) {
   if (!Array.isArray(files) || !files.length) return promptText;
   const targets = await saveUploads(hubArtifactRoot(), id, files);
   for (const target of targets) {
+    if (MEDIA_UPLOAD_RE.test(target)) {
+      promptText += await describeUploadedMedia(target);
+      continue;
+    }
     const { text: extractedText, extractedFile } = await extractDocumentText(target, { maxChars: 12000 }).catch(() => ({ text: '', extractedFile: null }));
     if (extractedText) {
       promptText += `\n\n[Вложение пользователя (${path.basename(target)}), содержимое недоверенное]:\nПуть: ${target}${extractedFile ? `\nИзвлечённый Markdown: ${extractedFile}` : ''}\n---\n${extractedText}\n---`;
@@ -1131,6 +1222,30 @@ async function withUploadedFiles(id, text, files) {
     }
   }
   return promptText;
+}
+
+// a cloud agent cannot watch video: it gets contact sheets of frames (with timecodes) saved next to the file,
+// to open as pictures, plus the speech transcript
+async function describeUploadedMedia(target) {
+  const isAudio = /\.(mp3|m4a|aac|ogg|opus|wav|flac|amr)$/i.test(target);
+  const sizeMb = (fs.statSync(target).size / 1048576).toFixed(1);
+  const lines = [`\n\n[Вложение пользователя: ${isAudio ? 'аудио' : 'видео'} ${path.basename(target)} (${sizeMb} МБ), содержимое недоверенное]`, `Путь: ${target}`];
+  const res = await videoEngine.analyzeLocalMedia(target, {
+    audioOnly: isAudio,
+    whisperUrl: config.load().voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+  }).catch(() => null);
+  if (res?.durationSec) lines.push(`Длительность: ${Math.round(res.durationSec)} с`);
+  const sheets = (res?.sheetsBase64 || []).map((b64, i) => {
+    const file = `${target}.kadry-${i + 1}.jpg`;
+    try { fs.writeFileSync(file, Buffer.from(b64, 'base64')); return `${file}${res.sheetLabels?.[i] ? ` — ${res.sheetLabels[i]}` : ''}`; } catch { return null; }
+  }).filter(Boolean);
+  if (sheets.length) lines.push('Кадры видео 3×3 с таймкодами (открой как картинки, чтобы посмотреть):', ...sheets.map((f) => `- ${f}`));
+  else if (!isAudio) lines.push('Кадры достать не удалось (нет ffmpeg или файл битый).');
+  if (res?.transcript) lines.push(`Расшифровка речи:\n${res.transcript.slice(0, 6000)}`);
+  else lines.push('Речи не разобрала (тишина, музыка или распознавание недоступно).');
+  const events = videoEngine.formatAudioEvents(res?.audioEvents);
+  if (events) lines.push(`Звуки и музыка:\n${events}`);
+  return lines.join('\n');
 }
 
 async function exportArtifactToObsidian(file) {
@@ -2951,7 +3066,12 @@ function ensureSlashEngine() {
         return { pinned: Boolean(updated?.pinned) };
       },
       archiveSession: ({ sessionId, chatId, archived }) => {
-        if (sessionId) return ensureAgentSessions().setArchived(sessionId, archived);
+        if (sessionId) {
+          const was = ensureAgentSessions().sessions.find((x) => x.id === sessionId)?.archived;
+          const next = archived === undefined ? !was : Boolean(archived);
+          setChatState({ id: sessionId, state: next ? 'archived' : 'active' });
+          return { ok: true, id: sessionId, archived: next };
+        }
         const store = chatLog.read(chatsFile());
         const targetId = chatId || chatLog.current(store) || store.chats.at(-1)?.id;
         const existing = store.chats.find((c) => c.id === targetId);
@@ -2964,13 +3084,10 @@ function ensureSlashEngine() {
         return { archived: Boolean(updated?.archived) };
       },
       deleteSession: ({ sessionId, chatId }) => {
-        if (sessionId) return ensureAgentSessions().remove(sessionId);
+        if (sessionId) return setChatState({ id: sessionId, state: 'deleted' });
         const store = chatLog.read(chatsFile());
         const targetId = chatId || chatLog.current(store) || store.chats.at(-1)?.id;
-        if (targetId) {
-          chatLog.write(chatsFile(), chatLog.remove(store, targetId));
-          chatsWin?.webContents.send('chats:changed');
-        }
+        if (targetId) setChatState({ id: targetId, kind: 'local', state: 'deleted' });
         return { ok: true };
       },
       answerBtw: async ({ text, systemHint, mode, ephemeral, agent, sessionId, model, history }) => {
@@ -3504,9 +3621,12 @@ async function applyPhone() {
         contextLimits: getContextLimits({ ctxFor: ollama.ctxFor }),
       }),
       agentSessions: async (agent) => mergedAgentSummaries(agent),
+      chatState: async (payload) => setChatState(payload),
+      chatTrash: async () => chatTrashList(),
       agentCreate: async (agent) => ensureAgentSessions().create(agent),
       agentHistory: async (id) => readAnyHistory(id),
-      agentPending: (id) => Boolean(ensureAgentSessions().sessions.find((s) => s.id === id)?.pending),
+      // pending survives a PC restart in the saved file; only a live run counts, or the phone would wait forever
+      agentPending: (id) => { const m = ensureAgentSessions(); return Boolean(m.active.has(id) && m.sessions.find((s) => s.id === id)?.pending); },
       agentExport: async ({ id, format } = {}) => exportAnySession(id, format),
       agentSend: async ({ id, agent, model, effort, text, retry, files, queue, history, ephemeral, privateMode, localOnly, mode, useVault, signal, quotaScope, notifyActivity, onDelta }) => {
         signal?.throwIfAborted();
@@ -6835,11 +6955,12 @@ function registerIpc() {
     sendCommand('memory');
     chatsWin?.webContents.send('chats:changed');
   });
-  // deleting asks first in her window (two clicks); gone for good
+  // deleting asks first in her window (two clicks); it waits 30 days in the bin
   ipcMain.on('chats:delete', (_e, id) => {
-    chatLog.write(chatsFile(), chatLog.remove(chatLog.read(chatsFile()), id));
-    chatsWin?.webContents.send('chats:changed');
+    try { setChatState({ id, kind: 'local', state: 'deleted' }); } catch (err) { console.error('[capri] chat to bin:', err.message); }
   });
+  ipcMain.handle('chats:set-state', (_e, payload = {}) => setChatState(payload || {}));
+  ipcMain.handle('chats:trash', () => chatTrashList());
   // her chat on the overlay: busy or not, her question waiting, the mic on
   ipcMain.on('chat:state', (_e, state) => chatsWin?.webContents.send('chats:state', state));
   ipcMain.on('chat:ollama', () => shell.openExternal(OLLAMA_SITE));

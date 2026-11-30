@@ -10,3 +10,8 @@ captures/
 
 # agent-desktop CLI (npm run fetch:agent-desktop)
 vendor/
+
+# local scratch
+.tmp/
+tests/.tmp-*/
+*.lnk

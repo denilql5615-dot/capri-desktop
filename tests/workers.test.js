@@ -208,7 +208,8 @@ test('askCodex resolves immediately on turn.completed JSONL event without waitin
   );
   assert.strictEqual(res, 'OK');
   assert.deepStrictEqual(deltas, ['OK']);
-  assert.deepStrictEqual(usages, [{ promptTokens: 1420, evalTokens: 35 }]);
+  // turn.completed sums both calls of the turn (one tool step): the window is one call, the mean
+  assert.deepStrictEqual(usages, [{ promptTokens: 710, evalTokens: 18, estimated: true }]);
   assert.deepStrictEqual(activity, [{ id: 'command', kind: 'command', state: 'done', detail: { exitCode: 0 } }]);
   assert.ok(spawnedArgs.includes('--ephemeral'));
   assert.ok(spawnedArgs.includes('--json'));
@@ -319,4 +320,15 @@ test('askGemini reuses warm persistent stream-json process for contiguous sessio
     stopAgyWorkers();
     try { fs.rmSync(tmpWorkDir, { recursive: true, force: true }); } catch {}
   }
+});
+
+test('parseAgyEvent collects each finished call usage for the window', () => {
+  const calls = [];
+  const step = (usage, state = 'DONE') => JSON.stringify({ event: 'step_update', step_update: { state, step_type: 'agent_response', usage } });
+  parseAgyEvent(step({ input_tokens: 18482, cache_read_tokens: 0, output_tokens: 36 }), null, '', calls);
+  parseAgyEvent(step({ input_tokens: 5, output_tokens: 1 }, 'RUNNING'), null, '', calls);
+  parseAgyEvent(step({ input_tokens: 0, output_tokens: 0 }), null, '', calls);
+  parseAgyEvent(step({ input_tokens: 2169, cache_read_tokens: 16559, output_tokens: 2 }), null, '', calls);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[1].cache_read_tokens, 16559);
 });

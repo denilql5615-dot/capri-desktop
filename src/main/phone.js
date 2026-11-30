@@ -16,7 +16,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { MAX_UPLOAD_BYTES, extractDocumentText } = require('./hub-artifacts');
+const { MAX_UPLOAD_TOTAL_BYTES, extractDocumentText } = require('./hub-artifacts');
 const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks } = require('./artifacts');
 const { createDocument } = require('./document-create');
 const videoEngine = require('./video-engine');
@@ -2108,6 +2108,18 @@ class PhoneBridge {
         const list = await this.d.agentSessions?.(agent);
         return this.send(res, 200, list || []);
       }
+      // archive / bin / restore / purge from the phone; the PC's list is the truth (chat-trash.js)
+      if (req.method === 'POST' && url.pathname === '/chats/state') {
+        const body = await this.readJson(req);
+        try {
+          return this.send(res, 200, await this.d.chatState?.({ id: body.id, state: body.state, kind: body.kind }));
+        } catch (err) {
+          return this.send(res, 409, { error: err.message });
+        }
+      }
+      if (req.method === 'GET' && url.pathname === '/chats/trash') {
+        return this.send(res, 200, (await this.d.chatTrash?.()) || []);
+      }
       if (req.method === 'POST' && url.pathname === '/agents/sessions') {
         const body = await this.readJson(req);
         const id = await this.d.agentCreate?.(body.agent);
@@ -2127,7 +2139,7 @@ class PhoneBridge {
         return this.send(res, 200, out);
       }
       if (req.method === 'POST' && url.pathname === '/agents/send') {
-        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 * 10);
+        const body = await this.readJson(req, MAX_BODY * 4 + Math.ceil(MAX_UPLOAD_TOTAL_BYTES / 3) * 4);
         const rawText = typeof body.text === 'string' ? body.text : '';
         if (body.useVault !== undefined && typeof body.useVault !== 'boolean') {
           return this.send(res, 400, { ok: false, error: 'Некорректный режим чата.' });

@@ -174,7 +174,8 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
   // Danyal 2026-11-24: Web Gemini works ONLY in "Задача" mode, every model — in plain chat it refuses
   // (Hydrogen answered a council question with a canned refusal); task: false is for tests only
   const asTask = task ?? true;
-  if (asTask) {
+  // a continued task chat has no «Задача» button: it is already a task
+  if (asTask && !id) {
     // its button shows up a few seconds after the page
     let on = false;
     for (let i = 0; i < 12 && !on; i++) {

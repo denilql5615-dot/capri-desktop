@@ -52,6 +52,12 @@
           <button class="panel__action" type="button" data-chat-source="claude" aria-pressed="false">Claude</button>
           <button class="panel__action" type="button" data-chat-source="codex" aria-pressed="false">Codex</button>
         </nav>
+        <nav class="chats__sources chats__views" aria-label="Какие чаты показать">
+          <button class="panel__action is-primary" type="button" data-chat-view="active" aria-pressed="true">Чаты</button>
+          <button class="panel__action" type="button" data-chat-view="archived" aria-pressed="false">Архив</button>
+          <button class="panel__action" type="button" data-chat-view="service" aria-pressed="false">Служебные</button>
+          <button class="panel__action" type="button" data-chat-view="trash" aria-pressed="false">Корзина</button>
+        </nav>
         <button class="panel__action is-primary hud__new" type="button"></button>
         <input class="panel__input chats__search" type="search" maxlength="80" spellcheck="false" aria-label="Поиск по чатам Capri">
         <ol class="chats__list"></ol>

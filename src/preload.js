@@ -165,6 +165,8 @@ contextBridge.exposeInMainWorld('host', {
   chatsNew: () => ipcRenderer.send('chats:new'),
   chatsResume: (id) => ipcRenderer.send('chats:resume', id),
   chatsDelete: (id) => ipcRenderer.send('chats:delete', id),
+  chatsSetState: (request) => ipcRenderer.invoke('chats:set-state', request),
+  chatsTrash: () => ipcRenderer.invoke('chats:trash'),
   onChatsDelta: on('chats:delta'),
   onChatsState: on('chats:state'),
   chatState: (state) => ipcRenderer.send('chat:state', state),

@@ -51,3 +51,19 @@ test('extractDocumentText reads text/csv directly and extracts office documents 
   assert.equal(direct.text, '# План ALTA\n\nБаланс экономики.');
   assert.equal(direct.extractedFile, null);
 });
+
+test('video and audio from the phone go up to 20 MB each, other files stay at 2 MB', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'capri-media-'));
+  try {
+    const big = Buffer.alloc(5 * 1024 * 1024, 7).toString('base64');
+    const [video] = await saveUploads(root, randomUUID(), [{ name: 'clip.mp4', data: big }]);
+    assert.equal((await fs.stat(video)).size, 5 * 1024 * 1024);
+    // phone voice notes and other containers pass the name check too
+    for (const name of ['voice.m4a', 'voice.ogg', 'clip.3gp', 'clip.mkv']) await saveUploads(root, randomUUID(), [{ name, data: 'AAAA' }]);
+    await assert.rejects(saveUploads(root, randomUUID(), [{ name: 'doc.pdf', data: big }]));
+    const huge = Buffer.alloc(21 * 1024 * 1024, 7).toString('base64');
+    await assert.rejects(saveUploads(root, randomUUID(), [{ name: 'clip.mp4', data: huge }]));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

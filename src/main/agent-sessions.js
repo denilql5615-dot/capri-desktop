@@ -763,6 +763,14 @@ class AgentSessions {
     return { ok: true, id };
   }
 
+  // back from the bin (main.js chat-trash)
+  restore(session) {
+    if (!session?.id || this.sessions.some((item) => item.id === session.id)) return null;
+    this.save([session, ...this.sessions].sort((a, b) => (b.updated || 0) - (a.updated || 0)));
+    this.notify(session.id);
+    return session.id;
+  }
+
   async compact(id, opts = {}) {
     assertNotIsolatedCloudOpts(opts);
     const session = this.sessions.find((item) => item.id === id);
@@ -1091,6 +1099,7 @@ class AgentSessions {
           ...(finalEffort && { effort: finalEffort }),
           ...(fallback && { fallback }),
           ...(contextStats && { context: contextStats }),
+          ...(artifacts?.length && { artifacts }),
         }
         : { ok: true };
     } catch (err) {

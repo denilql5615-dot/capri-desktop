@@ -74,6 +74,14 @@ function remove(store, id, now = Date.now()) {
   return store;
 }
 
+// Back from the bin, in its place by time (newest last)
+function restore(store, chat) {
+  if (!chat?.id || store.chats.some((c) => c.id === chat.id)) return store;
+  const at = store.chats.findIndex((c) => (c.updated || 0) > (chat.updated || 0));
+  store.chats.splice(at === -1 ? store.chats.length : at, 0, chat);
+  return store;
+}
+
 function rename(store, id, title) {
   const chat = store.chats.find((item) => item.id === id);
   if (!chat) return null;
@@ -146,4 +154,4 @@ function listed(store) {
   });
 }
 
-module.exports = { GAP_MS, read, write, add, cut, resume, remove, rename, setPinned, setArchived, fork, current, list };
+module.exports = { GAP_MS, read, write, add, cut, resume, remove, restore, rename, setPinned, setArchived, fork, current, list };

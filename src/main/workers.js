@@ -390,9 +390,7 @@ const desktopNote = (cmd) => [
 
 const UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', CAPRI_WORKER_SUBPROCESS: '1' };
 
-// Claude: one-shot `claude -p` in her folder; edits there go through without asking (acceptEdits),
-// anything needing a yes (a command) is refused, and it says so. With `desktop`, agent-desktop is the one
-// command it may run.
+// Claude: one-shot `claude -p` in her folder with full rights (bypassPermissions), plus D:\Capri when it exists.
 function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = null, model = null, effort = null, env: extraEnv = null, timeoutMs = DEFAULT_TIMEOUT_MS, onQuota, onUsage, onActivity } = {}, find = findClaude) {
   const exe = find();
   if (!exe) return Promise.reject(Object.assign(new Error('Claude Code не найден на этом ПК: поставь его или подключи setup-token / API / Web Claude.'), { code: 'CLAUDE_AUTH' }));
@@ -401,13 +399,13 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
   const personaFile = path.join(os.tmpdir(), `capri-worker-${randomUUID()}.txt`);
   fs.writeFileSync(personaFile, [...messages.filter((m) => m.role === 'system').map((m) => m.content), folderNote(cwd),
     ...(desktop ? [desktopNote('agent-desktop')] : [])].join('\n\n'));
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
+  const args = ['-p', '--output-format', 'stream-json', '--verbose',
+    '--permission-mode', 'bypassPermissions', ...(fs.existsSync('D:\\Capri') ? ['--add-dir', 'D:\\Capri'] : []),
     '--append-system-prompt-file', personaFile, '--no-session-persistence',
     ...(onActivity ? ['--include-partial-messages'] : []),
     ...(model ? ['--model', model] : []), // the router's pick for how hard it is (router.js)
-    ...(effort ? ['--effort', effort] : []),
-    ...(desktop ? ['--allowedTools', 'Bash(agent-desktop:*)', 'Bash(agent-desktop.exe:*)'] : [])];
-  // agent-desktop on its PATH, found by name, so the one allowed command is just that; and her own home for
+    ...(effort ? ['--effort', effort] : [])];
+  // agent-desktop on its PATH, found by name; and her own home for
   // it (`home`): it refuses one whose files others could read
   const baseEnv = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   const env = desktop
@@ -422,6 +420,9 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
     let buffer = '';
     let all = '';
     let result = null;
+    let firstCallPrompt = 0;
+    let lastCallPrompt = 0;
+    let lastCallEval = 0;
     let errors = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
@@ -435,6 +436,15 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
         if (activity && !signal.aborted) activity(msg);
         if (msg.type === 'rate_limit_event') onQuota?.(msg);
         if (msg.type === 'assistant') {
+          // the size of the window is the last call's input; result.usage sums every call of the run
+          // (a subagent's calls have their own window: skip them)
+          const cu = !msg.parent_tool_use_id && msg.message?.usage;
+          const prompt = cu ? (Number(cu.input_tokens) || 0) + (Number(cu.cache_creation_input_tokens) || 0) + (Number(cu.cache_read_input_tokens) || 0) : 0;
+          if (prompt > 0) {
+            if (!firstCallPrompt) firstCallPrompt = prompt;
+            lastCallPrompt = prompt;
+            lastCallEval = Number(cu.output_tokens) || 0;
+          }
           for (const block of msg.message?.content || []) {
             if (block.type !== 'text' || !block.text) continue;
             const piece = (all ? '\n' : '') + block.text;
@@ -443,15 +453,12 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
         } else if (msg.type === 'result') {
           result = msg;
           if (onUsage && (msg.usage || msg.modelUsage)) {
-            const u = msg.usage || {};
-            const promptTokens = (Number(u.input_tokens) || 0)
-              + (Number(u.cache_creation_input_tokens) || 0)
-              + (Number(u.cache_read_input_tokens) || 0);
-            const evalTokens = Number(u.output_tokens) || 0;
+            const promptTokens = lastCallPrompt;
+            const evalTokens = lastCallEval;
             const entries = msg.modelUsage && typeof msg.modelUsage === 'object' ? Object.values(msg.modelUsage) : [];
             const contextWindow = entries.map((e) => Number(e?.contextWindow) || 0).find((v) => v > 0) || null;
             if (promptTokens > 0 || evalTokens > 0 || contextWindow) {
-              try { onUsage({ promptTokens, evalTokens, ...(contextWindow && { maxTokens: contextWindow }) }); } catch {}
+              try { onUsage({ promptTokens, evalTokens, baseTokens: firstCallPrompt, ...(contextWindow && { maxTokens: contextWindow }) }); } catch {}
             }
           }
         }
@@ -481,6 +488,8 @@ function askClaude(cfg, messages, onDelta, signal, { desktop = false, home = nul
 
 // Codex: `codex exec` in its workspace-write sandbox. With `desktop` (a computer task, after your yes in
 // main.js handsFor): out of the sandbox, which can't see your windows, with agent-desktop to drive them.
+const CODEX_TOOL_ITEMS = new Set(['command_execution', 'file_change', 'mcp_tool_call', 'web_search']);
+
 function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null, effort: picked = null, model = null, timeoutMs = DEFAULT_TIMEOUT_MS, onUsage, onActivity } = {}, find = findCodex, spawnImpl = spawn) {
   const exe = find();
   if (!exe) return Promise.reject(new Error('Codex не найден на этом ПК: поставь Codex и войди в него.'));
@@ -519,6 +528,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
     const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     const agentMessages = [];
+    let toolSteps = 0;
     let errors = '';
     let settled = false;
     const readOutFallback = () => {
@@ -555,6 +565,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
           const step = codexActivity(msg, cwd);
           if (step) onActivity(step);
         }
+        if (msg.type === 'item.completed' && CODEX_TOOL_ITEMS.has(msg.item?.type)) toolSteps++;
         if (msg.type === 'item.completed' && msg.item?.type === 'agent_message' && typeof msg.item.text === 'string' && msg.item.text.trim()) {
           agentMessages.push(msg.item.text.trim());
         } else if (msg.type === 'error' && msg.message) {
@@ -563,10 +574,13 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
           errors = `${errors}\n${msg.error.message}`.slice(-4000);
         } else if (msg.type === 'turn.completed') {
           if (onUsage && msg.usage && typeof msg.usage === 'object') {
-            const promptTokens = Number(msg.usage.input_tokens) || 0;
-            const evalTokens = Number(msg.usage.output_tokens) || 0;
+            // usage sums the whole turn (each tool step is one more call with the whole context): with tools,
+            // the mean of one call, an estimate (parallel tools in one call make it low); with none, exact
+            const calls = toolSteps + 1;
+            const promptTokens = Math.round((Number(msg.usage.input_tokens) || 0) / calls);
+            const evalTokens = Math.round((Number(msg.usage.output_tokens) || 0) / calls);
             if (promptTokens > 0 || evalTokens > 0) {
-              try { onUsage({ promptTokens, evalTokens }); } catch {}
+              try { onUsage(calls === 1 ? { promptTokens, evalTokens, baseTokens: promptTokens } : { promptTokens, evalTokens, estimated: true }); } catch {}
             }
           }
           if (signal?.aborted) {
@@ -622,7 +636,7 @@ function askCodex(cfg, messages, onDelta, signal, { desktop = false, home = null
   });
 }
 
-const parseAgyEvent = (line, onActivity, cwd) => {
+const parseAgyEvent = (line, onActivity, cwd, calls = null) => {
   let event;
   try {
     event = JSON.parse(line);
@@ -630,12 +644,23 @@ const parseAgyEvent = (line, onActivity, cwd) => {
     return null;
   }
   if (event?.event === 'result') return event.result;
+  const callUsage = event?.event === 'step_update' && event.step_update?.state === 'DONE' && event.step_update.usage;
+  if (calls && callUsage && typeof callUsage === 'object' && agyCallInput(callUsage) > 0) calls.push(callUsage);
   if (onActivity) {
     const step = agyActivity(event, cwd);
     if (step) onActivity(step);
   }
   return null;
 };
+
+// one call's window is its whole input, fresh plus cached; with no step events fall back to the summed result
+const agyCallInput = (u) => (Number(u?.input_tokens ?? u?.prompt_tokens) || 0) + (Number(u?.cache_read_tokens) || 0);
+function agyUsage(calls, total) {
+  const last = calls?.at(-1);
+  if (last) return { promptTokens: agyCallInput(last), evalTokens: Number(last.output_tokens) || 0, baseTokens: agyCallInput(calls[0]) };
+  if (!total || typeof total !== 'object') return null;
+  return { promptTokens: agyCallInput(total), evalTokens: Number(total.output_tokens ?? total.completion_tokens) || 0, estimated: true };
+}
 
 function askGeminiCli(cfg, messages, onDelta, signal, find = findGeminiCli, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const exe = find();
@@ -754,7 +779,7 @@ function createAgyPoolEntry({ key, sessionId, model, exe, cwd, spawnImpl = spawn
       const line = entry.buffer.slice(0, nl).trim();
       entry.buffer = entry.buffer.slice(nl + 1);
       if (!line) continue;
-      const result = parseAgyEvent(line, entry.currentTurn?.onActivity, cwd);
+      const result = parseAgyEvent(line, entry.currentTurn?.onActivity, cwd, entry.currentTurn?.calls);
       if (result && entry.currentTurn) {
         entry.currentTurn.onResult(result);
       }
@@ -864,7 +889,9 @@ function askGemini(cfg, messages, onDelta, signal, {
         signal?.removeEventListener('abort', onAbort);
         entry.currentTurn = null;
       };
+      const turnCalls = [];
       entry.currentTurn = {
+        calls: turnCalls,
         onActivity: (step) => { if (!signal?.aborted) onActivity?.(step); },
         onResult: (result) => {
           if (settled) return;
@@ -875,12 +902,9 @@ function askGemini(cfg, messages, onDelta, signal, {
             return reject(new Error('stopped'));
           }
           const text = String(result?.response || '').trim();
-          if (onUsage && result?.usage && typeof result.usage === 'object') {
-            const promptTokens = Number(result.usage.input_tokens ?? result.usage.prompt_tokens) || 0;
-            const evalTokens = Number(result.usage.output_tokens ?? result.usage.completion_tokens) || 0;
-            if (promptTokens > 0 || evalTokens > 0) {
-              try { onUsage({ promptTokens, evalTokens }); } catch {}
-            }
+          const usage = onUsage && agyUsage(turnCalls, result?.usage);
+          if (usage && (usage.promptTokens > 0 || usage.evalTokens > 0)) {
+            try { onUsage(usage); } catch {}
           }
           if (result?.status === 'SUCCESS' && text) {
             entry.turns++;
@@ -934,6 +958,7 @@ function askGemini(cfg, messages, onDelta, signal, {
     const timer = timeoutMs > 0 ? setTimeout(kill, timeoutMs) : null;
     let buffer = '';
     let result = null;
+    const calls = [];
     let errors = '';
     let settled = false;
     const settleResult = (resObj) => {
@@ -947,12 +972,9 @@ function askGemini(cfg, messages, onDelta, signal, {
         return;
       }
       const text = String(resObj?.response || '').trim();
-      if (onUsage && resObj?.usage && typeof resObj.usage === 'object') {
-        const promptTokens = Number(resObj.usage.input_tokens ?? resObj.usage.prompt_tokens) || 0;
-        const evalTokens = Number(resObj.usage.output_tokens ?? resObj.usage.completion_tokens) || 0;
-        if (promptTokens > 0 || evalTokens > 0) {
-          try { onUsage({ promptTokens, evalTokens }); } catch {}
-        }
+      const usage = onUsage && agyUsage(calls, resObj?.usage);
+      if (usage && (usage.promptTokens > 0 || usage.evalTokens > 0)) {
+        try { onUsage(usage); } catch {}
       }
       if (resObj?.status === 'SUCCESS' && text) {
         settled = true;
@@ -969,7 +991,7 @@ function askGemini(cfg, messages, onDelta, signal, {
       buffer += chunk;
       let nl;
       while ((nl = buffer.indexOf('\n')) >= 0) {
-        const parsed = parseAgyEvent(buffer.slice(0, nl).trim(), signal?.aborted ? null : onActivity, cwd);
+        const parsed = parseAgyEvent(buffer.slice(0, nl).trim(), signal?.aborted ? null : onActivity, cwd, calls);
         buffer = buffer.slice(nl + 1);
         if (parsed) {
           result = parsed;
