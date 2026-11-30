@@ -7291,7 +7291,7 @@ async function debugHandler(route, body) {
     const set = body.set && typeof body.set === 'object' ? body.set : {};
     const patch = {};
     if (typeof set.brainShadow === 'boolean') patch.brainShadow = set.brainShadow;
-    if (set.brainVerdictJudge === 'off' || set.brainVerdictJudge === 'shadow') patch.brainVerdictJudge = set.brainVerdictJudge;
+    if (['off', 'shadow', 'active'].includes(set.brainVerdictJudge)) patch.brainVerdictJudge = set.brainVerdictJudge;
     if (Object.hasOwn(set, 'brainInfluence')) {
       if (set.brainInfluence !== 'off' && set.brainInfluence !== 'reassessment' && set.brainInfluence !== 'ab') {
         throw new Error('brainInfluence must be off, reassessment, or ab');

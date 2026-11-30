@@ -465,3 +465,56 @@ test('judging with the 26B gets the longer timeout (it sits partly in RAM), the 
   await makeFromPs([FAST]).judge('верно');
   assert.deepEqual(seen, [6000, 1500, 6000, 1500]);
 });
+
+test('active judge: E4B PLUS/MINUS verifies the held turn, CLARIFY/NONE/errors leave it unverified, Tor drops it', async () => {
+  const replies = ['{"v":"PLUS"}', '{"v":"MINUS"}', '{"v":"CLARIFY"}'];
+  let idx = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => replies[idx++] || '{"v":"NONE"}' });
+  const verdicts = [];
+  const hook = createShadowHook({
+    dir: mkDir(), now: makeClock(), uuid: makeUuid(9100), verdictJudge: judge,
+    onVerdict: (_meta, v, info) => verdicts.push(`${v}:${info.source}`),
+  });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const turn = (q, reply) => {
+    const t = glue.startLocal({ worker: null }, [{ role: 'user', content: q }], cfg, new AbortController().signal);
+    glue.afterSuccess(t);
+    glue.beforeTurn([{ role: 'user', content: reply }], cfg);
+    glue.afterTurn(cfg);
+  };
+
+  turn('вопрос 1', 'ну вот, теперь норм'); // judge PLUS -> verified +1
+  await hook.flush();
+  turn('вопрос 2', 'опять мимо, то же самое'); // judge MINUS -> verified -1
+  await hook.flush();
+  turn('вопрос 3', 'а покороче можно'); // judge CLARIFY -> unverified
+  await hook.flush();
+  turn('вопрос 4', 'сработало'); // dictionary +1, judge not needed to verify
+  await hook.flush();
+  turn('вопрос 5', 'найди через тор новости'); // Tor context -> dropped, judge never runs
+  await hook.close();
+
+  const st = hook.stats();
+  assert.equal(st.published, 3); // t1, t2 by the judge, t4 by the dictionary
+  assert.equal(st.verified_pos, 2);
+  assert.equal(st.verified_neg, 1);
+  assert.equal(st.unverified, 1); // t3
+  assert.deepEqual(verdicts, ['1:judge', '-1:judge', '0:judge', '1:dict']);
+});
+
+test('active judge: a dropped deferred item cancels its held turn instead of leaking it', async () => {
+  let calls = 0;
+  const judge = createVerdictJudge({ maxPerMinute: 100, callModel: async () => { calls++; return '{"v":"PLUS"}'; } });
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9200), verdictJudge: judge });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'active', provider: 'ollama', rp: false };
+  const t = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal);
+  glue.afterSuccess(t);
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg); // deferred, not run yet
+  hook.dropPending();
+  glue.afterTurn(cfg);
+  await hook.close();
+  assert.equal(calls, 0);
+  assert.equal(hook.stats().published, 0);
+});

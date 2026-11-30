@@ -19,7 +19,7 @@ const DEFAULTS = {
   chatModel: 'auto', // 'auto': her two brains (brains.js), the fast E4B and the main 26B; else one model by name
   rp: false,         // roleplay mode: an explicit-style prompt added to her own chat (brains.js), never to work or emergencies
   brainShadow: false, // passive brain shadow observer for local chat only; off by default
-  brainVerdictJudge: 'off', // 'off' | 'shadow' (shadow E4B verdict classifier; off by default)
+  brainVerdictJudge: 'off', // 'off' | 'shadow' (E4B verdict only counted) | 'active' (E4B PLUS/MINUS verifies the held turn)
   brainInfluence: 'off', // 'off' | 'reassessment' | 'ab' (Stage 6 channel influence; off by default)
   brainInfluenceAbStart: '2026-11-18', // first experiment day (group B, UTC+5) when brainInfluence is 'ab'
   routerJournal: 'off', // 'off' | 'on' (Stage 7a router decision & outcome journal; off by default)

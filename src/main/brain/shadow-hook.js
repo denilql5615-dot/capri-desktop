@@ -10,6 +10,7 @@ const { createTaskBuffer } = require('./task-buffer');
 const { openRotatingJournal, MAX_DAY_TIME_MS } = require('./rotating-journal');
 const { freezeSnapshot } = require('./snapshot');
 const { verdictOf } = require('./amygdala');
+const { isJudgeableText } = require('./verdict-judge');
 
 const NOOP_TURN = Object.freeze({ complete() {}, fail() {}, cancel() {}, wasTorCancelled: () => false });
 const MAX_PENDING_WRITES = 64; // own publish chain is bounded too, not only the journal's queue
@@ -171,7 +172,7 @@ function createShadowHook({
       try { clearTimer(entry.timer); } catch {}
     }
     // Stage 6 breaker sees exactly the verdict the core gets (buttons / dictionary); the judge stays shadow
-    if (outcome !== 'tor') {
+    if (outcome !== 'tor' && outcome !== 'judging') {
       const verdictVal = outcome === 'pos' ? 1 : outcome === 'neg' ? -1 : 0;
       emitVerdict(entry.meta, verdictVal, { source });
     }
@@ -466,7 +467,7 @@ function createShadowHook({
 
   function dropPending({ outcome = 'unverified' } = {}) {
     try {
-      deferredJudge = null;
+      dropDeferred();
       judgeEpoch++;
       try { verdictJudge?.abortAll?.(); } catch {}
       clearPending({ cancel: true, outcome });
@@ -498,41 +499,95 @@ function createShadowHook({
     }
   }
 
-  function enqueueJudge(item) {
-    if (!verdictJudge || disabled || closed || !item || inTorQuarantine()) return;
-    const epoch = judgeEpoch;
+  // forget the deferred judge item; a turn it held is cancelled, never left open
+  function dropDeferred() {
+    const held = deferredJudge?.entry;
+    deferredJudge = null;
+    if (held) {
+      try { held.turn.cancel(); } catch {}
+    }
+  }
+
+  // A turn held for the active judge: PLUS/MINUS make it verified, anything else leaves it unverified.
+  function settleJudged(entry, verdict) {
+    if (!entry) return;
+    try {
+      if (verdict === 'PLUS' || verdict === 'MINUS') {
+        const v = verdict === 'PLUS' ? 1 : -1;
+        if (v === 1) counts.verified_pos++;
+        else counts.verified_neg++;
+        emitVerdict(entry.meta, v, { source: 'judge' });
+        entry.turn.complete({ verified: true, utility: v });
+      } else {
+        counts.unverified++;
+        emitVerdict(entry.meta, 0, { source: 'judge' });
+        entry.turn.cancel();
+      }
+    } catch {
+      counts.observer_errors++;
+      try { entry.turn.cancel(); } catch {}
+    }
+  }
+
+  // One judge call, capped so a stuck model never holds the chain; null on timeout.
+  async function runOneJudge(item) {
     const baseCapMs = Number.isFinite(judgeChainTimeoutMs) && judgeChainTimeoutMs > 0
       ? judgeChainTimeoutMs
       : (Number.isFinite(verdictJudge.maxTimeoutMs) && verdictJudge.maxTimeoutMs > 0 ? verdictJudge.maxTimeoutMs : 6000) + 1000;
-    judgeChain = judgeChain.then(async () => {
-      if (disabled || closed || epoch !== judgeEpoch || inTorQuarantine()) return null;
-      let timer = null;
-      try {
-        const pendingJudge = Promise.resolve().then(() => verdictJudge.judge(item.text, { dictVerdict: item.dictVerdict }));
-        return await Promise.race([
-          pendingJudge,
-          new Promise((resolve) => {
-            timer = setTimer(() => {
-              try { verdictJudge.abortAll?.(); } catch {}
-              resolve(null);
-            }, baseCapMs);
-            timer?.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer != null) {
-          try { clearTimer(timer); } catch {}
-        }
+    let timer = null;
+    try {
+      const pendingJudge = Promise.resolve().then(() => verdictJudge.judge(item.text, { dictVerdict: item.dictVerdict }));
+      return await Promise.race([
+        pendingJudge,
+        new Promise((resolve) => {
+          timer = setTimer(() => {
+            try { verdictJudge.abortAll?.(); } catch {}
+            resolve(null);
+          }, baseCapMs);
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer != null) {
+        try { clearTimer(timer); } catch {}
       }
-    }).catch(() => null);
+    }
+  }
+
+  function enqueueJudge(item) {
+    const held = item?.entry || null;
+    if (!verdictJudge || disabled || closed || !item || inTorQuarantine()) {
+      if (held) {
+        try { held.turn.cancel(); } catch {}
+      }
+      return;
+    }
+    const epoch = judgeEpoch;
+    const stale = () => disabled || closed || epoch !== judgeEpoch || inTorQuarantine();
+    judgeChain = judgeChain.then(async () => {
+      if (stale()) {
+        if (held) held.turn.cancel();
+        return null;
+      }
+      const res = await runOneJudge(item);
+      if (held) {
+        if (stale()) held.turn.cancel();
+        else settleJudged(held, res?.status === 'ok' ? res.verdict : null);
+      }
+      return res;
+    }).catch(() => {
+      if (held) {
+        try { held.turn.cancel(); } catch {}
+      }
+      return null;
+    });
   }
 
   function runDeferredJudge() {
     if (!deferredJudge || disabled || closed) return;
     const item = deferredJudge;
     deferredJudge = null;
-    if (inTorQuarantine()) return;
-    enqueueJudge(item);
+    enqueueJudge(item); // a Tor quarantine cancels a held turn there
   }
 
   function resolvePending(messages, opts) {
@@ -542,7 +597,7 @@ function createShadowHook({
       const curNow = Number(now());
       const expired = Number.isFinite(entry.heldAt) && Number.isFinite(curNow) && curNow - entry.heldAt >= pendingTtlMs;
       if (disabled || closed || expired || opts?.rp === true) {
-        deferredJudge = null;
+        dropDeferred();
         clearPending({ cancel: true, outcome: 'unverified' });
         return;
       }
@@ -554,16 +609,30 @@ function createShadowHook({
       }
       const said = opts?.said;
       const v = verdictOf(said);
+      const text = typeof said === 'string' ? said : '';
+      // 'active': no dictionary verdict, so the E4B judge decides; the turn stays open until it answers
+      const judgeDecides = v !== 1 && v !== -1 && opts?.judge === 'active' && verdictJudge && isJudgeableText(text);
       if (v === 1 || v === -1) {
         clearPending({ cancel: false, outcome: v === 1 ? 'pos' : 'neg', source: 'dict' });
         entry.turn.complete({ verified: true, utility: v });
+      } else if (judgeDecides) {
+        clearPending({ cancel: false, outcome: 'judging' });
+        const item = { text, dictVerdict: null, entry };
+        if (opts?.deferJudge === true) {
+          dropDeferred();
+          deferredJudge = item;
+        } else enqueueJudge(item);
+        return;
       } else {
         clearPending({ cancel: false, outcome: 'unverified' });
         entry.turn.cancel();
       }
-      if (verdictJudge && opts?.judge === 'shadow') {
-        const item = { text: typeof said === 'string' ? said : '', dictVerdict: v };
-        if (opts?.deferJudge === true) deferredJudge = item;
+      if (verdictJudge && (opts?.judge === 'shadow' || opts?.judge === 'active')) {
+        const item = { text, dictVerdict: v };
+        if (opts?.deferJudge === true) {
+          dropDeferred();
+          deferredJudge = item;
+        }
         else enqueueJudge(item);
       }
     } catch {

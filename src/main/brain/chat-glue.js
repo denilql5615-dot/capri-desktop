@@ -53,7 +53,7 @@ function createChatGlue({
         get said() { return yourWords(messages); },
         tor,
         rp: cfg.rp === true,
-        judge: cfg.brainVerdictJudge === 'shadow' ? 'shadow' : 'off',
+        judge: ['shadow', 'active'].includes(cfg.brainVerdictJudge) ? cfg.brainVerdictJudge : 'off',
         deferJudge: true,
       });
     } catch {}
