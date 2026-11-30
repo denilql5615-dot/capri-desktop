@@ -73,6 +73,15 @@ const MODELS = [
     numCtx: 16384,
     think: false,
   },
+  {
+    key: 'inkling_fixed',
+    label: 'Inkling 2 Mini Unsloth Fixed Modelfile (UD-IQ3_XXS)',
+    ollamaName: 'capri-inkling-stock:16k',
+    digest: 'capri-inkling-stock',
+    quant: 'IQ3_XXS',
+    numCtx: 16384,
+    think: null,
+  },
 ];
 
 function sleep(ms) {
@@ -215,18 +224,22 @@ async function startBenchAltair() {
   });
 
   const deadline = Date.now() + 90_000;
+  let lastUp = false;
+  let lastModels = false;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(`Altair exited prematurely with code ${child.exitCode}. Check ${logErr}`);
     }
-    if (await isBridgeUp() && await isModelsReady()) {
+    lastUp = await isBridgeUp();
+    lastModels = lastUp ? await isModelsReady() : false;
+    if (lastUp && lastModels) {
       await sleep(1000);
       return child;
     }
     await sleep(1000);
   }
   child.kill();
-  throw new Error('Timed out waiting for bench Altair PhoneBridge on :' + BRIDGE_PORT);
+  throw new Error(`Timed out waiting for bench Altair (bridgeUp=${lastUp}, modelsReady=${lastModels})`);
 }
 
 async function stopBenchAltair(child) {
@@ -472,6 +485,7 @@ async function main() {
   let child = null;
   const summaryRows = [];
   try {
+    await unloadAllOllama();
     child = await startBenchAltair();
     console.log('[bench] Bench Altair started cleanly on :' + BRIDGE_PORT);
 

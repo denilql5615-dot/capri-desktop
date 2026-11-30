@@ -7,6 +7,7 @@ const QWEN_MODELS = Object.freeze({
 const BENCH_MODELS = Object.freeze({
   inkling_stock: 'hf.co/unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS',
   inkling_heretic: 'hf.co/JoaoZaokk/Inkling-2-Mini-Heretic-GGUF:UD-Q4_K_M',
+  inkling_fixed: 'capri-inkling-stock:16k',
 });
 const PHONE_MODEL_KEYS = ['auto', 'e4b', '26b', ...Object.keys(QWEN_MODELS)];
 const benchModelsEnabled = () => process.env.CAPRI_BENCH_MODELS === '1';
