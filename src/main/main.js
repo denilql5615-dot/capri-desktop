@@ -3334,8 +3334,6 @@ async function applyPhone() {
           && cfg.brainShadow === true
           && cfg.provider === 'ollama'
           && !opts.ephemeral
-          && !torSensitive
-          && !isRp
           && !opts.fastLocal,
         );
         let phoneInfluence = brainTurn?.influence || { main: false, hint: null, decision: null, escalated: false };
@@ -3343,10 +3341,9 @@ async function applyPhone() {
           brainTurn.logged = true;
           const why = !isOrdinaryBrainTurn && [
             cfg.brainShadow !== true && 'brainShadow off', cfg.provider !== 'ollama' && `provider=${cfg.provider}`,
-            opts.ephemeral && 'ephemeral', torSensitive && `tor(q=${torState.isQuarantined()} msg=${hasTor} localOnly=${opts.localOnly === true})`,
-            isRp && 'rp', opts.fastLocal && 'fastLocal',
+            opts.ephemeral && 'ephemeral', opts.fastLocal && 'fastLocal',
           ].filter(Boolean).join(', ');
-          console.log(`[brain] phone turn ${why ? `skipped: ${why}` : 'open'}`);
+          console.log(`[brain] phone turn ${why ? `skipped: ${why}` : `open (${opts.scope?.branch || 'general'})`}`);
         }
         if (isOrdinaryBrainTurn && !brainTurn.opened) {
           brainTurn.opened = true;
@@ -3424,12 +3421,6 @@ async function applyPhone() {
         }
         prepared.numPredict = opts.numPredict ?? prepared.numPredict;
         const torAfterPrep = torSensitive || messagesHaveTor(prepared.messages);
-        if (torAfterPrep && brainTurn?.turn) {
-          // Tor surfaced in the notes / memory added by prep: the turn leaves no trace in any brain journal
-          try { brainTurn.turn.torCancel?.(); } catch {}
-          brainTurn.turn = null;
-          brainTurn.tor = true;
-        }
         const autoOverride = !model ? pickMobileAutoOverride() : undefined;
         model ||= autoOverride;
         let usedModel = model || pickModel(cfg);
@@ -3514,7 +3505,7 @@ async function applyPhone() {
           glue.afterError(turn, outcome.error || new Error('empty reply'), { aborted: false });
         }
         const r = bt.router;
-        if (r && cfg.routerJournal === 'on' && !torState.isQuarantined() && cfg.rp !== true) {
+        if (r && cfg.routerJournal === 'on' && cfg.rp !== true) {
           try {
             brainApi.getRouterJournal().recordTurn({
               turnId: bt.meta?.turnId,
@@ -5047,8 +5038,6 @@ const TOR_RULE = 'Поиск через Tor — законная обычная 
 function touchTor({ inChat = true } = {}) {
   if (DEV) console.log(`[tor] touched inChat=${inChat} from ${(new Error().stack || '').split(String.fromCharCode(10)).slice(2, 4).map((l) => l.trim()).join(' <- ')}`);
   torState.touch({ inChat });
-  try { brainShadowHook?.torTouched(); } catch {}
-  try { routerJournalInstance?.torTouched(); } catch {}
 }
 
 async function torReady(cfg) {
@@ -5742,9 +5731,9 @@ function registerIpc() {
     const { contextMentionsTor } = require('./brain/shadow-hook');
     routerJournalInstance = createRouterJournal({
       dir: path.join(app.getPath('userData'), 'router-journal', 'v1'),
-      isTorActive: () => torState.isQuarantined(),
+      isTorActive: () => false,
       isEnabled: () => config.load().routerJournal === 'on',
-      contextMentionsTor,
+      contextMentionsTor: () => false,
       tor,
     });
     return routerJournalInstance;
@@ -5773,8 +5762,10 @@ function registerIpc() {
       preload: true,
       torCooldownMs: require('./tor-guard').cooldownFromConfig(config.load()),
       verdictJudge,
-      isTorActive: () => torState.inCooldown(),
-      isChatTainted: () => torState.isChatTainted(),
+      // no Tor quarantine for the brain (decision 2026-11-30): its journals hold numbers and ids only, and
+      // private, 18+ and Tor turns teach it like any other; the memory branches keep their content apart
+      isTorActive: () => false,
+      isChatTainted: () => false,
       onPendingChange: (pending, origin) => {
         try {
           // the PC buttons show only for a PC answer; a phone answer has its own under it
@@ -5811,8 +5802,9 @@ function registerIpc() {
       getHook: (create = true) => (create ? getBrainShadowHook() : brainShadowHook),
       tor,
       yourWords,
-      isTorBlocked: () => torState.inCooldown(),
-      isChatTainted: () => torState.isChatTainted(),
+      isTorBlocked: () => false,
+      isChatTainted: () => false,
+      contextMentionsTor: () => false,
       onRefuse: DEV ? (reason) => console.log(`[brain] startLocal refused: ${reason}`) : undefined,
       isLocalModel: (cfg) => {
         const model = pickModel(cfg);
