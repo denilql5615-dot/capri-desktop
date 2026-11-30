@@ -1177,3 +1177,31 @@ test('ToolHarness: follow-up media request ("скинь ещё видео") afte
   assert.equal(step, 3);
   assert.deepEqual(res.artifacts.map((a) => a.id), ['new1', 'new2']);
 });
+
+test('a made-up tool name like obsidian:query runs the real tool; a truly unknown one lists the real names', async () => {
+  const queries = [];
+  const harness = new ToolHarness({ obsidianSearch: async (q) => { queries.push(q); return 'нашлось: заметка Бригада'; } });
+  const seen = [];
+  let turn = 0;
+  await harness.runLoop({
+    messages: [{ role: 'user', content: 'что у меня в заметках про бригаду' }],
+    ctx: { mode: 'chat', isolated: false },
+    async runTurn({ messages }) {
+      turn += 1;
+      if (turn === 1) return { text: '', toolCalls: [{ function: { name: 'obsidian:query', arguments: { query: 'бригада' } } }] };
+      if (turn === 2) {
+        seen.push(messages.at(-1));
+        return { text: '', toolCalls: [{ function: { name: 'teleport_now', arguments: {} } }] };
+      }
+      if (turn === 3) {
+        seen.push(messages.at(-1));
+        return { text: 'Готово.' };
+      }
+      return { text: 'Готово.' };
+    },
+  });
+  assert.equal(seen[0].role, 'tool');
+  assert.doesNotMatch(String(seen[0].content), /obsidian:query.*нет/);
+  assert.equal(queries.length, 1);
+  assert.match(String(seen[1].content), /Инструмента "teleport_now" нет\. Есть только эти: .*obsidian_search/);
+});

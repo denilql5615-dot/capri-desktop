@@ -1770,7 +1770,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'capri-web',
       icon: 'attach',
       label: 'Коннектор',
-      description: 'Query any connected integration by ID (proton-pim, opennotebook, nomad-kiwix, freshrss, freetube, libreoffice, home-server, health-connect, wger, google-workspace, youtube, github, context7, science-search, huggingface).',
+      description: 'Query any connected integration by ID (obsidian, proton-pim, opennotebook, nomad-kiwix, freshrss, freetube, libreoffice, home-server, health-connect, wger, google-workspace, youtube, github, context7, science-search, huggingface). For your Obsidian notes prefer obsidian_search.',
       parameters: {
         type: 'object',
         properties: {
@@ -1805,6 +1805,29 @@ function buildToolRegistry(deps = {}, ctx = {}) {
   }
 
   return items;
+}
+
+// "obsidian:query", "obsidian.search", "freshrss:query": the model glued a connector id to an action
+function resolveToolAlias(rawName, byName, connectorsEngine) {
+  const m = /^([a-z0-9-]+)[:.]([a-z0-9_]+)$/i.exec(String(rawName || ''));
+  if (!m) return null;
+  const id = m[1].toLowerCase();
+  for (const cand of [`${id}_${m[2]}`, `${id}_search`, id.replace(/-/g, '_')]) {
+    if (byName.has(cand)) return { name: cand };
+  }
+  const connId = connectorsEngine?.resolveConnectorAlias?.(id) || id;
+  const enumIds = byName.get('connector_query')?.parameters?.properties?.id?.enum;
+  if (byName.has('connector_query') && (!Array.isArray(enumIds) || enumIds.includes(connId))) return { name: 'connector_query', connectorId: connId };
+  return null;
+}
+
+function firstStringArg(args) {
+  let a = args;
+  if (typeof a === 'string') {
+    try { a = JSON.parse(a); } catch { return a; }
+  }
+  if (!a || typeof a !== 'object') return '';
+  return String(a.query ?? a.q ?? a.text ?? Object.values(a).find((v) => typeof v === 'string') ?? '');
 }
 
 class ToolHarness {
@@ -1930,7 +1953,15 @@ class ToolHarness {
         const batchVisionImages = [];
         for (let idx = 0; idx < toolCalls.length; idx += 1) {
           const tc = toolCalls[idx];
-          const fnName = String(tc.function.name).trim();
+          let fnName = String(tc.function.name).trim();
+          // a made-up name like "obsidian:query" or "freshrss.search": map to the real tool, not an error
+          if (!byName.has(fnName)) {
+            const alias = resolveToolAlias(fnName, byName, this.deps.connectorsEngine);
+            if (alias) {
+              if (alias.connectorId) tc.function.arguments = { id: alias.connectorId, query: firstStringArg(tc.function.arguments) };
+              fnName = alias.name;
+            }
+          }
           if (WEB_TOOL_NAMES.has(fnName) || (fnName === 'connector_query' && String(tc.function?.arguments?.id || '') === 'capri-web')) {
             calledWebTool = true;
           }
@@ -1975,7 +2006,11 @@ class ToolHarness {
               error: 'Doom loop detected',
             };
           } else if (!toolDef) {
-            execRes = { ok: false, output: `Инструмент "${fnName}" не зарегистрирован.`, error: 'Unknown tool' };
+            execRes = {
+              ok: false,
+              output: `Инструмента "${fnName}" нет. Есть только эти: ${[...byName.keys()].join(', ')}. Вызови один из них или ответь без инструмента.`,
+              error: 'Unknown tool',
+            };
           } else if (!coerced.ok) {
             execRes = { ok: false, output: coerced.error, error: coerced.error };
           } else {
