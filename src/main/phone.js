@@ -2171,7 +2171,7 @@ class PhoneBridge {
           return this.send(res, 400, { ok: false, error: 'Некорректный режим чата.' });
         }
         if (body.ephemeral === true || body.privateMode === true || body.localOnly === true
-            || body.mode === 'private' || body.mode === 'nsfw'
+            || body.mode === 'private' || body.mode === 'nsfw' || body.mode === 'tor' || body.source === 'tor'
             || /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i.test(rawText)) {
           return this.send(res, 403, { ok: false, error: 'Облачные модели недоступны в этом режиме.' });
         }
@@ -2180,7 +2180,7 @@ class PhoneBridge {
             !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string'
             || !row.content.trim() || row.content.length > 24000
             || row.ephemeral === true || row.private === true || row.privateMode === true || row.localOnly === true
-            || row.mode === 'private' || row.mode === 'nsfw'
+            || row.mode === 'private' || row.mode === 'nsfw' || row.mode === 'tor' || row.source === 'tor' || row.tor === true
             || /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i.test(row.content))) {
             return this.send(res, 400, { ok: false, error: 'Некорректная история разговора.' });
           }

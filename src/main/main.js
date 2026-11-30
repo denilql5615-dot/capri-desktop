@@ -3020,6 +3020,7 @@ function ensureSlashEngine() {
       },
       torText: async (q) => {
         // only through the Tor isolator: agentWeb.search ignored a `tor` flag and went on the open web
+        torState.touch({ inChat: true }); // Tor results land in her PC chat: it now holds Tor material
         const found = await harnessWebSearch(q, { node: 'tor', read: 0 });
         const links = (found?.results || []).slice(0, 5).map((item) => `${item.title || item.url} — ${item.url}`);
         return links.join('\n') || 'Через Tor ничего не нашлось.';
@@ -3289,9 +3290,6 @@ async function applyPhone() {
       slashEngine: ensureSlashEngine(),
       contextLimits: () => getContextLimits({ ctxFor: ollama.ctxFor }),
       savePrivateChat: (id, messages, options) => {
-        if (torState.isQuarantined() || (Array.isArray(messages) && messagesHaveTor(messages.filter(row => row && typeof row.content === 'string')))) {
-          throw Object.assign(new Error('Сохранение в приватный Vault недоступно во время Tor-изоляции.'), { status: 403 });
-        }
         const privateDir = config.load().privateVaultDir;
         return notes.savePrivateChat(privateDir, notesDir(), id, messages, {
           ...options,
@@ -3361,7 +3359,9 @@ async function applyPhone() {
         const isRp = opts.localMode === 'nsfw' && !brainsLib.isEmergency(said);
         if (isRp) messages = brainsLib.withRp(messages);
         const isPrivate = opts.privateMode === true || opts.localMode === 'private' || opts.source === 'vault';
-        const branch = isPrivate ? 'private' : (opts.localMode === 'nsfw' ? 'nsfw' : (hasTor ? 'tor' : ''));
+        // the branch whose memory this turn reads: its passport (turn-scope.js), never Tor words in the history
+        const scopeBranch = opts.scope?.branch || (isPrivate ? 'private' : (opts.localMode === 'nsfw' ? 'nsfw' : 'general'));
+        const branch = scopeBranch === 'general' ? '' : scopeBranch;
         // one brain turn per phone message (phone.js passes brainTurn and closes it through brainTurnEnd):
         // opened on the first tool round, after the previous held turn gets its verdict from this message
         const brainTurn = opts.brainTurn && typeof opts.brainTurn === 'object' ? opts.brainTurn : null;
@@ -3435,8 +3435,8 @@ async function applyPhone() {
             if (DEV) console.log(`[brain] phone turn open failed: ${err?.message || err}`);
           }
         }
-        const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral
-          ? withNotes(messages, { vaultOnly: isPrivate, branch, onActivity: opts.onActivity })
+        const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral && opts.useVault !== false
+          ? withNotes(messages, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity })
           : messages;
         const prepared = opts.skipPrep
           ? { messages, memoryText: '', toolsText: '' }
@@ -3665,7 +3665,8 @@ async function applyPhone() {
       memoryProposals: () => getMemoryExport().list(),
       memoryDecide: (args) => getMemoryExport().decide(args),
       saveBranchMemory: ({ branch = 'private', said = '', answer = '', summary = '' }) => {
-        const cleanBranch = String(branch || 'private').replace(/[^a-zа-яё0-9_-]+/gi, '').toLowerCase() || 'private';
+        const cleanBranch = String(branch || 'private').trim().toLowerCase();
+        if (!['private', 'nsfw', 'tor', 'general'].includes(cleanBranch)) return { ok: false, error: 'Неизвестная ветка памяти.' };
         const text = String(summary || [said ? `Запрос: ${said}` : '', answer ? `Итог: ${answer}` : ''].filter(Boolean).join('\n')).trim();
         if (!text || hasSecret(text)) return { ok: false, error: 'Нет безопасного содержимого для сохранения.' };
         const today = new Date().toISOString().slice(0, 10);
@@ -3691,7 +3692,6 @@ async function applyPhone() {
           facts: [{ topic, text: text.slice(0, 1600), quote: (said || text).slice(0, 260) }],
           source: 'branch_memory',
           link: `capri://branch/${cleanBranch}/${today}`,
-          branch: cleanBranch,
           today,
         });
         return { ok: saved.length > 0, branch: cleanBranch, saved };

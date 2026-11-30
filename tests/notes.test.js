@@ -363,3 +363,8 @@ test('casual openers count as small talk, real questions do not', () => {
   for (const t of ['как ты тама, я так попиздеть чутка зашол', 'йоу ты как?', 'халоу', 'как ты в целом?']) assert.equal(isSmallTalk(t), true, t);
   for (const t of ['йоу найди заметку про бригаду', 'как дела с проектом бригада', 'как ты думаешь, стоит ли брать rtx 5070', 'какая погода завтра']) assert.equal(isSmallTalk(t), false, t);
 });
+
+test('"стоит ли" is a real question, not small talk', () => {
+  const { isSmallTalk } = require('../src/main/notes');
+  assert.equal(isSmallTalk('Йоу, стоит ли брать RTX 5070?'), false);
+});

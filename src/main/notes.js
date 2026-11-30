@@ -373,6 +373,8 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'p
         if (entryName === RAW_DIR.toLowerCase() || entryName === PENDING_REVIEW_DIR || entryName === MEMORY_ARCHIVE_DIR) continue;
       }
       const file = path.join(folder, entry.name);
+      // another branch's folder is never opened (a broken 18+ file cannot stop a private search)
+      if (entry.isDirectory() && path.relative(root, file).toLowerCase() === path.join('ветки', wantBranch === 'nsfw' ? 'private' : 'nsfw')) continue;
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
         if (entryName.endsWith('.md')) files.push({ file, kind: 'md' });
@@ -468,7 +470,7 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key, branch = ''
   const base = fileName(cleanTitle);
   const slug = base.toLowerCase().replace(/[^a-zа-яё0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/g, '') || 'note';
   const shortId = crypto.randomBytes(4).toString('hex');
-  const name = `${slug}-${shortId}.md.enc`;
+  const name = cleanBranch ? `${crypto.randomBytes(8).toString('hex')}.md.enc` : `${slug}-${shortId}.md.enc`;
   const today = new Date().toISOString().slice(0, 10);
   const markdown = [
     '---',
@@ -672,7 +674,7 @@ const CASUAL_OPENER_RE = new RegExp([
   `(?:ч[её]|что)\\s+(?:как|нового|делаешь)${NOT_LETTER}`,
   `(?:я\\s+)?(?:так\\s+)?(?:поболтать|попиздеть|потрещать|поговорить)${NOT_LETTER})`,
 ].join('|'));
-const TASK_WORD_RE = /(?:найди|поищи|сделай|напиши|нарисуй|запусти|открой|покажи|проверь|скачай|посчитай|переведи|объясни|расскажи\s+про|думаешь|считаешь|стоитs+ли|посоветуй|подскажи|помоги|сколько|почему|зачем|когда|где|заметк|обсидиан|vault|задач|код|файл|проект)/;
+const TASK_WORD_RE = /(?:найди|поищи|сделай|напиши|нарисуй|запусти|открой|покажи|проверь|скачай|посчитай|переведи|объясни|расскажи\s+про|думаешь|считаешь|стоит\s+ли|посоветуй|подскажи|помоги|сколько|почему|зачем|когда|где|заметк|обсидиан|vault|задач|код|файл|проект)/;
 
 const ISOLATED_MSG_RE = /\[VAULT_LOCAL_ONLY\]|\[NO_MEMORY\]/i;
 

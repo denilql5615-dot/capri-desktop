@@ -1959,6 +1959,8 @@ class ToolHarness {
             const alias = resolveToolAlias(fnName, byName, this.deps.connectorsEngine);
             if (alias) {
               if (alias.connectorId) tc.function.arguments = { id: alias.connectorId, query: firstStringArg(tc.function.arguments) };
+              else if (byName.get(alias.name)?.parameters?.properties?.query) tc.function.arguments = { query: firstStringArg(tc.function.arguments) };
+              tc.function.name = alias.name; // the assistant message and the tool result carry one name
               fnName = alias.name;
             }
           }

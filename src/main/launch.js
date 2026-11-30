@@ -518,7 +518,8 @@ function siteUrl(address) {
 
 async function site(address) {
   const url = siteUrl(String(address || '').trim());
-  if (!url) return false;
+  // Tor never goes around Tor: an .onion address is never handed to the system browser
+  if (!url || /\.onion$/i.test(url.hostname)) return false;
   await shell.openExternal(url.toString());
   return true;
 }
