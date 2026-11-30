@@ -543,7 +543,7 @@ test('observation journal: every settled turn reported with outcome and source, 
     glue.afterSuccess(t);
   };
   answer('вопрос 1', { turnId: 't1', origin: 'phone' });
-  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg); glue.afterTurn(cfg); await hook.flush(); // judge PLUS
+  glue.beforeTurn([{ role: 'user', content: 'ну вот, теперь норм' }], cfg, { origin: 'phone' }); glue.afterTurn(cfg); await hook.flush(); // judge PLUS
   answer('вопрос 2', { turnId: 't2' });
   glue.beforeTurn([{ role: 'user', content: 'расскажи про кошек' }], cfg); glue.afterTurn(cfg); await hook.flush(); // judge NONE
   const stopped = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос 3' }], cfg, new AbortController().signal, { meta: { turnId: 't3' } });
@@ -558,4 +558,28 @@ test('observation journal: every settled turn reported with outcome and source, 
     ['t3', 'pc', 'cancelled', 'unverified', null, 'none', false],
   ]);
   for (const r of seen) assert.equal(JSON.stringify(r).includes('вопрос'), false);
+});
+
+test('a held phone turn is judged only by the next phone message, not by a PC one', async () => {
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9500) });
+  const glue = createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true });
+  const cfg = { brainShadow: true, brainVerdictJudge: 'off', provider: 'ollama', rp: false };
+  const t = glue.startLocal({ worker: null }, [{ role: 'user', content: 'вопрос' }], cfg, new AbortController().signal, { meta: { turnId: 'p1', origin: 'phone' } });
+  glue.afterSuccess(t);
+  glue.beforeTurn([{ role: 'user', content: 'сработало' }], cfg); // PC message: not about the phone answer
+  assert.equal(hook.pendingTurnId(), 'p1');
+  glue.beforeTurn([{ role: 'user', content: 'сработало' }], cfg, { origin: 'phone' });
+  assert.equal(hook.pendingTurnId(), null);
+  await hook.close();
+  assert.equal(hook.stats().verified_pos, 1);
+});
+
+test('startLocal reports why it gives no turn', () => {
+  const reasons = [];
+  const hook = createShadowHook({ dir: mkDir(), now: makeClock(), uuid: makeUuid(9600) });
+  const cfg = { brainShadow: true, provider: 'ollama', rp: false };
+  const mk = (extra) => createChatGlue({ getHook: () => hook, tor, isLocalModel: () => true, onRefuse: (r) => reasons.push(r), ...extra });
+  assert.equal(mk({ isChatTainted: () => true }).startLocal({ worker: null }, [{ role: 'user', content: 'привет' }], cfg, new AbortController().signal), null);
+  assert.equal(mk({ isLocalModel: () => false }).startLocal({ worker: null }, [{ role: 'user', content: 'привет' }], cfg, new AbortController().signal), null);
+  assert.deepEqual(reasons, ['chat tainted by tor', 'not a local model']);
 });

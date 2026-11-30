@@ -639,6 +639,8 @@ function createShadowHook({
         clearPending({ cancel: true, outcome: 'unverified' });
         return;
       }
+      // a message from the other place (PC vs phone) is not a reaction to this answer: leave it waiting
+      if ((entry.meta?.origin === 'phone' ? 'phone' : 'pc') !== (opts?.origin === 'phone' ? 'phone' : 'pc')) return;
       const torPreds = opts?.tor;
       if (inTorQuarantine() || !torPreds || typeof torPreds.wantsTor !== 'function'
           || typeof torPreds.onionLink !== 'function' || contextMentionsTor(messages, torPreds)) {

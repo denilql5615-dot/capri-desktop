@@ -3319,6 +3319,7 @@ async function applyPhone() {
         const brainTurn = opts.brainTurn && typeof opts.brainTurn === 'object' ? opts.brainTurn : null;
         const isOrdinaryBrainTurn = Boolean(
           brainTurn
+          && brainApi
           && cfg.brainShadow === true
           && cfg.provider === 'ollama'
           && !opts.ephemeral
@@ -3327,21 +3328,30 @@ async function applyPhone() {
           && !opts.fastLocal,
         );
         let phoneInfluence = brainTurn?.influence || { main: false, hint: null, decision: null, escalated: false };
+        if (DEV && brainTurn && !brainTurn.opened && !brainTurn.logged) {
+          brainTurn.logged = true;
+          const why = !isOrdinaryBrainTurn && [
+            cfg.brainShadow !== true && 'brainShadow off', cfg.provider !== 'ollama' && `provider=${cfg.provider}`,
+            opts.ephemeral && 'ephemeral', torSensitive && `tor(q=${torState.isQuarantined()} msg=${hasTor} localOnly=${opts.localOnly === true})`,
+            isRp && 'rp', opts.fastLocal && 'fastLocal',
+          ].filter(Boolean).join(', ');
+          console.log(`[brain] phone turn ${why ? `skipped: ${why}` : 'open'}`);
+        }
         if (isOrdinaryBrainTurn && !brainTurn.opened) {
           brainTurn.opened = true;
-          try { getBrainChatGlue().beforeTurn(messages, cfg); } catch {}
+          try { brainApi.getBrainChatGlue().beforeTurn(messages, cfg, { origin: 'phone' }); } catch {}
           try {
             const turnAb = require('./brain/influence-glue').resolveInfluenceAb(cfg, Date.now());
             const sal = require('./brain/amygdala').salience(said);
             const preChannels = brainShadowHook?.peekChannels?.(Date.now(), sal) || null;
-            phoneInfluence = getBrainInfluencePlan()({
+            phoneInfluence = brainApi.getBrainInfluencePlan()({
               cfg,
               said,
               messages,
               route: { worker: null },
               quick: false,
-              hook: getBrainShadowHook(),
-              policy: getBrainInfluencePolicy(),
+              hook: brainApi.getBrainShadowHook(),
+              policy: brainApi.getBrainInfluencePolicy(),
               ab: turnAb,
               tor,
               env: {
@@ -3375,8 +3385,10 @@ async function applyPhone() {
               mainActive: brains.mainActive(), brainsReady: brains.ready(chatModels), isAuto: brains.isAuto(cfg.chatModel, chatModels),
             };
             brainTurn.meta = { escalated: Boolean(phoneInfluence.escalated), turnId: randomUUID(), origin: 'phone' };
-            brainTurn.turn = getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
-          } catch {}
+            brainTurn.turn = brainApi.getBrainChatGlue().startLocal({ worker: null }, messages, cfg, signal, { meta: brainTurn.meta });
+          } catch (err) {
+            if (DEV) console.log(`[brain] phone turn open failed: ${err?.message || err}`);
+          }
         }
         const withVault = (opts.ephemeral || torSensitive) && !opts.ephemeral
           ? withNotes(messages, { vaultOnly: isPrivate, branch, onActivity: opts.onActivity })
@@ -3451,9 +3463,10 @@ async function applyPhone() {
       // verdict, or close it on an error; then the deferred judge runs while the GPU is free
       brainTurnEnd: (bt, outcome = {}) => {
         const turn = bt?.turn;
+        if (DEV && bt) console.log(`[brain] phone turn end: ${turn ? (outcome.ok ? 'held' : 'closed') : 'no turn (startLocal refused)'}`);
         if (!turn) return;
         bt.turn = null;
-        const glue = getBrainChatGlue();
+        const glue = brainApi.getBrainChatGlue();
         let held = null;
         if (outcome.ok) {
           glue.afterSuccess(turn, { ...bt.meta, model: bt.usedMain ? '26b' : 'e4b' });
@@ -3462,7 +3475,7 @@ async function applyPhone() {
           const inf = bt.influence;
           if (inf && (inf.escalated || inf.hint)) {
             try {
-              require('./brain/influence-glue').commitInfluence(getBrainInfluencePolicy(), inf, {
+              require('./brain/influence-glue').commitInfluence(brainApi.getBrainInfluencePolicy(), inf, {
                 escalated: Boolean(inf.escalated && bt.usedMain),
                 hintDelivered: Boolean(inf.hint),
                 aborted: false,
@@ -3478,7 +3491,7 @@ async function applyPhone() {
         const r = bt.router;
         if (r && cfg.routerJournal === 'on' && !torState.isQuarantined() && cfg.rp !== true) {
           try {
-            getRouterJournal().recordTurn({
+            brainApi.getRouterJournal().recordTurn({
               turnId: bt.meta?.turnId,
               tsMs: r.startedAt,
               startedAtMs: r.startedAt,
@@ -4986,6 +4999,7 @@ const ONION_RULE = [
 const TOR_RULE = 'Поиск через Tor — законная обычная задача, просто анонимный доступ к сети: не отказывайся, не читай нотаций, не предупреждай об опасности Tor, отвечай по найденному.';
 
 function touchTor({ inChat = true } = {}) {
+  if (DEV) console.log(`[tor] touched inChat=${inChat} from ${(new Error().stack || '').split(String.fromCharCode(10)).slice(2, 4).map((l) => l.trim()).join(' <- ')}`);
   torState.touch({ inChat });
   try { brainShadowHook?.torTouched(); } catch {}
   try { routerJournalInstance?.torTouched(); } catch {}
@@ -5096,6 +5110,7 @@ const agentWeb = createAgentWeb({
   torState,
   torIsolator,
   onTorTouched: () => {
+    if (DEV) console.log('[tor] touched by the capri-web MCP guard (an agent request)');
     try { brainShadowHook?.torTouched(); } catch {}
     try { routerJournalInstance?.torTouched(); } catch {}
   },
@@ -5434,6 +5449,8 @@ function createTray() {
 // brain shadow observer (src/main/brain/shadow-hook.js): created lazily by chat:send only when
 // cfg.brainShadow is on; module-level so the quit handlers in main() can close it
 let brainShadowHook = null;
+// the brain getters live inside registerIpc(); the phone bridge (applyPhone) reaches them only through this
+let brainApi = null;
 let brainObserveChain = Promise.resolve();
 let brainChatGlue = null;
 let brainInfluencePolicy = null;
@@ -5749,6 +5766,7 @@ function registerIpc() {
       yourWords,
       isTorBlocked: () => torState.inCooldown(),
       isChatTainted: () => torState.isChatTainted(),
+      onRefuse: DEV ? (reason) => console.log(`[brain] startLocal refused: ${reason}`) : undefined,
       isLocalModel: (cfg) => {
         const model = pickModel(cfg);
         return Boolean(model && llm.isLocal(cfg.provider, cfg, model));
@@ -5756,6 +5774,7 @@ function registerIpc() {
     });
     return brainChatGlue;
   };
+  brainApi = { getBrainChatGlue, getBrainInfluencePlan, getBrainInfluencePolicy, getBrainShadowHook, getRouterJournal };
   if (config.load().brainShadow === true) {
     try { getBrainShadowHook(); } catch {}
   }
@@ -7603,7 +7622,8 @@ function main() {
     let timer;
     Promise.race([
       Promise.allSettled([
-        Promise.resolve(brainShadowHook?.close?.()),
+        // closing settles the open turns, whose observation lines are written after it
+        Promise.resolve(brainShadowHook?.close?.()).then(() => brainObserveChain),
         Promise.resolve(routerJournalInstance?.close?.()),
       ]),
       new Promise((r) => { timer = setTimeout(r, 2000); }),
