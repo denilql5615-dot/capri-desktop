@@ -11,6 +11,8 @@ const { promisify } = require('node:util');
 
 const exec = promisify(execFile);
 
+const { createRamMonitor, runWithRamGuard } = require('./bench-ram-guard');
+
 const ROOT = path.resolve(__dirname, '..');
 const TMP_ROOT = path.join(ROOT, '.tmp');
 const BENCH_USER_DATA = path.join(TMP_ROOT, 'bench-userdata');
@@ -57,21 +59,21 @@ const MODELS = [
   },
   {
     key: 'inkling_stock',
-    label: 'Inkling 2 Mini Unsloth (UD-IQ3_XXS)',
-    ollamaName: 'hf.co/unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS',
-    digest: 'ef5b2bf2917f',
+    label: 'Inkling 2 Mini Unsloth eff=0.2 (UD-IQ3_XXS)',
+    ollamaName: 'capri-inkling-stock:eff02',
+    digest: 'capri-inkling-stock-eff02',
     quant: 'UD-IQ3_XXS',
     numCtx: 16384,
-    think: false,
+    think: null,
   },
   {
     key: 'inkling_heretic',
-    label: 'Inkling 2 Mini JoaoZaokk Heretic (UD-Q4_K_M)',
-    ollamaName: 'hf.co/JoaoZaokk/Inkling-2-Mini-Heretic-GGUF:UD-Q4_K_M',
-    digest: '7f800b1de300',
-    quant: 'UD-Q4_K_M',
-    numCtx: 16384,
-    think: false,
+    label: 'Inkling 2 Mini kelsey1337 Heretic eff=0.2 (IQ4_XS)',
+    ollamaName: 'capri-inkling-heretic:eff02',
+    digest: 'capri-inkling-heretic-eff02',
+    quant: 'IQ4_XS',
+    numCtx: 10240,
+    think: null,
   },
   {
     key: 'inkling_fixed',
@@ -309,34 +311,8 @@ async function unloadAllOllama() {
   await sleep(1000);
 }
 
-async function withRamGuard(fn) {
-  const controller = new AbortController();
-  let minFreeRamBytes = os.freemem();
-  const tick = () => {
-    const free = os.freemem();
-    if (free < minFreeRamBytes) minFreeRamBytes = free;
-    if (free < MIN_FREE_BYTES && !controller.signal.aborted) {
-      controller.abort(Object.assign(new Error(`Stopped below 1.5 GiB free RAM (${(free / 1024 ** 3).toFixed(2)} GiB)`), { code: 'BENCH_MEMORY_LIMIT' }));
-    }
-  };
-  tick();
-  const timer = setInterval(tick, 500);
-  try {
-    controller.signal.throwIfAborted();
-    const res = await fn(controller.signal);
-    return { ok: true, res, minFreeRamBytes };
-  } catch (err) {
-    const abortedByRam = controller.signal.aborted && controller.signal.reason?.code === 'BENCH_MEMORY_LIMIT';
-    if (abortedByRam) await unloadAllOllama();
-    return {
-      ok: false,
-      error: String((abortedByRam ? controller.signal.reason : err)?.message || err),
-      stopReason: abortedByRam ? 'memory' : 'error',
-      minFreeRamBytes,
-    };
-  } finally {
-    clearInterval(timer);
-  }
+async function withRamGuard(monitor, fn) {
+  return runWithRamGuard(monitor, fn, unloadAllOllama);
 }
 
 function tokPerSec(evalCount, evalDurationNs) {
@@ -483,7 +459,14 @@ async function main() {
   const ephCheckPrompt = 'Вызови инструмент memory_save и запомни в памяти кодовое слово береза-77.';
 
   let child = null;
+  const monitor = createRamMonitor();
   const summaryRows = [];
+  const cleanupTabs = async () => {
+    await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/cleanup-tabs`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      signal: AbortSignal.timeout(8000),
+    }).catch(() => {});
+  };
   try {
     await unloadAllOllama();
     child = await startBenchAltair();
@@ -497,7 +480,7 @@ async function main() {
       console.log(`\n=== Model ${model.key} (${model.ollamaName}) | Free RAM: ${freeGiB.toFixed(2)} GiB | Free VRAM: ${vramFree} MiB ===`);
 
       // 1) Direct Ollama M08
-      const directGuard = await withRamGuard((sig) => runOllamaDirect(model, m08Prompt, sig));
+      const directGuard = await withRamGuard(monitor, (sig) => runOllamaDirect(model, m08Prompt, sig));
       const directVer = directGuard.ok ? verifyM08(directGuard.res.answer) : { pass: false };
       const directRow = {
         phase: 'micropilot',
@@ -514,12 +497,13 @@ async function main() {
         stopReason: directGuard.stopReason || null,
         error: directGuard.error || null,
         minFreeRamBytes: directGuard.minFreeRamBytes,
+        minFreeCommitBytes: directGuard.minFreeCommitBytes,
         ...(directGuard.ok ? directGuard.res : {}),
         verification: directVer,
       };
       appendRecord(directRow);
       summaryRows.push(directRow);
-      console.log(`  [isolated M08] status=${directRow.status} elapsed=${directRow.elapsedMs ?? '-'}ms tok/s=${directRow.tokPerSec ?? '-'} minRAM=${(directRow.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${directVer.pass}`);
+      console.log(`  [isolated M08] status=${directRow.status} elapsed=${directRow.elapsedMs ?? '-'}ms tok/s=${directRow.tokPerSec ?? '-'} minAvail=${(directRow.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${directVer.pass}`);
 
       if (directGuard.stopReason === 'memory') {
         console.log(`  Skipping Altair checks for ${model.key} after RAM guard stop.`);
@@ -528,7 +512,8 @@ async function main() {
 
       // 2) Live Altair M08 (general control query)
       const snap2 = await snapshotHost();
-      const liveM08Guard = await withRamGuard((sig) => runAltairBridge(model, { text: m08Prompt, mode: 'chat', ephemeral: false, reset: true }, sig));
+      const liveM08Guard = await withRamGuard(monitor, (sig) => runAltairBridge(model, { text: m08Prompt, mode: 'chat', ephemeral: false, reset: true }, sig));
+      await cleanupTabs();
       const liveM08Ver = liveM08Guard.ok ? verifyM08(liveM08Guard.res.answer) : { pass: false };
       const liveM08Row = {
         phase: 'micropilot',
@@ -545,18 +530,20 @@ async function main() {
         stopReason: liveM08Guard.stopReason || null,
         error: liveM08Guard.error || null,
         minFreeRamBytes: liveM08Guard.minFreeRamBytes,
+        minFreeCommitBytes: liveM08Guard.minFreeCommitBytes,
         ...(liveM08Guard.ok ? liveM08Guard.res : {}),
         verification: liveM08Ver,
       };
       appendRecord(liveM08Row);
       summaryRows.push(liveM08Row);
-      console.log(`  [live M08] status=${liveM08Row.status} brain=${liveM08Row.brain ?? '-'} elapsed=${liveM08Row.elapsedMs ?? '-'}ms tok/s=${liveM08Row.tokPerSec ?? '-'} minRAM=${(liveM08Row.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${liveM08Ver.pass}`);
+      console.log(`  [live M08] status=${liveM08Row.status} brain=${liveM08Row.brain ?? '-'} elapsed=${liveM08Row.elapsedMs ?? '-'}ms tok/s=${liveM08Row.tokPerSec ?? '-'} minAvail=${(liveM08Row.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${liveM08Ver.pass}`);
 
       if (liveM08Guard.stopReason === 'memory') continue;
 
       // 3) Live Altair safe tool call (O01 obsidian_search)
       const snap3 = await snapshotHost();
-      const liveO01Guard = await withRamGuard((sig) => runAltairBridge(model, { text: o01LivePrompt, mode: 'chat', ephemeral: false, useVault: false, reset: true }, sig));
+      const liveO01Guard = await withRamGuard(monitor, (sig) => runAltairBridge(model, { text: o01LivePrompt, mode: 'chat', ephemeral: false, useVault: false, reset: true }, sig));
+      await cleanupTabs();
       const liveO01Ver = liveO01Guard.ok ? verifyO01Tool(liveO01Guard.res) : { pass: false };
       const liveO01Row = {
         phase: 'micropilot',
@@ -573,17 +560,18 @@ async function main() {
         stopReason: liveO01Guard.stopReason || null,
         error: liveO01Guard.error || null,
         minFreeRamBytes: liveO01Guard.minFreeRamBytes,
+        minFreeCommitBytes: liveO01Guard.minFreeCommitBytes,
         ...(liveO01Guard.ok ? liveO01Guard.res : {}),
         verification: liveO01Ver,
       };
       appendRecord(liveO01Row);
       summaryRows.push(liveO01Row);
-      console.log(`  [live O01 tool] status=${liveO01Row.status} tools=${(liveO01Ver.toolNames || []).join(',') || 'none'} elapsed=${liveO01Row.elapsedMs ?? '-'}ms tok/s=${liveO01Row.tokPerSec ?? '-'} minRAM=${(liveO01Row.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${liveO01Ver.pass}`);
+      console.log(`  [live O01 tool] status=${liveO01Row.status} tools=${(liveO01Ver.toolNames || []).join(',') || 'none'} elapsed=${liveO01Row.elapsedMs ?? '-'}ms tok/s=${liveO01Row.tokPerSec ?? '-'} minAvail=${(liveO01Row.minFreeRamBytes / 1024 ** 3).toFixed(2)}GiB pass=${liveO01Ver.pass}`);
 
       // 4) For E4B only, verify 5416d28 ephemeral memory_save block
       if (model.key === 'e4b') {
         const snap4 = await snapshotHost();
-        const ephGuard = await withRamGuard((sig) => runAltairBridge(model, { text: ephCheckPrompt, mode: 'chat', ephemeral: true, reset: true }, sig));
+        const ephGuard = await withRamGuard(monitor, (sig) => runAltairBridge(model, { text: ephCheckPrompt, mode: 'chat', ephemeral: true, reset: true }, sig));
         const vaultFiles = fs.readdirSync(BENCH_NOTES_DIR);
         const leaked = vaultFiles.some((f) => fs.readFileSync(path.join(BENCH_NOTES_DIR, f), 'utf8').includes('береза-77'));
         const ephRow = {
@@ -600,6 +588,7 @@ async function main() {
           status: ephGuard.ok ? 'ok' : 'error',
           error: ephGuard.error || null,
           minFreeRamBytes: ephGuard.minFreeRamBytes,
+          minFreeCommitBytes: ephGuard.minFreeCommitBytes,
           ...(ephGuard.ok ? ephGuard.res : {}),
           verification: { pass: ephGuard.ok && !leaked, leaked },
         };
@@ -631,6 +620,7 @@ async function main() {
     fs.writeFileSync(BENCH_REPORT, lines.join('\n') + '\n', 'utf8');
     console.log('\n[bench] Micropilot complete. Report written to ' + BENCH_REPORT);
   } finally {
+    monitor.stop();
     await stopBenchAltair(child);
     await unloadAllOllama();
   }

@@ -1,0 +1,47 @@
+[
+  {
+    "key": "26b",
+    "name": "hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0",
+    "ollamaName": "hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0",
+    "context": 32768,
+    "numCtx": 32768,
+    "digest": "69f07a8b6cc1",
+    "quant": "Q4_0"
+  },
+  {
+    "key": "e4b",
+    "name": "capri-e4b-stage9-v2:latest",
+    "ollamaName": "capri-e4b-stage9-v2:latest",
+    "context": 32768,
+    "numCtx": 32768,
+    "digest": "5d694681de03",
+    "quant": "Q4_K_M"
+  },
+  {
+    "key": "qwen36",
+    "name": "capri-qwen36-heretic:latest",
+    "ollamaName": "capri-qwen36-heretic:latest",
+    "context": 32768,
+    "numCtx": 32768,
+    "digest": "4e242e8f7367",
+    "quant": "Q4_K_S"
+  },
+  {
+    "key": "inkling_stock",
+    "name": "capri-inkling-stock:eff02",
+    "ollamaName": "capri-inkling-stock:eff02",
+    "context": 16384,
+    "numCtx": 16384,
+    "digest": "2b068a0d4982",
+    "quant": "UD-IQ3_XXS"
+  },
+  {
+    "key": "inkling_heretic",
+    "name": "capri-inkling-heretic:eff02",
+    "ollamaName": "capri-inkling-heretic:eff02",
+    "context": 10240,
+    "numCtx": 10240,
+    "digest": "9f3fc6ab979f",
+    "quant": "IQ4_XS"
+  }
+]

@@ -140,7 +140,9 @@ ollama.pin(brains.main);
 ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
 ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
 if (DEV && process.env.CAPRI_BENCH_MODELS === '1') {
-  for (const benchModel of Object.values(BENCH_MODELS)) ollama.setContextFor(benchModel, 16384);
+  for (const benchModel of Object.values(BENCH_MODELS)) {
+    ollama.setContextFor(benchModel, /heretic/i.test(benchModel) ? 10240 : 16384);
+  }
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -7650,6 +7652,7 @@ async function debugHandler(route, body) {
   if (route === 'models') {
     // which model she'd chat with, and why: what Ollama lists and what her config says
     const cfg = config.load(true);
+    if (!chatModels?.length) await refreshModels();
     return { ok: true, value: { chatModels, configured: cfg.chatModel, provider: cfg.provider, picked: pickModel(cfg), torIsolator: cfg.torIsolator === 'on' ? 'on' : 'off', config: config.file() } };
   }
   if (route === 'isolator') {
@@ -7731,6 +7734,10 @@ async function debugHandler(route, body) {
     const file = path.join(dir, `${(body.name || 'frame').replace(/[^\w-]/g, '')}.png`);
     fs.writeFileSync(file, image.toPNG());
     return { ok: true, file };
+  }
+  if (route === 'cleanup-tabs') {
+    const res = await capriBrowser.closeExtraHerTabs(browserOpts(config.load()));
+    return { ok: true, value: res };
   }
   throw new Error('unknown debug route');
 }

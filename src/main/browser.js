@@ -472,7 +472,16 @@ async function openSession(opts = {}) {
     tabs.add(tab);
     return tab;
   };
-  const done = async (page) => { tabs.delete(page); await Promise.resolve().then(() => page.close()).catch(() => {}); };
+  const done = async (page) => {
+    tabs.delete(page);
+    try {
+      const curUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+      if (/^https?:\/\//i.test(curUrl) && typeof page.goto === 'function') {
+        await Promise.resolve(page.goto('about:blank', { waitUntil: 'commit', timeout: 1500 })).catch(() => {});
+      }
+    } catch {}
+    await Promise.resolve().then(() => page.close()).catch(() => {});
+  };
   // a node that must be on Tor proves it first, from inside this very browser; else nothing is sent
   if (opts.verifyUrl) {
     const page = await pageFor();
@@ -984,13 +993,18 @@ async function openSession(opts = {}) {
   const readMany = async (urls, onRead) => {
     const links = [].concat(urls || []).map(String);
     let count = 0;
-    return Promise.all(links.map(async (url) => {
+    const readOne = async (url) => {
       onRead?.(url, count, links.length);
       const page = await read(url);
       if (page?.text && !page.blocked) count += 1;
       onRead?.(url, count, links.length);
       return page;
-    }));
+    };
+    if (!attached) return Promise.all(links.map(readOne));
+    // Sequential reading in the attached profile prevents Gecko from spawning 4-6 heavy content processes at once
+    const out = [];
+    for (const url of links) out.push(await readOne(url));
+    return out;
   };
   /** Results from a search page opened in this browser: [{ title, url, snippet, engine }]. engine 'ahmia': onion sites. */
   const search = async (query, { limit = 8, engine } = {}) => {
@@ -1165,7 +1179,37 @@ async function openForSignIn(url, opts = {}) {
   return ctx; // closed by you, with the window
 }
 
+/** Close temporary http(s) tabs inside Capri's own window, preserving WINDOW_MARK and kept Claude/Gemini tabs. */
+async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemini\.google\.com/i]) {
+  const port = Number(opts.port) || DEFAULT_PORT;
+  if (!kept.get(port) && opts.profile && !profileBusy(opts.profile)) return { closed: 0 };
+  let w = null;
+  let closed = 0;
+  try {
+    w = await herWindow(opts);
+    const hers = w.anchor?.mainFrame?.().browsingContext?.windowId;
+    const pages = await w.bc.pages().catch(() => []);
+    for (const p of pages) {
+      if (p === w.anchor) continue;
+      try {
+        const winId = p.mainFrame?.().browsingContext?.windowId;
+        if (hers && winId && winId !== hers) continue;
+        const rawUrl = String(p.url?.() || '');
+        if (!/^https?:\/\//i.test(rawUrl)) continue;
+        if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
+        if (keepPatterns.some((re) => re.test(rawUrl))) continue;
+        await p.goto('about:blank', { waitUntil: 'commit', timeout: 1500 }).catch(() => {});
+        await p.close().catch(() => {});
+        closed += 1;
+      } catch {}
+    }
+  } catch {} finally {
+    if (w) await w.release().catch(() => {});
+  }
+  return { closed };
+}
+
 module.exports = {
-  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
+  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
   engineOf, kindOf, classifyWebActionRisk, CHALLENGE, KNOWN, MODES,
 };

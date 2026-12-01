@@ -92,4 +92,17 @@ test('isolated runner keeps staged and streamed turns, resumes a completed datas
   const newRequests = requests.slice(56);
   assert.equal(newRequests.length, 8);
   assert(newRequests.every(payload => payload.model === models[0].name && payload.options.num_ctx === 16384));
+
+  const fiveModels = [
+    ...models.map(m => ({ ...m, context: 16384 })),
+    { name: 'capri-inkling-heretic:eff02', digest: 'abcdef123456', context: 10240 },
+  ];
+  models.push({ name: 'capri-inkling-heretic:eff02', digest: 'abcdef123456' });
+  await fs.unlink(subsetOutput);
+  await fs.writeFile(subset, JSON.stringify(fiveModels));
+  await exec(process.execPath, [args[0], '--run', input, subsetOutput, '--models', subset], { env });
+  const fiveRows = (await fs.readFile(subsetOutput, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(fiveRows.length, 20);
+  const a12Five = fiveRows.find(row => row.task === 'A12');
+  assert.deepEqual(a12Five.turns.slice(1).map(turn => turn.role), ['Диагност', 'Инженер', 'Проверяющий', 'Ведущая']);
 });

@@ -10,6 +10,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
 const ollama = require('../src/main/ollama');
+const { createRamMonitor, runWithRamGuard } = require('./bench-ram-guard');
 
 let models = [
   { name: 'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0', context: 32768, digest: '69f07a8b6cc1' },
@@ -135,8 +136,8 @@ async function chat(base, request, remainingMs, started, signal) {
 async function complete(base, job, started, signal) {
   const baseStages = job.task.stages ?? [job.task];
   const team = job.task.team;
-  const peers = team ? models.filter(model => model !== job.model) : [];
   const roles = ['Диагност', 'Инженер', 'Проверяющий'];
+  const peers = team ? models.filter(model => model !== job.model).slice(0, roles.length) : [];
   const stages = team ? [
     ...baseStages,
     ...peers.map((model, index) => ({ model, role: roles[index], task: team[index] })),
@@ -215,9 +216,8 @@ async function main() {
   } : readDataset(datasetPath);
   if (dataset.suite === 'altair-isolated-full-v1') assert.equal(dataset.cases.length, 120);
   if (customModels) {
-    assert.equal(dataset.suite, 'altair-isolated-pilot-v1', 'Custom models require the isolated pilot');
     models = readDataset(modelFile);
-    assert(Array.isArray(models) && models.length >= 1 && models.length <= 4, 'Expected one to four pilot models');
+    assert(Array.isArray(models) && models.length >= 1 && models.length <= 8, 'Expected one to eight models');
     assert.equal(new Set(models.map(model => model.name)).size, models.length, 'Duplicate pilot model');
     for (const model of models) {
       assert(typeof model.name === 'string' && model.name.trim() && /^[a-f0-9]{12,64}$/.test(model.digest)
@@ -256,10 +256,25 @@ async function main() {
   }
   const resumeProfile = { options: { num_batch: 32 }, timeoutMs: 900_000 };
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const unloadNonResident = async () => {
+    const { models: loaded = [] } = await (await send(base, '/api/ps', null, 6000)).json().catch(() => ({}));
+    for (const model of loaded) {
+      if (models.some(candidate => candidate.name === model.name) && !originallyResident.has(model.name)) {
+        await send(base, '/api/generate', { model: model.name, keep_alive: 0 }, 6000).catch(() => null);
+      }
+    }
+  };
+  const monitor = createRamMonitor();
   let failureStreak = 0;
   let snapshotBlock;
   let snapshot;
+  let lastModelName = null;
+  try {
   for (const job of pending) {
+    if (lastModelName && lastModelName !== job.model.name) {
+      await unloadNonResident();
+    }
+    lastModelName = job.model.name;
     const previous = results.get(job.key);
     if (previous?.attempt >= 2) continue;
     const row = { run, version, key: job.key, task: job.task.id, style: job.style, model: job.model,
@@ -271,46 +286,37 @@ async function main() {
     }
     if (snapshot) row.hostSnapshot = snapshot;
     const t = performance.now();
-    const memory = new AbortController();
-    let minimumFreeRamBytes = Infinity;
-    const checkMemory = () => {
-      const available = os.freemem();
-      minimumFreeRamBytes = Math.min(minimumFreeRamBytes, available);
-      guardMemory(memory, () => available);
-    };
-    checkMemory();
-    const watch = setInterval(checkMemory, 500);
-    try {
-      memory.signal.throwIfAborted();
+    const guarded = await runWithRamGuard(monitor, async (signal) => {
       const attempt = resume ? { ...job, task: { ...job.task, resumeOptions: resumeProfile.options,
         resumeTimeoutMs: resumeProfile.timeoutMs } } : job;
       if (resume) row.resumeProfile = resumeProfile;
-      Object.assign(row, await complete(base, attempt, t, memory.signal));
+      return complete(base, attempt, t, signal);
+    }, unloadNonResident);
+    if (guarded.ok) {
+      Object.assign(row, guarded.res);
       row.status = 'ok';
       failureStreak = 0;
-    } catch (error) {
+    } else {
       row.status = 'error';
-      row.error = String((memory.signal.reason ?? error).message);
-      if (memory.signal.aborted) row.stopReason = 'memory';
+      row.error = guarded.error;
+      if (guarded.stopReason === 'memory') row.stopReason = 'memory';
       failureStreak += 1;
-    } finally {
-      clearInterval(watch);
     }
-    row.minimumFreeRamBytes = minimumFreeRamBytes;
+    row.minimumFreeRamBytes = guarded.minAvailableBytes;
+    row.minAvailableBytes = guarded.minAvailableBytes;
+    row.minFreeCommitBytes = guarded.minFreeCommitBytes;
     row.elapsedMs = Math.round(performance.now() - t);
     fs.appendFileSync(outputPath, JSON.stringify(row) + '\n', { encoding: 'utf8', flush: true });
     results.set(row.key, row);
     console.log([row.key, row.status, row.elapsedMs + ' ms', row.error].filter(Boolean).join(' '));
     if (row.stopReason === 'memory') {
-      const { models: loaded } = await (await send(base, '/api/ps', null, 6000)).json();
-      for (const model of loaded) {
-        if (models.some(candidate => candidate.name === model.name) && !originallyResident.has(model.name)) {
-          await send(base, '/api/generate', { model: model.name, keep_alive: 0 }, 6000);
-        }
-      }
-      throw memory.signal.reason;
+      throw Object.assign(new Error(guarded.error), { code: 'BENCH_MEMORY_LIMIT' });
     }
     if (failureStreak >= 2) throw new Error('Stopped after two consecutive Ollama failures');
+  }
+  await unloadNonResident();
+  } finally {
+    monitor.stop();
   }
   const successful = [...results.values()].filter(row => row.status === 'ok').length;
   console.log('Completed ' + successful + ' of ' + jobs.length + ' isolated requests.');
