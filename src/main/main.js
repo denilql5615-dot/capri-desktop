@@ -2764,6 +2764,7 @@ function ensurePcToolsEngine() {
   if (pcToolsEngine) return pcToolsEngine;
   pcToolsEngine = new PcToolsEngine({
     artifactsDir: path.join(app.getPath('userData'), 'tools-artifacts'),
+    identifyMusic: (file) => { const id = musicIdentifier(); return id ? id(file) : Promise.resolve(null); },
   });
   return pcToolsEngine;
 }

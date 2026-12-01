@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const { describeMatch: musicIdDescribe } = require('./ears/music-id');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -377,6 +378,7 @@ class PcToolsEngine {
     this.existsImpl = typeof opts.existsImpl === 'function' ? opts.existsImpl : (p) => fs.existsSync(p);
     this.readdirImpl = typeof opts.readdirImpl === 'function' ? opts.readdirImpl : (p) => fs.readdirSync(p);
     this.paths = { ...DEFAULT_PATHS, ...(opts.paths || {}) };
+    this.identifyMusic = typeof opts.identifyMusic === 'function' ? opts.identifyMusic : null; // "what's playing" (ears/music-id)
     this.cacheTtlMs = Number.isFinite(Number(opts.cacheTtlMs)) ? Number(opts.cacheTtlMs) : CACHE_TTL_MS;
     this.artifactsDir = opts.artifactsDir || path.join(os.tmpdir(), 'capri-pc-tools');
     this.cache = null;
@@ -851,7 +853,12 @@ class PcToolsEngine {
       }
       const data = await res.json();
       // her ears add who spoke, the tone and the sounds, with a summary on top; Whisper gives the text alone
-      const text = String(data?.ears?.tagged || data?.text || '').trim();
+      let text = String(data?.ears?.tagged || data?.text || '').trim();
+      const music = data?.ears?.summary?.music;
+      if (!isPrivate && this.identifyMusic && music?.seconds >= 15) { // only the fingerprint leaves the PC
+        const track = await this.identifyMusic(wavPath).catch(() => null);
+        if (track) text = `Трек: ${musicIdDescribe(track)}\n${text}`;
+      }
       const wrappedText = sourceIsUrl
         ? `<<<UNTRUSTED_MEDIA_TRANSCRIPT source="${cleanUrl}">>>\n${text}\n<<<END_UNTRUSTED_MEDIA_TRANSCRIPT>>>`
         : text;
