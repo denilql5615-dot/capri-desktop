@@ -929,35 +929,6 @@ export const FALLBACK_DOCKER_STATUS = {
         critical: true,
       }),
     ],
-        port: 9001,
-        url: 'http://localhost:9001',
-        alwaysOn: true,
-      }),
-      makeFallbackDockerStack('srv-opennotebook', 'pc', 'OpenNotebook', 'Локальный NotebookLM и источник срезов памяти', {
-        containers: ['opennotebook-open_notebook-1', 'opennotebook-surrealdb-1'],
-        port: 8502,
-        url: 'http://127.0.0.1:8502',
-        alwaysOn: true,
-      }),
-      makeFallbackDockerStack('srv-presenton', 'pc', 'Presenton', 'Локальный AI-генератор презентаций (по требованию)', {
-        containers: ['presenton-presenton-1'],
-        port: 5000,
-        url: 'http://127.0.0.1:5000',
-      }),
-      makeFallbackDockerStack('srv-postiz', 'pc', 'Postiz + Temporal', 'SMM-планировщик и автопостинг (по требованию, ~2.4 ГБ)', {
-        containers: [
-          'postiz', 'temporal', 'temporal-ui', 'temporal-admin-tools',
-          'temporal-postgresql', 'temporal-elasticsearch', 'postiz-postgres', 'postiz-redis',
-        ],
-        port: 4007,
-        url: 'http://127.0.0.1:4007',
-      }),
-      makeFallbackDockerStack('srv-aperisolve', 'pc', 'AperiSolve + MCP', 'Анализ и стеганография изображений + MCP :5001 (по требованию)', {
-        containers: ['aperisolve-web', 'aperisolve-mcp', 'aperisolve-worker-1', 'aperisolve-cron', 'rq-dashboard', 'postgres', 'redis'],
-        port: 5000,
-        url: 'http://127.0.0.1:5000',
-      }),
-    ],
   },
   lenovo: {
     online: false,
@@ -974,7 +945,36 @@ export const FALLBACK_DOCKER_STATUS = {
           'penpot-penpot-frontend-1', 'penpot-penpot-backend-1', 'penpot-penpot-exporter-1',
           'penpot-penpot-admin-console-1', 'penpot-penpot-postgres-1', 'penpot-penpot-mcp-1',
           'penpot-penpot-mailpit-1', 'penpot-penpot-valkey-1',
-          makeFallbackDockerStack('srv-searxng', 'lenovo', 'SearXNG Поиск', 'Локальный метапоиск для веба Капри', {
+        ],
+        port: 9001,
+        url: 'http://localhost:9001',
+        alwaysOn: true,
+      }),
+      makeFallbackDockerStack('srv-opennotebook', 'lenovo', 'OpenNotebook', 'Локальный NotebookLM и источник срезов памяти', {
+        containers: ['opennotebook-open_notebook-1', 'opennotebook-surrealdb-1'],
+        port: 8502,
+        url: 'http://127.0.0.1:8502',
+        alwaysOn: true,
+      }),
+      makeFallbackDockerStack('srv-presenton', 'lenovo', 'Presenton', 'Локальный AI-генератор презентаций (по требованию)', {
+        containers: ['presenton-presenton-1'],
+        port: 5000,
+        url: 'http://127.0.0.1:5000',
+      }),
+      makeFallbackDockerStack('srv-postiz', 'lenovo', 'Postiz + Temporal', 'SMM-планировщик и автопостинг (по требованию, ~2.4 ГБ)', {
+        containers: [
+          'postiz', 'temporal', 'temporal-ui', 'temporal-admin-tools',
+          'temporal-postgresql', 'temporal-elasticsearch', 'postiz-postgres', 'postiz-redis',
+        ],
+        port: 4007,
+        url: 'http://127.0.0.1:4007',
+      }),
+      makeFallbackDockerStack('srv-aperisolve', 'lenovo', 'AperiSolve + MCP', 'Анализ и стеганография изображений + MCP :5001 (по требованию)', {
+        containers: ['aperisolve-web', 'aperisolve-mcp', 'aperisolve-worker-1', 'aperisolve-cron', 'rq-dashboard', 'postgres', 'redis'],
+        port: 5000,
+        url: 'http://127.0.0.1:5000',
+      }),
+      makeFallbackDockerStack('srv-searxng', 'lenovo', 'SearXNG Поиск', 'Локальный метапоиск для веба Капри', {
         containers: ['searxng-searxng-1'],
         port: 8888,
         url: 'http://192.168.0.107:8888',
