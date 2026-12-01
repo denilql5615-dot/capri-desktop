@@ -6,8 +6,6 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 
 const DEFAULT_WHISPER_URL = 'http://127.0.0.1:8765';
-const DEFAULT_AUDIO_SCRIPT = path.resolve(__dirname, '..', '..', 'scripts', 'capri-audio-events.py');
-const DEFAULT_AUDIO_MODEL_DIR = 'D:\\Capri\\tools\\audio-events\\ast-audioset-onnx';
 const MEDIA_TIMEOUT_MS = 120000;
 const SHORT_CLIP_MAX_SEC = 180;
 const WIN_FONT = 'C:/Windows/Fonts/consola.ttf';
@@ -38,9 +36,6 @@ function defaultBins() {
     ffmpegBin: findBin('C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe', 'ffmpeg'),
     ffprobeBin: findBin('C:\\ProgramData\\chocolatey\\bin\\ffprobe.exe', 'ffprobe'),
     ytDlpBin: findBin('yt-dlp', 'yt-dlp', path.join('Microsoft', 'WinGet', 'Links', 'yt-dlp.exe')),
-    pythonBin: process.platform === 'win32' ? 'py' : 'python3',
-    audioScript: DEFAULT_AUDIO_SCRIPT,
-    audioModelDir: DEFAULT_AUDIO_MODEL_DIR,
     whisperUrl: DEFAULT_WHISPER_URL,
   };
 }
@@ -209,8 +204,9 @@ async function extractContactSheets(videoFile, workDir, opts = {}) {
 }
 
 /**
- * Analyze audio track: extract 16kHz mono WAV, transcribe via Whisper (unless `skipWhisper`),
- * and tag music/SFX/laughter/groans via AudioSet ONNX (with ffmpeg silence fallback).
+ * Analyze the audio track: a 16 kHz mono WAV goes to her ears (ears/ — one request: who says what, the tone,
+ * the sounds around, music), or only for the sounds when the captions already gave the words (`skipWhisper`).
+ * The AST tagger that ran in Python next to Whisper is gone (2026-12-01): the ears' CED does it.
  */
 async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
   const bins = { ...defaultBins(), ...opts };
@@ -229,54 +225,62 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
     return { hasAudio: false, transcript: '', audioEvents: [] };
   }
 
-  const runWhisper = async () => {
-    if (opts.skipWhisper) return '';
+  const wantWords = !opts.skipWhisper;
+  const wantSounds = !opts.skipAudioEvents;
+  let data = null;
+  if (wantWords || (wantSounds && typeof opts.classifyAudio !== 'function')) {
     try {
-      const wavBuf = fs.readFileSync(wavPath);
       const form = new FormData();
-      form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'audio.wav');
+      form.append('file', new Blob([fs.readFileSync(wavPath)], { type: 'audio/wav' }), 'audio.wav');
       form.append('response_format', 'verbose_json');
-      const base = String(bins.whisperUrl || DEFAULT_WHISPER_URL).replace(/\/+$/, '');
-      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(45000),
-      });
-      if (!res?.ok) return '';
-      const data = await res.json();
-      if (Array.isArray(data?.segments) && data.segments.length) {
-        return data.segments
-          .map((seg) => `[${formatSec(seg.start)}] ${seg.speaker ? `${seg.speaker}: ` : ''}${String(seg.text || '').trim()}`)
-          .filter((l) => !/(] |: )$/.test(l))
-          .join('\n')
-          .slice(0, 7500);
-      }
-      return String(data?.text || '').trim().slice(0, 7500);
-    } catch {
-      return '';
-    }
-  };
-
-  const runAudioEvents = async () => {
-    if (opts.skipAudioEvents) return [];
+      form.append('mode', wantWords ? 'full' : 'sounds');
+      const base = String(bins.whisperUrl || DEFAULT_WHISPER_URL).replace(/\/+$/, '').replace(/\/v1$/, '');
+      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(180000) });
+      if (res?.ok) data = await res.json();
+    } catch {}
+  }
+  let transcript = '';
+  if (wantWords && data) {
+    transcript = Array.isArray(data.segments) && data.segments.length
+      ? data.segments
+        .filter((seg) => String(seg.text || '').trim())
+        .map((seg) => {
+          const who = seg.speaker ? `${seg.speaker}${seg.emotion ? ` (${seg.emotion})` : ''}: ` : '';
+          return `[${formatSec(seg.start)}] ${who}${String(seg.text).trim()}`;
+        })
+        .join('\n')
+        .slice(0, 7500)
+      : String(data.text || '').trim().slice(0, 7500);
+  }
+  let audioEvents = [];
+  if (wantSounds) {
     if (typeof opts.classifyAudio === 'function') {
       const custom = await opts.classifyAudio(wavPath).catch(() => null);
-      if (Array.isArray(custom?.events)) return custom.events;
+      if (Array.isArray(custom?.events)) audioEvents = custom.events;
+    } else if (Array.isArray(data?.events)) {
+      audioEvents = earsEvents(data.events);
     }
-    if (fs.existsSync(bins.audioScript) && fs.existsSync(path.join(bins.audioModelDir, 'model_quantized.onnx'))) {
-      try {
-        const { stdout } = await execImpl(bins.pythonBin, [
-          bins.audioScript, '--wav', wavPath, '--model-dir', bins.audioModelDir,
-        ], { timeout: 45000 });
-        const parsed = JSON.parse(stdout);
-        if (parsed?.ok && Array.isArray(parsed.events)) return parsed.events;
-      } catch {}
-    }
-    return [];
-  };
+  }
+  const music = data?.summary?.music || null;
+  if (wantSounds && music?.spans?.length) { // every reader of audioEvents (chat, phone, tools) sees the music line too
+    const bits = [music.genres.map((g) => g.label).join(', '), music.moods.length && `настроение: ${music.moods.map((m) => m.label).join(', ')}`,
+      music.parts.length && `слышно: ${music.parts.map((p) => p.label).join(', ')}`].filter(Boolean);
+    audioEvents.unshift({ startSec: music.spans[0].start, endSec: music.spans.at(-1).end,
+      labels: [{ tag: 'Music summary', ru: `музыка${bits.length ? ` — ${bits.join('; ')}` : ''}`, score: music.genres[0]?.score ?? 1 }] });
+  }
+  return { hasAudio: true, transcript, audioEvents, music };
+}
 
-  const [transcript, audioEvents] = await Promise.all([runWhisper(), runAudioEvents()]);
-  return { hasAudio: true, transcript, audioEvents };
+/** The ears' events ({ start, end, label, en, score }) in the shape formatAudioEvents reads. */
+function earsEvents(events) {
+  const byWindow = new Map();
+  for (const e of events) {
+    const k = `${e.start}-${e.end}`;
+    const w = byWindow.get(k) || { startSec: e.start, endSec: e.end, labels: [] };
+    w.labels.push({ tag: e.en || e.label, ru: e.label, score: e.score });
+    byWindow.set(k, w);
+  }
+  return [...byWindow.values()].sort((a, b) => a.startSec - b.startSec).slice(0, 40);
 }
 
 /**
@@ -302,6 +306,7 @@ async function analyzeLocalMedia(filePath, opts = {}) {
       hasAudio: audio.hasAudio,
       transcript: audio.transcript || '',
       audioEvents: audio.audioEvents || [],
+      music: audio.music || null,
     };
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -531,8 +536,6 @@ async function buildLabeledImageSheet(imagePaths, opts = {}) {
 
 module.exports = {
   DEFAULT_WHISPER_URL,
-  DEFAULT_AUDIO_SCRIPT,
-  DEFAULT_AUDIO_MODEL_DIR,
   defaultBins,
   execFilePromise,
   formatSec,

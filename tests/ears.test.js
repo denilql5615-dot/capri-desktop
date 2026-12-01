@@ -69,6 +69,23 @@ test('readEmotion: <unk> ignored, only a clear non-neutral emotion counts', () =
   assert.strictEqual(P.readEmotion([1, 0.9, 0.8, 1, 0.9, 0.8, 1, 0.9, 0], labels).clear, false); // unsure
 });
 
+test('music: genre, mood and instruments read from CED windows; they stay out of the sound list', () => {
+  const w = (start, tags) => ({ start, end: start + 2, tags: tags.map(([name, prob]) => ({ name, prob })) });
+  const m = P.describeMusic([
+    w(0, [['Speech', 0.9]]),
+    w(2, [['Music', 0.8], ['Heavy metal', 0.5], ['Electric guitar', 0.4], ['Angry music', 0.2]]),
+    w(4, [['Music', 0.7], ['Heavy metal', 0.3], ['Punk rock', 0.2], ['Electric guitar', 0.3]]),
+  ]);
+  assert.deepStrictEqual(m.spans, [{ start: 2, end: 6 }]);
+  assert.strictEqual(m.genres[0].label, 'метал');
+  assert.strictEqual(m.moods[0].label, 'злая');
+  assert.ok(m.parts.some((p) => p.label === 'электрогитара'));
+  assert.strictEqual(P.describeMusic([w(0, [['Music', 0.9]])]), null); // 2 s of music is not a song
+  assert.deepStrictEqual(P.keepEvents([{ name: 'Music', prob: 0.8 }, { name: 'Heavy metal', prob: 0.5 }]).map((e) => e.label), ['музыка']);
+  const { tagged } = P.describe({ duration: 6, segments: [], events: [], music: m });
+  assert.match(tagged, /Музыка: 4 с \(00:02\.0–00:06\.0\) — метал/);
+});
+
 test('readEmotion with calibration: the Russian head decides, neutral never counts as an emotion', () => {
   const labels = ['生气/angry', '厌恶/disgusted', '恐惧/fearful', '开心/happy', '中立/neutral', '其他/other', '难过/sad', '吃惊/surprised', '<unk>'];
   const inputs = ['angry', 'disgusted', 'fearful', 'happy', 'neutral', 'other', 'sad', 'surprised'];
