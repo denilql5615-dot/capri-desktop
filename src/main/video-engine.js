@@ -246,8 +246,8 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
       const data = await res.json();
       if (Array.isArray(data?.segments) && data.segments.length) {
         return data.segments
-          .map((seg) => `[${formatSec(seg.start)}] ${String(seg.text || '').trim()}`)
-          .filter((l) => !l.endsWith('] '))
+          .map((seg) => `[${formatSec(seg.start)}] ${seg.speaker ? `${seg.speaker}: ` : ''}${String(seg.text || '').trim()}`)
+          .filter((l) => !/(] |: )$/.test(l))
           .join('\n')
           .slice(0, 7500);
       }

@@ -67,16 +67,21 @@ const DEFAULTS = {
   pcReact: true,     // she reacts to your PC: the processor at full tilt, the battery, the network, a USB stick, a game (pc.js)
   watchScreen: false, // she looks at your screen now and then and says something about it (look.js)
   lookAsked: false,  // she told you what looking means (where the picture goes) and you said yes
-  // her voice (speech.js): Ctrl+Alt+V and you talk, Whisper writes it down, VoiceStudio says her answer
+  // her voice (speech.js): Ctrl+Alt+V and you talk, her ears write it down, VoiceStudio says her answer
   voice: {
     stt: true,
-    sttUrl: 'http://127.0.0.1:8765/v1', // local Whisper (services/whisper-server)
+    // what hears you: 'ears' (ears/: GigaAM-Multilingual-v2 + voices, sounds, emotions, on the processor) or
+    // 'whisper' (the old local server below, only if you pick it: it is not started otherwise)
+    sttEngine: 'ears',
+    earsDir: 'D:\\Capri\\models\\ears',
+    earsPort: 8766,
+    sttUrl: 'http://127.0.0.1:8765/v1', // local Whisper (services/whisper-server), with sttEngine 'whisper'
     sttModel: 'large-v3-turbo',
     sttLang: 'ru',
     // what Whisper should expect (its initial prompt): plain phrases with the names in them, as you say
     // them. Not a list of names: given one, it turns a short "да" into a whole command (speech.js).
     sttPrompt: 'Привет. Открой ютуб. Который час? Да. Нет. Давай, на час. Пусть Клод глянет, а Кодекс сделает таблицу.',
-    // she listens for her name ("Капри, …") all the time, through Whisper on this PC only: off until you say so
+    // she listens for her name ("Альтаир, …") all the time, through her ears on this PC only: off until you say so
     wake: false,
     tts: true,
     ttsUrl: 'http://127.0.0.1:3900/v1', // local VoiceStudio
