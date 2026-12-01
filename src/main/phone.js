@@ -1878,7 +1878,7 @@ class PhoneBridge {
               const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'}, ${sizeMb} МБ)]`];
               const customTrans = typeof this.d.transcribeMedia === 'function';
               const mediaRes = typeof this.d.analyzeVideo === 'function'
-                ? await this.d.analyzeVideo(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null)
+                ? await this.d.analyzeVideo(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans, identifyAllowed: !['private', 'nsfw', 'tor'].includes(String(body.mode || '')) }).catch(() => null)
                 : await videoEngine.analyzeLocalMedia(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null);
               if (isVideo && images.length < MAX_CHAT_IMAGES) {
                 let sheets = Array.isArray(mediaRes?.sheetsBase64) && mediaRes.sheetsBase64.length

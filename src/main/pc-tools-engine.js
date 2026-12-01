@@ -784,7 +784,7 @@ class PcToolsEngine {
     }
   }
 
-  async transcribeMedia({ source, outDir, whisperUrl = 'http://127.0.0.1:8765', isPrivate = false, progress } = {}) {
+  async transcribeMedia({ source, outDir, whisperUrl = 'http://127.0.0.1:8766', isPrivate = false, progress } = {}) { // 8766: her ears
     const rawSource = String(source || '').trim();
     if (!rawSource) {
       return { ok: false, error: 'Не указан локальный файл или URL для транскрибации.' };

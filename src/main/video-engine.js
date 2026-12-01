@@ -5,7 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const DEFAULT_WHISPER_URL = 'http://127.0.0.1:8765';
+const { describeMatch: musicIdDescribe } = require('./ears/music-id');
+const DEFAULT_WHISPER_URL = 'http://127.0.0.1:8766'; // her ears (ears/); the old Whisper sat on 8765
 const MEDIA_TIMEOUT_MS = 120000;
 const SHORT_CLIP_MAX_SEC = 180;
 const WIN_FONT = 'C:/Windows/Fonts/consola.ttf';
@@ -262,8 +263,11 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
     }
   }
   const music = data?.summary?.music || null;
+  if (music && music.seconds >= 15 && typeof opts.identifyMusic === 'function') {
+    try { music.track = await opts.identifyMusic(wavPath); } catch (err) { music.trackError = err.message; }
+  }
   if (wantSounds && music?.spans?.length) { // every reader of audioEvents (chat, phone, tools) sees the music line too
-    const bits = [music.genres.map((g) => g.label).join(', '), music.moods.length && `настроение: ${music.moods.map((m) => m.label).join(', ')}`,
+    const bits = [music.track && `трек: ${musicIdDescribe(music.track)}`, music.genres.map((g) => g.label).join(', '), music.moods.length && `настроение: ${music.moods.map((m) => m.label).join(', ')}`,
       music.parts.length && `слышно: ${music.parts.map((p) => p.label).join(', ')}`].filter(Boolean);
     audioEvents.unshift({ startSec: music.spans[0].start, endSec: music.spans.at(-1).end,
       labels: [{ tag: 'Music summary', ru: `музыка${bits.length ? ` — ${bits.join('; ')}` : ''}`, score: music.genres[0]?.score ?? 1 }] });
