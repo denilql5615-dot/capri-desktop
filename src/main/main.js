@@ -5244,6 +5244,7 @@ async function torReady(cfg) {
 }
 
 async function torSearch(q, cfg, how = {}) {
+  let howtoBrain = null;
   const endTor = torState.enterSession({ inChat: true });
   touchTor();
   let session = null;
@@ -5252,7 +5253,9 @@ async function torSearch(q, cfg, how = {}) {
   const dark = Boolean(how.dark) || Boolean(how.onion) || Boolean(onion) || tor.wantsDark(q);
   try {
     const roles = brains.ready(await ollama.models().catch(() => []));
+    howtoBrain = settleHowtoBrain(roles);
     const chat = async (messages, { howto } = {}) => {
+      if (howto) howtoBrain.raised = true;
       const model = await pickTorSearchModel({ cfg, roles, brains, ollama, llm, chatModels, howto });
       if (!model) {
         throw new Error('Нет локальной модели Ollama для ответа по результатам Tor (облачные модели для Tor запрещены).');
@@ -5320,7 +5323,21 @@ async function torSearch(q, cfg, how = {}) {
   } finally {
     if (session) await session.close();
     endTor();
+    await howtoBrain?.settle();
   }
+}
+
+// A "how to" search answer is written by the main brain (26B). Once the answer is out, the PC goes back
+// to the fast one — unless the main brain was already hers before the search: then it stays.
+function settleHowtoBrain(roles) {
+  const wasMain = Boolean(roles) && brains.mainActive();
+  const state = {
+    raised: false,
+    async settle() {
+      if (state.raised && !wasMain) await brains.release().catch(() => {});
+    },
+  };
+  return state;
 }
 
 // Her web for your agents (web-mcp.js): the same browser nodes she uses. 'main' refuses Tor/darknet/.onion
@@ -7370,14 +7387,17 @@ function registerIpc() {
       if (cfg.vaultSearch === false || hasSecret(q)) return;
       try { notes.appendSearch(notesDir(), { question: q, via, ...entry }); } catch (err) { console.warn('[capri] search log:', err.message); }
     };
+    let howtoBrain = null;
     try {
       const roles = brains.ready(await ollama.models().catch(() => []));
+      howtoBrain = settleHowtoBrain(roles);
       // browser-only: one session of her browser (your profile when set) for the search page and every page
       const getSession = async () => (session = session || await capriBrowser.openSession(browserOpts(cfg)));
       const said = await web.answer(q, {
         url: cfg.searxUrl,
         // a "how to" answer is steps from several pages: the main brain writes it, with room for them
         chat: async (messages, { howto } = {}) => {
+          if (roles && howto) howtoBrain.raised = true;
           const model = roles ? (howto ? await brains.use('main') : brains.current()) : cfg.chatModel;
           return ollama.chat({ model, messages, numPredict: howto ? 1200 : 500 }, () => {});
         },
@@ -7396,6 +7416,7 @@ function registerIpc() {
       if (browserOnly) return { error: `Не вышло через браузер: ${err.message}` }; // nothing goes around it
     } finally {
       if (session) await session.close();
+      await howtoBrain?.settle();
     }
     if (browserOnly) return { error: 'В браузере поиск ничего не нашёл.' };
     logSearch({ error: 'отдано тебе: открыт DuckDuckGo в браузере' });
