@@ -154,3 +154,15 @@ test('mergeSpeakerLines joins one voice turn; fitTranscript keeps the whole time
   assert.strictEqual(fs.readFileSync(fit.file, 'utf8'), long);
   assert.deepStrictEqual(fitTranscript('коротко', 3000), { text: 'коротко', file: '' });
 });
+
+test('analyzeMediaAudio reaches the ears for a recording of odd length (timeout must be an integer)', async () => {
+  const { analyzeMediaAudio } = require('../src/main/video-engine');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-len-'));
+  let asked = false;
+  const res = await analyzeMediaAudio(path.join(dir, 'in.mp4'), dir, {
+    execImpl: async (bin, args) => { fs.writeFileSync(args.at(-1), Buffer.alloc(32000 * 1227 + 17, 1)); return { stdout: '', stderr: '' }; },
+    fetchImpl: async () => { asked = true; return { ok: true, json: async () => ({ segments: [{ start: 0, end: 2, speaker: 'Голос 1', text: 'привет' }], events: [] }) }; },
+  });
+  assert.ok(asked, 'the ears were called');
+  assert.match(res.transcript, /привет/);
+});

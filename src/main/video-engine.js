@@ -247,7 +247,7 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
       const base = String(bins.whisperUrl || DEFAULT_WHISPER_URL).replace(/\/+$/, '').replace(/\/v1$/, '');
       // the ears run ~7x faster than real time on the CPU: give long files room (16 kHz mono = 32000 B/s)
       const audioSec = fs.statSync(wavPath).size / 32000;
-      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(Math.max(180000, audioSec * 400)) });
+      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(Math.round(Math.max(180000, audioSec * 400))) }); // an integer, or it throws
       if (res?.ok) data = await res.json();
     } catch {}
   }
@@ -464,7 +464,7 @@ async function watchVideo({
       }
       dlArgs.push(...ytCookieArgs(target, deps.ytCookiesFrom), '-o', videoFile, '--', target);
       try {
-        await execImpl(bins.ytDlpBin, dlArgs, { timeout: wholeForEars ? Math.max(MEDIA_TIMEOUT_MS, Math.min(duration, FULL_LISTEN_MAX_SEC) * 250) : MEDIA_TIMEOUT_MS });
+        await execImpl(bins.ytDlpBin, dlArgs, { timeout: wholeForEars ? Math.round(Math.max(MEDIA_TIMEOUT_MS, Math.min(duration, FULL_LISTEN_MAX_SEC) * 250)) : MEDIA_TIMEOUT_MS });
         downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
       } catch {
         // Direct fallback via ffmpeg for raw mp4/webm links
