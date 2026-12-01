@@ -160,3 +160,24 @@ test('ears host: real models hear a phrase', { skip: !(fs.existsSync(MODELS) && 
     ears.stop();
   }
 });
+
+test('speaker book: short pieces join a known voice, settle merges alike and momentary voices', () => {
+  const book = P.createSpeakerBook();
+  const a = book.assign([1, 0, 0], { len: 10 });
+  const b = book.assign([0, 1, 0], { len: 10 });
+  assert.notStrictEqual(a.id, b.id);
+  // a 1-second "yeah" leaning towards voice 1 does not found voice 3
+  assert.strictEqual(book.assign([0.6, 0.4, 0.69], { len: 1 }).id, a.id);
+  // a long piece unlike anyone is a new voice; a momentary one near voice 2 merges into it at the end
+  const c = book.assign([0, 0, 1], { len: 10 });
+  const d = book.assign([0.3, 0.4, -0.87], { len: 2.5 });
+  assert.strictEqual(new Set([a.id, b.id, c.id, d.id]).size, 4);
+  const map = book.settle();
+  assert.strictEqual(map[d.id], map[b.id]);
+  assert.deepStrictEqual([map[a.id], map[b.id], map[c.id]], ['Голос 1', 'Голос 2', 'Голос 3']);
+});
+
+test('keepEvents: named sounds from 0.45, unnamed AudioSet classes only when sure', () => {
+  const kept = P.keepEvents([{ name: 'Laughter', prob: 0.5 }, { name: 'Frog', prob: 0.4 }, { name: 'Mantra', prob: 0.49 }, { name: 'Groan', prob: 0.84 }, { name: 'Tambourine', prob: 0.61 }]);
+  assert.deepStrictEqual(kept.map((e) => e.en), ['Laughter', 'Groan', 'Tambourine']);
+});

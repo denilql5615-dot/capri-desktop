@@ -1244,7 +1244,10 @@ async function describeUploadedMedia(target) {
   }).filter(Boolean);
   if (sheets.length) lines.push('Кадры видео 3×3 с таймкодами (открой как картинки, чтобы посмотреть):', ...sheets.map((f) => `- ${f}`));
   else if (!isAudio) lines.push('Кадры достать не удалось (нет ffmpeg или файл битый).');
-  if (res?.transcript) lines.push(`Расшифровка речи:\n${res.transcript.slice(0, 6000)}`);
+  if (res?.transcript) {
+    const fit = videoEngine.fitTranscript(res.transcript, 6000);
+    lines.push(`Расшифровка речи${fit.file ? ` (выдержки по всей записи; полный текст: ${fit.file})` : ''}:\n${fit.text}`);
+  }
   else lines.push('Речи не разобрала (тишина, музыка или распознавание недоступно).');
   const events = videoEngine.formatAudioEvents(res?.audioEvents);
   if (events) lines.push(`Звуки и музыка:\n${events}`);
@@ -2765,6 +2768,7 @@ function ensurePcToolsEngine() {
   pcToolsEngine = new PcToolsEngine({
     artifactsDir: path.join(app.getPath('userData'), 'tools-artifacts'),
     identifyMusic: (file) => { const id = musicIdentifier(); return id ? id(file) : Promise.resolve(null); },
+    ytCookiesFrom: () => ytCookiesFrom(),
   });
   return pcToolsEngine;
 }
@@ -5524,6 +5528,14 @@ async function harnessWebResearch(args = {}, { node = 'main', journal = true, pr
   return res;
 }
 
+// yt-dlp borrows the cookies of her MAIN browser profile for YouTube (it is signed in; from the VPN's
+// address YouTube asks to "confirm you're not a bot"). Firefox-family profiles only; Tor never reaches here.
+function ytCookiesFrom(cfg = config.load()) {
+  const prof = cfg.capriBrowserProfile;
+  if (!prof || !fs.existsSync(path.join(prof, 'cookies.sqlite'))) return '';
+  return /camoufox|firefox|librewolf|waterfox|zen/i.test(`${cfg.capriBrowser} ${prof}`) ? `firefox:${prof}` : '';
+}
+
 async function harnessYtDlpDownload(rawUrl, { downloadsDir, maxBytes, progress } = {}) {
   const { ytDlpBin } = videoEngine.defaultBins();
   const limitMb = Math.max(1, Math.floor((maxBytes || 120 * 1024 * 1024) / (1024 * 1024)));
@@ -5538,6 +5550,7 @@ async function harnessYtDlpDownload(rawUrl, { downloadsDir, maxBytes, progress }
     '-f', 'best[height<=720][ext=mp4]/best[ext=mp4]/best[height<=720]/best',
     '-o', outTmpl,
     '--print', 'after_move:filepath',
+    ...videoEngine.ytCookieArgs(rawUrl, ytCookiesFrom()),
     rawUrl,
   ], { timeout: 90000 });
   const paths = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter((p) => p && fs.existsSync(p));
@@ -5581,6 +5594,7 @@ async function harnessWatchVideo({ url = '', source = '', liveSeconds = 20, node
     liveSeconds,
     progress,
     whisperUrl: speech.sttBase(cfg.voice),
+    ytCookiesFrom: isUrl ? ytCookiesFrom(cfg) : '',
     browserCapture: isUrl ? (targetUrl) => agentWeb.capturePlayer({ url: targetUrl, node: 'main' }) : null,
   });
 }
@@ -7246,7 +7260,10 @@ function registerIpc() {
                 const labels = mediaRes.sheetLabels?.length ? ` (${mediaRes.sheetLabels.join('; ')})` : '';
                 parts.push(`Контакт-листы кадров видео${labels} приложены картинками ${startIdx}–${hubImages.length}.`);
               }
-              if (mediaRes?.transcript) parts.push(`Расшифровка речи:\n${mediaRes.transcript.slice(0, 6000)}`);
+              if (mediaRes?.transcript) {
+                const fit = videoEngine.fitTranscript(mediaRes.transcript, 6000);
+                parts.push(`Расшифровка речи${fit.file ? ` (выдержки; полный текст: ${fit.file})` : ''}:\n${fit.text}`);
+              }
               else parts.push('Речи не разобрала (тишина, музыка или нет распознавания).');
               const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
               if (eventsText) parts.push(`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`);

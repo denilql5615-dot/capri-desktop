@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const { describeMatch: musicIdDescribe } = require('./ears/music-id');
+const { ytCookieArgs } = require('./video-engine');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -379,6 +380,7 @@ class PcToolsEngine {
     this.readdirImpl = typeof opts.readdirImpl === 'function' ? opts.readdirImpl : (p) => fs.readdirSync(p);
     this.paths = { ...DEFAULT_PATHS, ...(opts.paths || {}) };
     this.identifyMusic = typeof opts.identifyMusic === 'function' ? opts.identifyMusic : null; // "what's playing" (ears/music-id)
+    this.ytCookiesFrom = typeof opts.ytCookiesFrom === 'function' ? opts.ytCookiesFrom : () => ''; // yt-dlp --cookies-from-browser, YouTube only
     this.cacheTtlMs = Number.isFinite(Number(opts.cacheTtlMs)) ? Number(opts.cacheTtlMs) : CACHE_TTL_MS;
     this.artifactsDir = opts.artifactsDir || path.join(os.tmpdir(), 'capri-pc-tools');
     this.cache = null;
@@ -818,7 +820,7 @@ class PcToolsEngine {
         const outTemplate = path.join(workDir, 'download.%(ext)s');
         await this.execFileImpl(
           this.paths.ytDlpBin,
-          ['--no-playlist', '-x', '--audio-format', 'wav', '-o', outTemplate, '--', cleanUrl],
+          ['--no-playlist', '-x', '--audio-format', 'wav', ...ytCookieArgs(cleanUrl, this.ytCookiesFrom()), '-o', outTemplate, '--', cleanUrl],
           { timeout: MEDIA_TIMEOUT_MS },
         );
         const files = fs.readdirSync(workDir).map((f) => path.join(workDir, f));

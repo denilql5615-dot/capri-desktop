@@ -7,7 +7,13 @@
 
 const SR = 16000;
 const SPEAKER_MATCH = 0.5;   // CAM++ cosine: same voice at or above (EER threshold 0.41 on clean audiobooks; a margin for rooms)
-const EVENT_MIN = 0.35;      // CED probability to keep a sound
+const SHORT_PIECE = 2;       // seconds: a piece shorter than this cannot found a new voice on its own…
+const SHORT_MATCH = 0.3;     // …unless even its nearest known voice is below this cosine
+const MERGE_MATCH = 0.45;    // averaged prints of two "voices" this alike are one person
+const TINY_VOICE_SEC = 4;    // a voice heard this little joins its nearest neighbour (cosine ≥ SHORT_MATCH)
+const BLIP_VOICE_SEC = 1.5;  // a voice heard less than this in total always joins its nearest neighbour
+const EVENT_MIN = 0.6;       // CED probability to keep an unnamed sound (0.35 let frogs, quacks and mantras into a talk, 2026-12-01)
+const KNOWN_EVENT_MIN = 0.45; // …and a sound from EVENT_RU (laughter, cough, door…)
 const EMOTION_MIN = 0.7;     // emotion2vec is over-confident (1.00 on wrong guesses): only clear ones are said
 const QUIET_RMS = 0.005;     // a window this quiet has no sound worth tagging
 
@@ -123,22 +129,56 @@ const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] 
 function createSpeakerBook(enrolled = {}) {
   const named = Object.entries(enrolled).map(([name, v]) => ({ name, v: norm(v) }));
   const anon = [];
+  const absorb = (s, e, len) => { // a running mean keeps the voice stable over a long recording
+    for (let i = 0; i < e.length; i++) s.v[i] = (s.v[i] * s.n + e[i]) / (s.n + 1);
+    s.v = norm(s.v); s.n++; s.dur += len;
+  };
   return {
-    assign(embedding) {
+    /** len: the piece's seconds. A short piece ("ok", "yeah") carries too little voice to found a new
+     * speaker: it goes to the nearest known voice unless it is clearly someone else (2026-12-01: a
+     * 20-minute talk of 3 people came out as 10 voices). */
+    assign(embedding, { len = 3 } = {}) {
       const e = norm(embedding);
       let best = null;
       for (const s of named) { const c = cos(s.v, e); if (c >= SPEAKER_MATCH && (!best || c > best.c)) best = { id: s.name, name: s.name, c }; }
       if (best) return { id: best.id, name: best.name, sim: +best.c.toFixed(2) };
-      for (const s of anon) {
-        const c = cos(s.v, e);
-        if (c >= SPEAKER_MATCH) { // a running mean keeps the voice stable over a long recording
-          for (let i = 0; i < e.length; i++) s.v[i] = (s.v[i] * s.n + e[i]) / (s.n + 1);
-          s.v = norm(s.v); s.n++;
-          return { id: s.id, name: null, sim: +c.toFixed(2) };
+      let near = null;
+      for (const s of anon) { const c = cos(s.v, e); if (!near || c > near.c) near = { s, c }; }
+      if (near && (near.c >= SPEAKER_MATCH || (len < SHORT_PIECE && near.c >= SHORT_MATCH))) {
+        absorb(near.s, e, len);
+        return { id: near.s.id, name: null, sim: +near.c.toFixed(2) };
+      }
+      const id = `Голос ${anon.length + 1}`; anon.push({ id, v: e, n: 1, dur: len });
+      return { id, name: null, sim: 1 };
+    },
+    /** After the whole recording: voices whose averaged prints turned out alike are one person, and a
+     * voice heard for only a moment joins its nearest neighbour. Returns old id -> final id ("Голос N"
+     * renumbered in order of appearance); named voices stay as they are. */
+    settle() {
+      const parent = new Map(anon.map((s) => [s.id, s]));
+      const root = (s) => { while (parent.get(s.id) !== s) s = parent.get(s.id); return s; };
+      for (let changed = true; changed;) {
+        changed = false;
+        const live = anon.filter((s) => root(s) === s);
+        let pair = null;
+        for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
+          const c = cos(live[i].v, live[j].v);
+          const tiny = Math.min(live[i].dur, live[j].dur) < TINY_VOICE_SEC;
+          const blip = Math.min(live[i].dur, live[j].dur) < BLIP_VOICE_SEC; // under 1.5 s in all: too little voice to be anyone new
+          if ((c >= MERGE_MATCH || (tiny && c >= SHORT_MATCH) || blip) && (!pair || c > pair.c)) pair = { a: live[i], b: live[j], c };
+        }
+        if (pair) {
+          const [keep, gone] = pair.a.dur >= pair.b.dur ? [pair.a, pair.b] : [pair.b, pair.a];
+          const n = keep.n + gone.n;
+          for (let k = 0; k < keep.v.length; k++) keep.v[k] = (keep.v[k] * keep.n + gone.v[k] * gone.n) / n;
+          keep.v = norm(keep.v); keep.n = n; keep.dur += gone.dur;
+          parent.set(gone.id, keep); changed = true;
         }
       }
-      const id = `Голос ${anon.length + 1}`; anon.push({ id, v: e, n: 1 });
-      return { id, name: null, sim: 1 };
+      const order = []; const map = {};
+      for (const s of anon) { const r = root(s); if (!order.includes(r)) order.push(r); }
+      for (const s of anon) map[s.id] = `Голос ${order.indexOf(root(s)) + 1}`;
+      return map;
     },
   };
 }
@@ -159,7 +199,10 @@ function joinPieces(pieces, { maxGap = 0.8, maxLen = 25 } = {}) {
 /** CED top-k for a window -> the sounds worth naming. */
 function keepEvents(tags, min = EVENT_MIN) {
   return (tags || [])
-    .filter((t) => t.prob >= min && !NOT_EVENTS.has(String(t.name).toLowerCase()) && !MUSIC_DETAIL.has(String(t.name).toLowerCase()))
+    // sounds we know and name (laughter, cough, door…) count from KNOWN_EVENT_MIN; the rest of AudioSet's
+    // 527 classes only when CED is sure (a frog or a mantra at 0.4 in a talk is noise)
+    .filter((t) => t.prob >= (EVENT_RU[String(t.name).toLowerCase()] ? Math.min(min, KNOWN_EVENT_MIN) : min)
+      && !NOT_EVENTS.has(String(t.name).toLowerCase()) && !MUSIC_DETAIL.has(String(t.name).toLowerCase()))
     .map((t) => ({ label: EVENT_RU[String(t.name).toLowerCase()] || String(t.name).toLowerCase(), en: t.name, score: +t.prob.toFixed(2) }));
 }
 

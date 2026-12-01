@@ -129,7 +129,7 @@ async function analyze(samples, mode) {
     const len = p.samples.length / P.SR;
     const emotion = len >= 1 ? emotionOf(p.samples) : Promise.resolve(null); // runs in the other process meanwhile
     const t = text(p.samples);
-    const who = p.emb ? book.assign(p.emb) : null;
+    const who = p.emb ? book.assign(p.emb, { len }) : null;
     const e = await emotion;
     const end = p.start + len;
     segments.push({
@@ -139,6 +139,8 @@ async function analyze(samples, mode) {
       events: events.filter((x) => x.start < end && x.end > p.start).map(({ label, score }) => ({ label, score })),
     });
   }
+  const remap = book.settle(); // second pass: alike voices are one person, a voice heard a moment joins its neighbour
+  for (const s of segments) if (s.speaker && !s.speaker_name && remap[s.speaker]) s.speaker = remap[s.speaker];
   const { summary, tagged } = P.describe({ duration, segments: segments.filter((s) => s.text), events, music });
   return { text: segments.map((s) => s.text).filter(Boolean).join(' '), duration, segments, events, summary, tagged };
 }
@@ -161,7 +163,27 @@ function send(res, code, body, type = 'application/json; charset=utf-8') {
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
+// onnxruntime keeps the arenas a long file grew (1.6 -> 3.9 GB after a 20-minute video, 2026-12-01) and
+// never gives them back. So after a heavy file, once idle, the ears restart themselves (~5 s)
+// (with the emotion child); index.js brings them back at once (exit code REFRESH_CODE is not a crash).
+const HEAVY_SEC = 300;
+const REFRESH_IDLE_MS = 90000;
+const REFRESH_CODE = 75;
+let heavySince = 0;
+let refreshTimer = null;
+function armRefresh() {
+  clearTimeout(refreshTimer);
+  if (!heavySince) return;
+  refreshTimer = setTimeout(() => {
+    console.log('[ears] refresh after a heavy file'); process.exit(REFRESH_CODE); // the emotion child (1.7 GB after 20 min) goes with it
+    heavySince = 0;
+  }, REFRESH_IDLE_MS);
+  refreshTimer.unref?.();
+}
+
 const server = http.createServer(async (req, res) => {
+  clearTimeout(refreshTimer); // a new request: not idle
+  res.on('finish', armRefresh);
   const url = new URL(req.url, 'http://ears');
   try {
     if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, emotion: Boolean(emoLabels), emotion_calibrated: emoCal?.kind || null, load_ms: loadMs, ced: path.basename(cedDir) });
@@ -171,6 +193,8 @@ const server = http.createServer(async (req, res) => {
       const samples = await fileSamples(fd);
       const mode = ['wake', 'command', 'full', 'sounds'].includes(fd.get('mode')) ? fd.get('mode') : 'full';
       const r = await serial(() => analyze(samples, mode));
+      if (samples.length / P.SR > HEAVY_SEC) heavySince = Date.now();
+      armRefresh();
       const fmt = String(fd.get('response_format') || 'json');
       if (fmt === 'text') return send(res, 200, r.text, 'text/plain; charset=utf-8');
       if (fmt === 'verbose_json') return send(res, 200, { task: 'transcribe', language: 'ru', ...r, segments: (r.segments || []).map((s, id) => ({ id, ...s })) });
