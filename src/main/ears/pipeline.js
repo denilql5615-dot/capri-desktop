@@ -11,6 +11,7 @@ const SHORT_PIECE = 2;       // seconds: a piece shorter than this cannot found 
 const SHORT_MATCH = 0.3;     // …unless even its nearest known voice is below this cosine
 const MERGE_MATCH = 0.45;    // averaged prints of two "voices" this alike are one person
 const TINY_VOICE_SEC = 4;    // a voice heard this little joins its nearest neighbour (cosine ≥ SHORT_MATCH)
+const BLIP_VOICE_SEC = 1.5;  // a voice heard less than this in total always joins its nearest neighbour
 const EVENT_MIN = 0.6;       // CED probability to keep an unnamed sound (0.35 let frogs, quacks and mantras into a talk, 2026-12-01)
 const KNOWN_EVENT_MIN = 0.45; // …and a sound from EVENT_RU (laughter, cough, door…)
 const EMOTION_MIN = 0.7;     // emotion2vec is over-confident (1.00 on wrong guesses): only clear ones are said
@@ -163,7 +164,8 @@ function createSpeakerBook(enrolled = {}) {
         for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
           const c = cos(live[i].v, live[j].v);
           const tiny = Math.min(live[i].dur, live[j].dur) < TINY_VOICE_SEC;
-          if ((c >= MERGE_MATCH || (tiny && c >= SHORT_MATCH)) && (!pair || c > pair.c)) pair = { a: live[i], b: live[j], c };
+          const blip = Math.min(live[i].dur, live[j].dur) < BLIP_VOICE_SEC; // under 1.5 s in all: too little voice to be anyone new
+          if ((c >= MERGE_MATCH || (tiny && c >= SHORT_MATCH) || blip) && (!pair || c > pair.c)) pair = { a: live[i], b: live[j], c };
         }
         if (pair) {
           const [keep, gone] = pair.a.dur >= pair.b.dur ? [pair.a, pair.b] : [pair.b, pair.a];
