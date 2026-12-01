@@ -9,7 +9,16 @@ const { describeMatch: musicIdDescribe } = require('./ears/music-id');
 const DEFAULT_WHISPER_URL = 'http://127.0.0.1:8766'; // her ears (ears/); the old Whisper sat on 8765
 const MEDIA_TIMEOUT_MS = 120000;
 const SHORT_CLIP_MAX_SEC = 180;
+const FULL_LISTEN_MAX_SEC = 2 * 3600; // no captions: the ears hear up to two hours of a video
 const WIN_FONT = 'C:/Windows/Fonts/consola.ttf';
+
+// YouTube answers the VPN's address with "sign in to confirm you're not a bot"; her MAIN browser profile
+// is signed in, so yt-dlp borrows its cookies, for YouTube links only (Danyal 2026-12-01).
+const YT_HOST = /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$/i;
+function ytCookieArgs(target, cookiesFrom) {
+  if (!cookiesFrom) return [];
+  try { return YT_HOST.test(new URL(String(target)).hostname) ? ['--cookies-from-browser', String(cookiesFrom)] : []; } catch { return []; }
+}
 
 function execFilePromise(bin, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -51,7 +60,7 @@ function formatSec(sec) {
 }
 
 /** Parse WebVTT / SRT subtitle content into compact deduplicated `[MM:SS] line` text. */
-function parseSubtitles(raw, { maxChars = 7500 } = {}) {
+function parseSubtitles(raw, { maxChars = 400000 } = {}) { // whole captions; readers fit them (fitTranscript)
   const lines = String(raw || '').replace(/\r/g, '').split('\n');
   const out = [];
   let curTs = '';
@@ -236,22 +245,18 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
       form.append('response_format', 'verbose_json');
       form.append('mode', wantWords ? 'full' : 'sounds');
       const base = String(bins.whisperUrl || DEFAULT_WHISPER_URL).replace(/\/+$/, '').replace(/\/v1$/, '');
-      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(180000) });
+      // the ears run ~7x faster than real time on the CPU: give long files room (16 kHz mono = 32000 B/s)
+      const audioSec = fs.statSync(wavPath).size / 32000;
+      const res = await fetchImpl(`${base}/v1/audio/transcriptions`, { method: 'POST', body: form, signal: AbortSignal.timeout(Math.max(180000, audioSec * 400)) });
       if (res?.ok) data = await res.json();
     } catch {}
   }
   let transcript = '';
   if (wantWords && data) {
+    // the whole talk (no 7500 cap since 2026-12-01: a 20-minute video lost its second half); readers fit it with fitTranscript
     transcript = Array.isArray(data.segments) && data.segments.length
-      ? data.segments
-        .filter((seg) => String(seg.text || '').trim())
-        .map((seg) => {
-          const who = seg.speaker ? `${seg.speaker}${seg.emotion ? ` (${seg.emotion})` : ''}: ` : '';
-          return `[${formatSec(seg.start)}] ${who}${String(seg.text).trim()}`;
-        })
-        .join('\n')
-        .slice(0, 7500)
-      : String(data.text || '').trim().slice(0, 7500);
+      ? mergeSpeakerLines(data.segments)
+      : String(data.text || '').trim();
   }
   let audioEvents = [];
   if (wantSounds) {
@@ -273,6 +278,50 @@ async function analyzeMediaAudio(mediaFile, workDir, opts = {}) {
       labels: [{ tag: 'Music summary', ru: `музыка${bits.length ? ` — ${bits.join('; ')}` : ''}`, score: music.genres[0]?.score ?? 1 }] });
   }
   return { hasAudio: true, transcript, audioEvents, music };
+}
+
+/** One line per turn: consecutive segments of the same voice (and tone) join, so a long talk stays readable. */
+function mergeSpeakerLines(segments) {
+  const turns = [];
+  for (const seg of segments) {
+    const text = String(seg.text || '').trim();
+    if (!text) continue;
+    const who = seg.speaker ? `${seg.speaker}${seg.emotion ? ` (${seg.emotion})` : ''}` : '';
+    const last = turns.at(-1);
+    if (last && last.who === who && seg.start - last.end < 3) { last.text += ` ${text}`; last.end = seg.end ?? seg.start; continue; }
+    turns.push({ who, start: seg.start, end: seg.end ?? seg.start, text });
+  }
+  return turns.map((t) => `[${formatSec(t.start)}] ${t.who ? `${t.who}: ` : ''}${t.text}`).join('\n');
+}
+
+/**
+ * Fit a transcript into a model's budget. Short ones pass whole; a long one is saved in full to a file
+ * (the path goes to the model) and shown as evenly spaced excerpts over the whole timeline, so the end
+ * of a video is never cut away.
+ */
+function fitTranscript(text, max = 6500, { saveDir = path.join(os.tmpdir(), 'capri-transcripts') } = {}) {
+  const full = String(text || '');
+  if (full.length <= max) return { text: full, file: '' };
+  let file = '';
+  try {
+    fs.mkdirSync(saveDir, { recursive: true });
+    file = path.join(saveDir, `transcript-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`);
+    fs.writeFileSync(file, full, 'utf8');
+  } catch { file = ''; }
+  const lines = full.split('\n');
+  const parts = 6;
+  const per = Math.floor((max - 200) / parts);
+  const out = [];
+  for (let p = 0; p < parts; p += 1) {
+    let i = Math.floor((p * lines.length) / parts);
+    const end = Math.floor(((p + 1) * lines.length) / parts);
+    let chunk = '';
+    for (; i < end && chunk.length + lines[i].length < per; i += 1) chunk += `${lines[i]}\n`;
+    if (!chunk && i < end) chunk = `${lines[i].slice(0, per)}…\n`;
+    out.push(chunk.trimEnd());
+    if (p < parts - 1) out.push('[… пропуск …]');
+  }
+  return { text: out.join('\n'), file };
 }
 
 /** The ears' events ({ start, end, label, en, score }) in the shape formatAudioEvents reads. */
@@ -357,7 +406,7 @@ async function watchVideo({
         const { stdout } = await execImpl(bins.ytDlpBin, [
           '--no-playlist', '--skip-download', '--write-subs', '--write-auto-subs',
           '--sub-langs', 'ru.*,ru,en.*,en', '--sub-format', 'vtt/srt',
-          '--dump-single-json', '-o', subTpl, '--', target,
+          '--dump-single-json', '-o', subTpl, ...ytCookieArgs(target, deps.ytCookiesFrom), '--', target,
         ], { timeout: 30000 });
         meta = JSON.parse(stdout);
         const subFile = fs.readdirSync(workDir).find((f) => /\.(?:vtt|srt)$/i.test(f));
@@ -377,7 +426,7 @@ async function watchVideo({
       if (!streamUrl) {
         try {
           const { stdout } = await execImpl(bins.ytDlpBin, [
-            '--no-playlist', '-g', '-f', 'best[height<=480]/best', '--', target,
+            '--no-playlist', '-g', '-f', 'best[height<=480]/best', ...ytCookieArgs(target, deps.ytCookiesFrom), '--', target,
           ], { timeout: 25000 });
           streamUrl = String(stdout).split(/\r?\n/).find((l) => /^https?:\/\//i.test(l.trim()))?.trim() || '';
         } catch {}
@@ -400,17 +449,22 @@ async function watchVideo({
       }
     } else {
       progress?.({ phase: 'media', text: 'Забираю лёгкий видеопоток (<=480p) для кадров и звука' });
+      // With captions the words are known: a short clip is enough for frames and sounds. Without them the ears
+      // must hear the whole thing (up to FULL_LISTEN_MAX_SEC), so the whole video comes, smaller (360p).
+      const duration = Number(meta?.duration || 0);
+      const wholeForEars = !subtitleText && duration > SHORT_CLIP_MAX_SEC;
+      const h = wholeForEars ? 360 : 480;
       const dlArgs = [
-        '--no-playlist', '--max-filesize', '120M',
-        '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best',
+        '--no-playlist', '--max-filesize', wholeForEars ? '400M' : '120M',
+        '-f', `bestvideo[height<=${h}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${h}][ext=mp4]/best[height<=${h}]/best`,
         '--merge-output-format', 'mp4',
       ];
-      if (Number(meta?.duration || 0) > SHORT_CLIP_MAX_SEC) {
-        dlArgs.push('--download-sections', `*0-${SHORT_CLIP_MAX_SEC}`);
+      if (duration > (wholeForEars ? FULL_LISTEN_MAX_SEC : SHORT_CLIP_MAX_SEC)) {
+        dlArgs.push('--download-sections', `*0-${wholeForEars ? FULL_LISTEN_MAX_SEC : SHORT_CLIP_MAX_SEC}`);
       }
-      dlArgs.push('-o', videoFile, '--', target);
+      dlArgs.push(...ytCookieArgs(target, deps.ytCookiesFrom), '-o', videoFile, '--', target);
       try {
-        await execImpl(bins.ytDlpBin, dlArgs, { timeout: MEDIA_TIMEOUT_MS });
+        await execImpl(bins.ytDlpBin, dlArgs, { timeout: wholeForEars ? Math.max(MEDIA_TIMEOUT_MS, Math.min(duration, FULL_LISTEN_MAX_SEC) * 250) : MEDIA_TIMEOUT_MS });
         downloadedOk = fs.existsSync(videoFile) && fs.statSync(videoFile).size > 1000;
       } catch {
         // Direct fallback via ffmpeg for raw mp4/webm links
@@ -478,7 +532,7 @@ async function watchVideo({
       return { ok: false, error: 'Не удалось извлечь видеопоток или кадры (возможно DRM, закрытый доступ или проверка «не робот»).' };
     }
 
-    progress?.({ phase: 'media', text: 'Нарезаю контакт-лист кадров и анализирую звук (Whisper + AudioSet)' });
+    progress?.({ phase: 'media', text: subtitleText ? 'Нарезаю кадры, уши слушают звуки и музыку' : 'Нарезаю кадры, уши слушают речь, голоса, звуки и музыку' });
     const skipWhisper = Boolean(subtitleText);
     const skipAudioEvents = !preferAudioEvents;
     const analysis = await analyzeLocalMedia(videoFile, { ...deps, skipWhisper, skipAudioEvents });
@@ -540,6 +594,9 @@ async function buildLabeledImageSheet(imagePaths, opts = {}) {
 
 module.exports = {
   DEFAULT_WHISPER_URL,
+  ytCookieArgs,
+  fitTranscript,
+  mergeSpeakerLines,
   defaultBins,
   execFilePromise,
   formatSec,

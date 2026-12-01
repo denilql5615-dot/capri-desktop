@@ -11,6 +11,7 @@ const {
   formatAudioEvents,
   watchVideo,
   analyzeLocalMedia,
+  ytCookieArgs,
 } = require('../src/main/video-engine');
 
 test('parseSubtitles removes VTT headers, duplicate rolling lines, and keeps timestamps', () => {
@@ -109,4 +110,47 @@ test('watchVideo extracts subtitles first without forcing Whisper and falls back
 test('analyzeLocalMedia returns clean error when file does not exist', async () => {
   const res = await analyzeLocalMedia('Z:\\no\\such\\video.mp4');
   assert.equal(res.ok, false);
+});
+
+test('ytCookieArgs lends the browser cookies to YouTube links only', () => {
+  const from = 'firefox:C:/profiles/main';
+  assert.deepEqual(ytCookieArgs('https://www.youtube.com/watch?v=x', from), ['--cookies-from-browser', from]);
+  assert.deepEqual(ytCookieArgs('https://youtu.be/x', from), ['--cookies-from-browser', from]);
+  assert.deepEqual(ytCookieArgs('https://m.youtube.com/shorts/x', from), ['--cookies-from-browser', from]);
+  assert.deepEqual(ytCookieArgs('https://vimeo.com/1', from), []);
+  assert.deepEqual(ytCookieArgs('https://evil-youtube.com/watch', from), []);
+  assert.deepEqual(ytCookieArgs('https://www.youtube.com/watch?v=x', ''), []);
+  assert.deepEqual(ytCookieArgs('not a url', from), []);
+});
+
+test('watchVideo passes the cookies to every yt-dlp call for a YouTube link', async () => {
+  const seen = [];
+  await watchVideo({
+    url: 'https://www.youtube.com/watch?v=abc',
+    ytCookiesFrom: 'firefox:P',
+    ytDlpBin: 'yt-dlp',
+    execImpl: async (bin, args) => { if (bin === 'yt-dlp') seen.push(args); throw new Error('stop'); },
+  });
+  assert.ok(seen.length >= 1);
+  for (const args of seen) {
+    const i = args.indexOf('--cookies-from-browser');
+    assert.ok(i >= 0 && args[i + 1] === 'firefox:P' && i < args.indexOf('--'), 'cookies go before the URL separator');
+  }
+});
+
+test('mergeSpeakerLines joins one voice turn; fitTranscript keeps the whole timeline and saves the full text', () => {
+  const { mergeSpeakerLines, fitTranscript } = require('../src/main/video-engine');
+  const t = mergeSpeakerLines([
+    { start: 1, end: 3, speaker: 'Голос 1', text: 'Привет.' },
+    { start: 3.5, end: 6, speaker: 'Голос 1', text: 'Как дела?' },
+    { start: 7, end: 9, speaker: 'Голос 2', text: 'Норм.' },
+  ]);
+  assert.strictEqual(t, '[00:01] Голос 1: Привет. Как дела?\n[00:07] Голос 2: Норм.');
+  const long = Array.from({ length: 600 }, (_, i) => `[${i}] строка номер ${i} с каким-то текстом`).join('\n');
+  const fit = fitTranscript(long, 3000, { saveDir: fs.mkdtempSync(path.join(os.tmpdir(), 'fit-')) });
+  assert.ok(fit.text.length <= 3000);
+  assert.match(fit.text, /\[0\] /);
+  assert.match(fit.text, /\[5\d\d\] /, 'the last part of the video is represented');
+  assert.strictEqual(fs.readFileSync(fit.file, 'utf8'), long);
+  assert.deepStrictEqual(fitTranscript('коротко', 3000), { text: 'коротко', file: '' });
 });

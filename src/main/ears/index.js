@@ -42,7 +42,9 @@ function ensure(voice = {}, { dataDir } = {}) {
     proc.on('exit', (code) => {
       clearTimeout(timer);
       if (child === proc) { child = null; ready = null; }
-      if (code) {
+      if (code === 75) { // the ears' planned refresh after a heavy file (ears-host.js): back at once, not counted
+        setTimeout(() => ensure(voice, { dataDir }), 500);
+      } else if (code) {
         last = { ok: false, error: `уши остановились (${code}) ${tail.replace(/\s+/g, ' ').slice(-300)}`.trim() };
         console.warn('[capri] ears:', last.error);
         const now = Date.now();

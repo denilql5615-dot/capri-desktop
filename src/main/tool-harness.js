@@ -10,7 +10,7 @@ const { activityLogo } = require('./activity-logos');
 const { PHONE_MODULES_CATALOG } = require('./phone-control-engine');
 const { PC_TOOLS_CATALOG, LENOVO_BRIDGES_CATALOG } = require('./pc-tools-engine');
 const { classifyWebActionRisk } = require('./browser');
-const { formatAudioEvents, formatSec } = require('./video-engine');
+const { formatAudioEvents, formatSec, fitTranscript } = require('./video-engine');
 
 const PROGRESS_INTERVAL_MS = 500;
 
@@ -1138,10 +1138,11 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           return { ok: false, output: res?.error || 'Не удалось разобрать видео.', error: res?.error || 'Video watch failed' };
         }
         const eventsText = formatAudioEvents(res.audioEvents);
+        const fit = fitTranscript(res.transcript, 12000);
         const lines = [
           `Видео: ${res.title || target}${res.uploader ? ` · автор: ${res.uploader}` : ''}${res.durationSec ? ` · длительность: ${formatSec(res.durationSec)}` : ''}${res.isLive ? ` [LIVE-срез ${res.liveSliceSec || 20}с]` : ''}`,
           ...(Array.isArray(res.sheetLabels) && res.sheetLabels.length ? [`Контакт-листы кадров: ${res.sheetLabels.join('; ')}`] : []),
-          ...(res.transcript ? [`Субтитры/речь (${res.subtitleSource || 'text'}):\n${String(res.transcript).slice(0, 6500)}`] : ['Речь/субтитры отсутствуют или не распознаны.']),
+          ...(res.transcript ? [`Субтитры/речь (${res.subtitleSource || 'text'})${fit.file ? ` — длинная, ниже выдержки по всему ролику; полный текст: ${fit.file}` : ''}:\n${fit.text}`] : ['Речь/субтитры отсутствуют или не распознаны.']),
           ...(eventsText ? [`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`] : []),
           ...(res.note ? [res.note] : []),
         ];

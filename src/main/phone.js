@@ -1896,7 +1896,10 @@ class PhoneBridge {
               }
               const tr = customTrans ? await this.d.transcribeMedia(tmpFile).catch(() => null) : null;
               const speechText = (tr?.ok && tr.text) ? String(tr.text) : (mediaRes?.transcript || '');
-              if (speechText) parts.push(`Расшифровка речи:\n${speechText.slice(0, 6000)}`);
+              if (speechText) {
+                const fit = videoEngine.fitTranscript(speechText, 6000);
+                parts.push(`Расшифровка речи${fit.file ? ` (выдержки по всей записи; полный текст: ${fit.file})` : ''}:\n${fit.text}`);
+              }
               else parts.push('Речи не разобрала (тишина, музыка или нет распознавания).');
               const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
               if (eventsText) parts.push(`Звуковая обстановка и эффекты (музыка/SFX/смех/стоны):\n${eventsText}`);
