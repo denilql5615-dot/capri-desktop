@@ -136,7 +136,12 @@ function mergeEvents(windows) {
 }
 
 /** emotion2vec logits (9: angry … surprised, <unk>) -> { label, score } or null when it isn't clear. */
-function readEmotion(logits, labels) {
+function readEmotion(logits, labels, calibration = null) {
+  // emotion2vec is sure of itself on everything (median 0.999) and reads Russian speech its own way: on the
+  // 2026-12-01 test half it named an emotion right 28 % of the time and saw one in 43 % of neutral clips.
+  // calibration.json (a small 8 -> 4 logistic regression fitted on Russian RESD + Dusha) brings that to
+  // 64 % right and 13 % false alarms; it is used whenever it sits next to the model.
+  if (calibration?.kind === 'logreg-4') return readCalibrated(logits, labels, calibration);
   const keep = labels.map((l, i) => (/<unk>|unuse/i.test(l) ? -1 : i)).filter((i) => i >= 0);
   const m = Math.max(...keep.map((i) => logits[i]));
   const ex = keep.map((i) => Math.exp(logits[i] - m)); const z = ex.reduce((a, b) => a + b, 0);
@@ -144,6 +149,16 @@ function readEmotion(logits, labels) {
   const key = String(labels[keep[bi]]).split('/').pop().trim().toLowerCase();
   const score = ex[bi] / z;
   return { label: EMOTION_RU[key] || key, key, score: +score.toFixed(2), clear: score >= EMOTION_MIN && !['neutral', 'other'].includes(key) };
+}
+
+function readCalibrated(logits, labels, cal) {
+  const keys = labels.map((l) => String(l).split('/').pop().trim().toLowerCase());
+  const x = cal.inputs.map((k, j) => (logits[keys.indexOf(k)] - cal.mean[j]) / cal.std[j]);
+  const z = cal.classes.map((_, c) => cal.b[c] + x.reduce((s, v, j) => s + v * cal.W[j][c], 0));
+  const m = Math.max(...z); const ex = z.map((v) => Math.exp(v - m)); const sum = ex.reduce((a, b) => a + b, 0);
+  let bi = 0; ex.forEach((v, i) => { if (v > ex[bi]) bi = i; });
+  const key = cal.classes[bi]; const score = ex[bi] / sum;
+  return { label: EMOTION_RU[key] || key, key, score: +score.toFixed(2), clear: key !== 'neutral' && score >= cal.threshold };
 }
 
 const clock = (t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(1).padStart(4, '0')}`;

@@ -38,20 +38,25 @@ const vadConfig = { sileroVad: { model: path.join(DIR, 'silero_vad.onnx'), thres
 
 // emotion in its own process (two onnxruntime versions can't share one)
 let emo = null; let emoLabels = null; let emoSeq = 0; const emoWait = new Map();
+let emoCal = null; // calibration.json next to the model: emotion2vec read the Russian way (pipeline.readEmotion)
+try { emoCal = JSON.parse(fs.readFileSync(path.join(DIR, 'emotion2vec-base', 'calibration.json'), 'utf8')); } catch { emoCal = null; }
+let emoReady = Promise.resolve(false); // resolves when the emotion model has warmed up (or failed)
 function startEmotion() {
+  let done; emoReady = new Promise((r) => { done = r; });
   emo = fork(path.join(__dirname, 'emo-host.js'), [], { serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   emo.on('message', (m) => {
-    if (m.loaded) { emoLabels = m.labels; return; }
+    if (m.loaded) { emoLabels = m.labels; done(true); return; }
     const w = emoWait.get(m.id); if (!w) return; emoWait.delete(m.id);
     m.error ? w.reject(new Error(m.error)) : w.resolve(m.logits);
   });
-  emo.on('exit', () => { emo = null; emoLabels = null; for (const w of emoWait.values()) w.reject(new Error('emotion process ended')); emoWait.clear(); });
+  emo.on('exit', () => {
+    done(false); emo = null; emoLabels = null; for (const w of emoWait.values()) w.reject(new Error('emotion process ended')); emoWait.clear(); });
   emo.send({ load: path.join(DIR, 'emotion2vec-base'), threads: 2 });
 }
 startEmotion();
 const emotionOf = (samples) => (!emo || !emoLabels ? Promise.resolve(null) : new Promise((resolve, reject) => {
   const id = ++emoSeq; emoWait.set(id, { resolve, reject }); emo.send({ id, samples });
-}).then((logits) => P.readEmotion(logits, emoLabels)).catch(() => null));
+}).then((logits) => P.readEmotion(logits, emoLabels, emoCal)).catch(() => null));
 
 let speakersCache = null;
 function speakers() {
@@ -90,6 +95,8 @@ function cut(samples) {
 async function analyze(samples, mode) {
   const duration = samples.length / P.SR;
   if (mode === 'wake') return { text: text(samples.subarray(0, 30 * P.SR)), duration };
+  // a full answer waits (up to 20 s, once after a start) for the emotion model to warm up, not to skip the tone
+  if (!emoLabels) await Promise.race([emoReady, new Promise((r) => setTimeout(r, 20000))]);
   const pieces = mode === 'command' && duration <= 30 ? [{ start: 0, samples }] : cut(samples);
   if (!pieces.length) pieces.push({ start: 0, samples: samples.subarray(0, Math.min(samples.length, SEG_MAX * P.SR)) });
   const book = P.createSpeakerBook(Object.fromEntries(Object.entries(speakers()).map(([k, v]) => [k, v.v])));
@@ -151,7 +158,7 @@ function send(res, code, body, type = 'application/json; charset=utf-8') {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://ears');
   try {
-    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, emotion: Boolean(emoLabels), load_ms: loadMs, ced: path.basename(cedDir) });
+    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, emotion: Boolean(emoLabels), emotion_calibrated: emoCal?.kind || null, load_ms: loadMs, ced: path.basename(cedDir) });
     if (req.method === 'GET' && /\/models$/.test(url.pathname)) return send(res, 200, { object: 'list', data: [{ id: 'gigaam-multilingual-v2', object: 'model', owned_by: 'local' }] });
     if (req.method === 'POST' && /\/audio\/transcriptions$/.test(url.pathname)) {
       const fd = await form(req);

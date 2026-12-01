@@ -69,6 +69,17 @@ test('readEmotion: <unk> ignored, only a clear non-neutral emotion counts', () =
   assert.strictEqual(P.readEmotion([1, 0.9, 0.8, 1, 0.9, 0.8, 1, 0.9, 0], labels).clear, false); // unsure
 });
 
+test('readEmotion with calibration: the Russian head decides, neutral never counts as an emotion', () => {
+  const labels = ['生气/angry', '厌恶/disgusted', '恐惧/fearful', '开心/happy', '中立/neutral', '其他/other', '难过/sad', '吃惊/surprised', '<unk>'];
+  const inputs = ['angry', 'disgusted', 'fearful', 'happy', 'neutral', 'other', 'sad', 'surprised'];
+  const W = inputs.map((k) => ['angry', 'sad', 'neutral', 'happy'].map((c) => (c === k ? 3 : 0))); // each class follows its own logit
+  const cal = { kind: 'logreg-4', classes: ['angry', 'sad', 'neutral', 'happy'], inputs, mean: inputs.map(() => 0), std: inputs.map(() => 1), W, b: [0, 0, 0, 0], threshold: 0.6 };
+  const sad = P.readEmotion([0, 0, 0, 0, 0, 0, 2, 0, 50], labels, cal);
+  assert.deepStrictEqual([sad.label, sad.clear], ['грусть', true]);
+  assert.strictEqual(P.readEmotion([0, 0, 0, 0, 3, 0, 0, 0, 0], labels, cal).clear, false);
+  assert.strictEqual(P.readEmotion([0.1, 0, 0, 0.1, 0.1, 0, 0.1, 0, 0], labels, cal).clear, false); // unsure: under the threshold
+});
+
 test('describe: counts are made here, and the tagged text has a summary on top', () => {
   const { summary, tagged } = P.describe({
     duration: 70,
