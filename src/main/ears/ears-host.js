@@ -164,11 +164,10 @@ function send(res, code, body, type = 'application/json; charset=utf-8') {
 }
 
 // onnxruntime keeps the arenas a long file grew (1.6 -> 3.9 GB after a 20-minute video, 2026-12-01) and
-// never gives them back. So after a heavy file, once idle, the ears restart themselves (~5 s) if they hold
-// more than REFRESH_RSS; index.js brings them back at once (exit code REFRESH_CODE is not a crash).
+// never gives them back. So after a heavy file, once idle, the ears restart themselves (~5 s)
+// (with the emotion child); index.js brings them back at once (exit code REFRESH_CODE is not a crash).
 const HEAVY_SEC = 300;
 const REFRESH_IDLE_MS = 90000;
-const REFRESH_RSS = 2.2 * 2 ** 30;
 const REFRESH_CODE = 75;
 let heavySince = 0;
 let refreshTimer = null;
@@ -176,7 +175,7 @@ function armRefresh() {
   clearTimeout(refreshTimer);
   if (!heavySince) return;
   refreshTimer = setTimeout(() => {
-    if (process.memoryUsage.rss() > REFRESH_RSS) { console.log('[ears] refresh after a heavy file'); process.exit(REFRESH_CODE); }
+    console.log('[ears] refresh after a heavy file'); process.exit(REFRESH_CODE); // the emotion child (1.7 GB after 20 min) goes with it
     heavySince = 0;
   }, REFRESH_IDLE_MS);
   refreshTimer.unref?.();
