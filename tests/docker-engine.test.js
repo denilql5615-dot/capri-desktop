@@ -58,17 +58,12 @@ const SAMPLE_PC_PS = [
   'capri-nomad-local\trunning\tUp 4 hours',
   'capri-tor-netns\trunning\tUp 4 hours',
   'capri-tor-gw\trunning\tUp 4 hours',
-  'opennotebook-open_notebook-1\trunning\tUp 2 hours',
-  'opennotebook-surrealdb-1\trunning\tUp 2 hours',
-  'presenton-presenton-1\texited\tExited (0) 1 day ago',
 ].join('\n');
 
 const SAMPLE_PC_STATS = [
   'capri-nomad-local\t441MiB / 31.3GiB\t0.35%',
   'capri-tor-netns\t18.5MiB / 31.3GiB\t0.10%',
   'capri-tor-gw\t64.5MiB / 31.3GiB\t0.25%',
-  'opennotebook-open_notebook-1\t1.25GiB / 31.3GiB\t2.40%',
-  'opennotebook-surrealdb-1\t128MiB / 31.3GiB\t0.50%',
 ].join('\n');
 
 const SAMPLE_LENOVO_OUT = [
@@ -78,12 +73,17 @@ const SAMPLE_LENOVO_OUT = [
   'nomad_kiwix_server\trunning\tUp 3 days',
   'nomad_stirling_pdf\trunning\tUp 3 days',
   'nomad_kolibri_2\texited\tExited (0) 2 days ago',
+  'opennotebook-open_notebook-1\trunning\tUp 2 hours',
+  'opennotebook-surrealdb-1\trunning\tUp 2 hours',
+  'presenton-presenton-1\texited\tExited (0) 1 day ago',
   '===STATS===',
   'searxng-searxng-1\t210MiB / 7.7GiB\t1.20%',
   'capri-wger\t310MiB / 7.7GiB\t0.80%',
   'hub-awg-1\t12MiB / 7.7GiB\t0.05%',
   'nomad_kiwix_server\t96MiB / 7.7GiB\t0.15%',
   'nomad_stirling_pdf\t512KiB / 7.7GiB\t0.02%',
+  'opennotebook-open_notebook-1\t1.25GiB / 7.7GiB\t2.40%',
+  'opennotebook-surrealdb-1\t128MiB / 7.7GiB\t0.50%',
   '===FREE===',
   '               total        used        free      shared  buff/cache   available',
   'Mem:            7840        3920         800         120        3120        3500',
@@ -94,8 +94,8 @@ const SAMPLE_LENOVO_OUT = [
 ].join('\n');
 
 test('DockerEngine catalog matches all exact PC & Lenovo stacks and NOMAD 10-service pack', () => {
-  assert.equal(PC_STACKS.length, 7);
-  assert.equal(LENOVO_STACKS.length, 11);
+  assert.equal(PC_STACKS.length, 2);
+  assert.equal(LENOVO_STACKS.length, 16);
   assert.equal(NOMAD_PACK_SUBITEMS.length, 10);
 
   const criticalPc = PC_STACKS.filter((s) => s.critical).map((s) => s.id);
@@ -160,19 +160,19 @@ test('DockerEngine getStatus aggregates PC & Lenovo metrics, caches for 20s, and
 
   const status1 = await engine.getStatus();
   assert.equal(status1.pc.online, true);
-  assert.equal(status1.pc.runningCount, 3);
-  assert.equal(status1.pc.totalCount, 7);
-  assert.equal(status1.pc.totalContainerMb, 1932);
+  assert.equal(status1.pc.runningCount, 2);
+  assert.equal(status1.pc.totalCount, 2);
+  assert.equal(status1.pc.totalContainerMb, 524);
   assert.ok(status1.pc.hostMem.totalMb > 0);
 
-  const pcOpenNotebook = status1.pc.stacks.find((s) => s.id === 'pc-opennotebook');
+  const pcOpenNotebook = status1.lenovo.stacks.find((s) => s.id === 'srv-opennotebook');
   assert.equal(pcOpenNotebook.running, true);
   assert.equal(pcOpenNotebook.runningCount, 2);
   assert.equal(pcOpenNotebook.memMb, 1408);
 
   assert.equal(status1.lenovo.online, true);
-  assert.equal(status1.lenovo.runningCount, 4);
-  assert.equal(status1.lenovo.totalCount, 11);
+  assert.equal(status1.lenovo.runningCount, 5);
+  assert.equal(status1.lenovo.totalCount, 16);
   assert.equal(status1.lenovo.hostMem.usedMb, 3920);
   assert.equal(status1.lenovo.hostSwap.usedMb, 512);
   assert.equal(status1.lenovo.hostDisk.usePct, '40%');
@@ -202,14 +202,14 @@ test('DockerEngine getStatus aggregates PC & Lenovo metrics, caches for 20s, and
     'danyal@192.168.0.107',
   ]);
 
-  // Offline Lenovo should return online: false with all 11 stacks still structured
+  // Offline Lenovo should return online: false with all 16 stacks still structured
   const offlineMock = makeMockExec({ pcPs: SAMPLE_PC_PS, pcStats: SAMPLE_PC_STATS, lenovoOnline: false });
   const offlineEngine = new DockerEngine({ execFileImpl: offlineMock.execFileImpl });
   const off = await offlineEngine.getStatus();
   assert.equal(off.pc.online, true);
   assert.equal(off.lenovo.online, false);
   assert.ok(off.lenovo.error.includes('timed out'));
-  assert.equal(off.lenovo.stacks.length, 11);
+  assert.equal(off.lenovo.stacks.length, 16);
 });
 
 test('DockerEngine enforces strict allowlist, blocks injection & docker rm, and guards critical 24/7 stops', async () => {
@@ -225,15 +225,15 @@ test('DockerEngine enforces strict allowlist, blocks injection & docker rm, and 
 
   // 1. Disallowed actions (e.g. rm / kill / exec)
   for (const badAction of ['rm', 'kill', 'exec', 'stop && whoami', '']) {
-    const res = await engine.controlStack({ host: 'pc', stackId: 'pc-presenton', action: badAction });
+    const res = await engine.controlStack({ host: 'lenovo', stackId: 'srv-presenton', action: badAction });
     assert.equal(res.ok, false);
   }
 
   // 2. Disallowed hosts & stackIds & container injections
-  const badHost = await engine.controlStack({ host: 'cloud', stackId: 'pc-presenton', action: 'start' });
+  const badHost = await engine.controlStack({ host: 'cloud', stackId: 'srv-presenton', action: 'start' });
   assert.equal(badHost.ok, false);
 
-  const badStack = await engine.controlStack({ host: 'pc', stackId: 'pc-presenton; rm -rf /', action: 'start' });
+  const badStack = await engine.controlStack({ host: 'lenovo', stackId: 'srv-presenton; rm -rf /', action: 'start' });
   assert.equal(badStack.ok, false);
 
   const badContainer = await engine.controlStack({
@@ -286,7 +286,7 @@ test('DockerEngine enforces strict allowlist, blocks injection & docker rm, and 
   });
 
   // 5. Non-critical stack stops without confirm: true
-  const nonCritStop = await engine.controlStack({ host: 'pc', stackId: 'pc-presenton', action: 'stop' });
+  const nonCritStop = await engine.controlStack({ host: 'lenovo', stackId: 'srv-presenton', action: 'stop' });
   assert.equal(nonCritStop.ok, true);
 
   // 6. NOMAD 10-service pack sub-item control via SSH execFile
@@ -321,7 +321,7 @@ test('ConnectorsEngine probes Wger fallback .107:8085 honestly and notes OpenNot
       lenovoOut: SAMPLE_LENOVO_OUT,
     });
     const dockerEngine = new DockerEngine({ execFileImpl: mock.execFileImpl });
-    await dockerEngine.getStatus(); // populates cache with pc-opennotebook running
+    await dockerEngine.getStatus(); // populates cache with srv-opennotebook running
 
     const connectors = new ConnectorsEngine({
       userDataDir,
@@ -384,8 +384,8 @@ test('SlashCommandEngine /docker, PhoneBridge HTTP routes, and main.js/preload.j
   assert.equal(cmdRes.action, 'open-catalog');
   assert.equal(cmdRes.tab, 'docker');
   assert.match(cmdRes.reply, /Пульт Docker/);
-  assert.match(cmdRes.reply, /ПК: 3\/7/);
-  assert.match(cmdRes.reply, /Lenovo \.107: 4\/11/);
+  assert.match(cmdRes.reply, /ПК: 2\/2/);
+  assert.match(cmdRes.reply, /Lenovo \.107: 5\/16/);
 
   const bridge = new PhoneBridge({
     token: () => 'tok-docker',
@@ -424,7 +424,7 @@ test('SlashCommandEngine /docker, PhoneBridge HTTP routes, and main.js/preload.j
     assert.equal(bad.status, 400);
     assert.equal(bad.data.ok, false);
 
-    const okAction = await req('POST', '/docker/action', { host: 'pc', stackId: 'pc-presenton', action: 'start' });
+    const okAction = await req('POST', '/docker/action', { host: 'lenovo', stackId: 'srv-presenton', action: 'start' });
     assert.equal(okAction.status, 200);
     assert.equal(okAction.data.ok, true);
     assert.equal(okAction.data.action, 'start');

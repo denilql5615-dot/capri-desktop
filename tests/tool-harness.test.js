@@ -124,13 +124,13 @@ test('ToolHarness auto-opens Penpot URL when browser tab lacks active file sessi
   assert.match(res.text, /Открыла Penpot/);
 });
 
-test('ToolHarness auto-starts pc-presenton, checks auth, and creates presentation on :5100', async () => {
+test('ToolHarness auto-starts srv-presenton, checks auth, and creates presentation on :5100', async () => {
   let presentonRunning = false;
   const opened = [];
   const harness = new ToolHarness({
     dockerEngine: {
       async controlStack({ stackId, action }) {
-        assert.equal(stackId, 'pc-presenton');
+        assert.equal(stackId, 'srv-presenton');
         assert.equal(action, 'start');
         presentonRunning = true;
         return { ok: true, detail: 'started' };
@@ -263,7 +263,7 @@ test('ToolHarness docker_control formats pc+lenovo status and auto-routes srv-* 
     dockerEngine: {
       async getStatus() {
         return {
-          pc: { stacks: [{ id: 'pc-penpot', name: 'Penpot', status: 'running' }] },
+          pc: { stacks: [{ id: 'pc-nomad', name: 'NOMAD', status: 'running' }] },
           lenovo: { stacks: [{ id: 'srv-freshrss', name: 'FreshRSS', status: 'running' }] },
         };
       },
@@ -283,7 +283,7 @@ test('ToolHarness docker_control formats pc+lenovo status and auto-routes srv-* 
         return { text: '', toolCalls: [{ function: { name: 'docker_control', arguments: { action: 'status' } } }] };
       }
       if (step === 2) {
-        assert.match(messages.at(-1).content, /\[pc\] pc-penpot/);
+        assert.match(messages.at(-1).content, /\[pc\] pc-nomad/);
         assert.match(messages.at(-1).content, /\[lenovo\] srv-freshrss/);
         return { text: '', toolCalls: [{ function: { name: 'docker_control', arguments: { action: 'restart', stackId: 'srv-freshrss' } } }] };
       }

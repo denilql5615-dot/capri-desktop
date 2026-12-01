@@ -1957,7 +1957,7 @@ class ConnectorsEngine {
     }
     if (isOpenNotebookRunning === null && typeof this.deps?.dockerEngine?.getCachedStatus === 'function') {
       const cachedDocker = this.deps.dockerEngine.getCachedStatus();
-      const stack = cachedDocker?.pc?.stacks?.find((s) => s.id === 'pc-opennotebook');
+      const stack = cachedDocker?.lenovo?.stacks?.find((s) => s.id === 'srv-opennotebook');
       isOpenNotebookRunning = Boolean(stack?.running);
     }
 

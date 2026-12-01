@@ -463,8 +463,8 @@ function buildToolRegistry(deps = {}, ctx = {}) {
     if (!dockerEngine || typeof dockerEngine.controlStack !== 'function') {
       return { ok: false, error: `Контейнер ${stackId} не отвечает и Docker-управление недоступно.` };
     }
-    progress?.({ phase: 'startup', text: `Docker на ПК · запускаю ${stackId}` });
-    const startRes = await dockerEngine.controlStack({ host: 'pc', stackId, action: 'start' });
+    progress?.({ phase: 'startup', text: `Docker на сервере · запускаю ${stackId}` });
+    const startRes = await dockerEngine.controlStack({ host: 'lenovo', stackId, action: 'start' });
     if (!startRes?.ok && !/already running|started|is running/i.test(String(startRes?.detail || startRes?.message || ''))) {
       return { ok: false, error: startRes?.error || startRes?.message || startRes?.detail || `Не удалось запустить ${stackId}.` };
     }
@@ -491,7 +491,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       async execute(args, { progress } = {}) {
         progress?.({ phase: 'connect', text: 'Подключаюсь к Penpot' });
-        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp', progress);
+        const up = await ensureStackRunning('srv-penpot', 'http://127.0.0.1:4401/mcp', progress);
         if (!up.ok) return { ok: false, output: up.error, error: up.error };
         try {
           progress?.({ phase: 'execute', text: 'Выполняю действия в макете Penpot' });
@@ -525,7 +525,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       },
       async execute(args, { progress } = {}) {
         progress?.({ phase: 'connect', text: 'Подключаюсь к Penpot для экспорта' });
-        const up = await ensureStackRunning('pc-penpot', 'http://127.0.0.1:4401/mcp', progress);
+        const up = await ensureStackRunning('srv-penpot', 'http://127.0.0.1:4401/mcp', progress);
         if (!up.ok) return { ok: false, output: up.error, error: up.error };
         const shapeId = args.shapeId || 'page';
         const format = args.format === 'svg' ? 'svg' : 'png';
@@ -596,7 +596,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       const cfg = typeof getPresentonConfig === 'function' ? (getPresentonConfig() || {}) : {};
       const baseUrl = String(cfg.url || 'http://127.0.0.1:5100').replace(/\/+$/, '');
       progress?.({ phase: 'connect', text: 'Подключаюсь к Presenton' });
-      const up = await ensureStackRunning('pc-presenton', `${baseUrl}/api/v1/auth/status`, progress);
+      const up = await ensureStackRunning('srv-presenton', `${baseUrl}/api/v1/auth/status`, progress);
       if (!up.ok) return { ok: false, output: up.error, error: up.error };
 
       const apiKey = String(cfg.apiKey || process.env.PRESENTON_API_KEY || '').trim();
@@ -685,12 +685,12 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'docker',
       icon: 'docker',
       label: 'Docker Контейнеры',
-      description: 'Check PC or Lenovo (.107) Docker containers status or start/stop/restart a stack (pc-penpot, pc-presenton, srv-freshrss, etc.).',
+      description: 'Check PC or Lenovo (.107) Docker containers status or start/stop/restart a stack (srv-penpot, srv-presenton, srv-freshrss, pc-nomad, etc.).',
       parameters: {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['status', 'start', 'stop', 'restart'], description: 'Action to execute.' },
-          stackId: { type: 'string', description: 'Stack ID, e.g. "pc-presenton", "pc-penpot", "srv-freshrss".' },
+          stackId: { type: 'string', description: 'Stack ID, e.g. "srv-presenton", "srv-penpot", "srv-freshrss".' },
           container: { type: 'string', description: 'Optional exact container name within the stack, e.g. "nomad_homebox" in "srv-nomad-pack" or "capri-wger-powersync" in "srv-wger".' },
           host: { type: 'string', enum: ['pc', 'lenovo'], description: 'Host: "pc" or "lenovo" (auto-detected for srv-*/nomad_*).' },
         },
