@@ -141,3 +141,15 @@ test('Listen.finish and Listen.heard pass { voice: true } to chat.send', async (
     { text: 'проверь расчёт', opts: { voice: true } },
   ]);
 });
+
+test('speechParts: the first sentence alone, then groups, every word kept', async () => {
+  const { speechParts } = await load();
+  const text = 'Привет! Я посмотрела почту: два письма важные. Остальное можно не читать. Сервер на месте. Ладно... я никому не скажу. Почти.';
+  const parts = speechParts(text);
+  assert.ok(parts.length >= 2);
+  assert.ok(parts[0].length <= 160);
+  assert.strictEqual(parts.join(' ').replace(/\s+/g, ' '), text);
+  assert.deepStrictEqual(speechParts(''), []);
+  assert.deepStrictEqual(speechParts('Да.'), ['Да.']);
+  assert.ok(speechParts('слово. '.repeat(400)).join(' ').length <= 1200);
+});

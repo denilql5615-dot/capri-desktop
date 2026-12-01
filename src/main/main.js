@@ -23,6 +23,7 @@ const launch = require('./launch');
 const files = require('./files');
 const speech = require('./speech');
 const earsHost = require('./ears');
+const voiceHost = require('./voice'); // her own voice (Qwen3-TTS in llama.cpp)
 const musicId = require('./ears/music-id');
 const workers = require('./workers');
 const phone = require('./phone');
@@ -6684,7 +6685,7 @@ function registerIpc() {
     const { voice } = config.load();
     if (!voice.tts) return null;
     return speech.speak(text, voice).catch((err) => {
-      console.warn('[capri] VoiceStudio:', err.message);
+      console.warn('[capri] voice:', err.message);
       return null; // her answer is in the panel anyway
     });
   });
@@ -7939,6 +7940,7 @@ function main() {
     globalShortcut.unregisterAll();
     speech.stopWhisper();
     earsHost.stop();
+    voiceHost.stop(); // her voice frees the GPU
     comfy.stop(); // ComfyUI goes with her
     phoneBridge?.stop();
     windowWatch?.stop();
