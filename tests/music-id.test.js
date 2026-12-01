@@ -28,6 +28,9 @@ test('music-id: no key, no lookup; a key sends only the fingerprint and takes th
   assert.deepStrictEqual(m, { title: 'Paranoid', artist: 'Black Sabbath', album: 'Paranoid', score: 0.94, recordingId: 'r1' });
   assert.strictEqual(musicId.describeMatch(m), 'Black Sabbath — Paranoid (Paranoid), AcoustID 0.94');
   assert.strictEqual(musicId.best([{ score: 0.4, recordings: [{ title: 'loose' }] }]), null);
+  const album = musicId.best([{ score: 0.98, recordings: [{ id: 'x', title: 'Never Gonna Give You Up', artists: [{ name: 'Rick Astley' }], releasegroups: [
+    { title: '80 was prachtig!', type: 'Album', secondarytypes: ['Compilation'] }, { title: 'Never Gonna Give You Up', type: 'Single' }, { title: 'Whenever You Need Somebody', type: 'Album' }] }] }]);
+  assert.strictEqual(album.album, 'Whenever You Need Somebody'); // the song's own album, not a compilation
 });
 
 test('video engine: ears summary music + identifyMusic -> the music line names the track', async () => {
