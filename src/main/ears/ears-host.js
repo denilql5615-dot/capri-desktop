@@ -32,7 +32,7 @@ const asr = new sherpa.OfflineRecognizer({
   },
 });
 const cedDir = path.join(DIR, opts.ced || 'ced-base');
-const ced = new sherpa.AudioTagging({ model: { ced: path.join(cedDir, 'model.int8.onnx'), numThreads: 2 }, labels: path.join(cedDir, 'class_labels_indices.csv'), topK: 5 });
+const ced = new sherpa.AudioTagging({ model: { ced: path.join(cedDir, 'model.int8.onnx'), numThreads: 2 }, labels: path.join(cedDir, 'class_labels_indices.csv'), topK: 15 }); // 15: genres and instruments sit right under "Music"
 const spk = new sherpa.SpeakerEmbeddingExtractor({ model: path.join(DIR, 'campplus_zh_en.onnx'), numThreads: 2 });
 const vadConfig = { sileroVad: { model: path.join(DIR, 'silero_vad.onnx'), threshold: 0.5, minSilenceDuration: 0.5, minSpeechDuration: 0.25, windowSize: 512, maxSpeechDuration: SEG_MAX }, sampleRate: P.SR, numThreads: 1 };
 
@@ -80,7 +80,7 @@ function voiceprint(samples) {
 }
 function sounds(samples) {
   const st = ced.createStream(); st.acceptWaveform({ samples, sampleRate: P.SR });
-  return P.keepEvents(ced.compute(st));
+  return ced.compute(st).map((e) => ({ name: e.name, prob: e.prob }));
 }
 function cut(samples) {
   const v = new sherpa.Vad(vadConfig, Math.ceil(samples.length / P.SR) + 30);
@@ -106,9 +106,15 @@ async function analyze(samples, mode) {
   for (let i = 0; i < samples.length; i += W) {
     const a = samples.subarray(i, Math.min(samples.length, i + W));
     if (a.length < P.SR / 2 || P.rms(a) < P.QUIET_RMS) continue;
-    windows.push({ start: i / P.SR, end: (i + a.length) / P.SR, events: sounds(a) });
+    const tags = sounds(a);
+    windows.push({ start: i / P.SR, end: (i + a.length) / P.SR, tags, events: P.keepEvents(tags) });
   }
   const events = P.mergeEvents(windows);
+  const music = P.describeMusic(windows);
+  if (mode === 'sounds') { // the words came from captions: only what plays and sounds around
+    const d = P.describe({ duration, segments: [], events, music });
+    return { text: '', duration, segments: [], events, summary: d.summary, tagged: d.tagged };
+  }
   // VAD cuts at short pauses; neighbours are joined back when it's the same voice (a pause mid-phrase),
   // never across a change of speaker (two people with less than a second between them)
   for (const p of pieces) { p.end = p.start + p.samples.length / P.SR; p.emb = p.end - p.start >= 0.5 ? voiceprint(p.samples) : null; }
@@ -133,7 +139,7 @@ async function analyze(samples, mode) {
       events: events.filter((x) => x.start < end && x.end > p.start).map(({ label, score }) => ({ label, score })),
     });
   }
-  const { summary, tagged } = P.describe({ duration, segments: segments.filter((s) => s.text), events });
+  const { summary, tagged } = P.describe({ duration, segments: segments.filter((s) => s.text), events, music });
   return { text: segments.map((s) => s.text).filter(Boolean).join(' '), duration, segments, events, summary, tagged };
 }
 
@@ -163,7 +169,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && /\/audio\/transcriptions$/.test(url.pathname)) {
       const fd = await form(req);
       const samples = await fileSamples(fd);
-      const mode = ['wake', 'command', 'full'].includes(fd.get('mode')) ? fd.get('mode') : 'full';
+      const mode = ['wake', 'command', 'full', 'sounds'].includes(fd.get('mode')) ? fd.get('mode') : 'full';
       const r = await serial(() => analyze(samples, mode));
       const fmt = String(fd.get('response_format') || 'json');
       if (fmt === 'text') return send(res, 200, r.text, 'text/plain; charset=utf-8');

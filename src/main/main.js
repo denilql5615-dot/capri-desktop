@@ -23,6 +23,7 @@ const launch = require('./launch');
 const files = require('./files');
 const speech = require('./speech');
 const earsHost = require('./ears');
+const musicId = require('./ears/music-id');
 const workers = require('./workers');
 const phone = require('./phone');
 const policy = require('./policy');
@@ -1234,6 +1235,7 @@ async function describeUploadedMedia(target) {
   const res = await videoEngine.analyzeLocalMedia(target, {
     audioOnly: isAudio,
     whisperUrl: speech.sttBase(config.load().voice),
+    identifyMusic: musicIdentifier(),
   }).catch(() => null);
   if (res?.durationSec) lines.push(`Длительность: ${Math.round(res.durationSec)} с`);
   const sheets = (res?.sheetsBase64 || []).map((b64, i) => {
@@ -2748,10 +2750,21 @@ function ensureDockerEngine() {
   return dockerEngine;
 }
 
+// "What's playing" (AcoustID): only with your key, and never for private, 18+ or Tor material — the
+// fingerprint leaves the PC (not the audio).
+function musicIdentifier(mode = '') {
+  if (['private', 'nsfw'].includes(mode) || torState.isQuarantined()) return null;
+  const sealed = config.load().acoustidKey;
+  if (!sealed) return null;
+  const key = setup.openKeys({ k: sealed }).k;
+  return key ? (file) => musicId.identify(file, { key }) : null;
+}
+
 function ensurePcToolsEngine() {
   if (pcToolsEngine) return pcToolsEngine;
   pcToolsEngine = new PcToolsEngine({
     artifactsDir: path.join(app.getPath('userData'), 'tools-artifacts'),
+    identifyMusic: (file) => { const id = musicIdentifier(); return id ? id(file) : Promise.resolve(null); },
   });
   return pcToolsEngine;
 }
@@ -3408,7 +3421,11 @@ async function applyPhone() {
       webAct: (opts = {}) => harnessWebAct(opts),
       webDownload: (opts = {}) => harnessWebDownload(opts),
       watchVideo: (opts = {}) => harnessWatchVideo(opts),
-      analyzeVideo: (filePath, opts = {}) => videoEngine.analyzeLocalMedia(filePath, opts),
+      analyzeVideo: (filePath, opts = {}) => videoEngine.analyzeLocalMedia(filePath, {
+        whisperUrl: speech.sttBase(config.load().voice),
+        identifyMusic: opts.identifyAllowed ? musicIdentifier() : null,
+        ...opts,
+      }),
       webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
       readPim: readPimTool,
       chat: async (messages, signal, opts = {}) => {
@@ -3848,7 +3865,7 @@ async function applyPhone() {
       control: phoneControl,
       sprites: phonePack,
       // speech of a video or song sent from the phone: the PC's own Whisper (127.0.0.1:8765), nothing leaves it
-      transcribeMedia: (file) => ensurePcToolsEngine().transcribeMedia({ source: file }),
+      transcribeMedia: (file) => ensurePcToolsEngine().transcribeMedia({ source: file, whisperUrl: speech.sttBase(config.load().voice) }),
       // "скинь фото" from the phone: drawn here like one asked on the PC, shown in her hub's gallery too
       mediaKind: photo.kind,
       photo: (text, kind, history) => (kind === 'screen' ? screenPhotoTask(text) : kind === 'video' ? videoTask(text, history) : photoTask(text, history)),
@@ -5830,6 +5847,7 @@ function registerIpc() {
       telegramChanged = true;
     }
     if (patch?.pimSecrets) patch = { ...patch, pimSecrets: pim.sealSecrets(patch.pimSecrets, setup.sealKey) };
+    if (typeof patch?.acoustidKey === 'string') patch = { ...patch, acoustidKey: patch.acoustidKey.trim() ? setup.sealKey(patch.acoustidKey.trim()) : null };
     // "запомни…" in her chat: candidate card in pending_review/
     if (Array.isArray(patch?.memories)) {
       const had = new Set(config.load().memories || []);
@@ -7219,6 +7237,7 @@ function registerIpc() {
               const mediaRes = await videoEngine.analyzeLocalMedia(tmpFile, {
                 audioOnly: isAudio,
                 whisperUrl: speech.sttBase(cfg.voice),
+                identifyMusic: musicIdentifier(mode),
               }).catch(() => null);
               const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'})]`];
               if (isVideo && mediaRes?.sheetsBase64?.length) {

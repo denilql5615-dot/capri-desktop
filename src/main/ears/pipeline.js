@@ -33,6 +33,47 @@ const EVENT_RU = {
   television: 'телевизор', radio: 'радио', vehicle: 'транспорт', car: 'машина', engine: 'двигатель', 'traffic noise, roadway noise': 'шум улицы',
   wind: 'ветер', rain: 'дождь', thunder: 'гром', fire: 'огонь', explosion: 'взрыв', gunshot: 'выстрел', 'gunshot, gunfire': 'выстрел',
 };
+// Music, read from the same CED (AudioSet has ~50 genres, 7 moods, instruments and voices): no extra model.
+const MUSIC_GENRES = {
+  'pop music': 'поп', 'hip hop music': 'хип-хоп', 'rock music': 'рок', 'heavy metal': 'метал', 'punk rock': 'панк', grunge: 'гранж',
+  'progressive rock': 'прог-рок', 'rock and roll': 'рок-н-ролл', 'psychedelic rock': 'психоделик-рок', 'rhythm and blues': 'ритм-н-блюз',
+  'soul music': 'соул', reggae: 'регги', country: 'кантри', 'swing music': 'свинг', bluegrass: 'блюграсс', funk: 'фанк', 'folk music': 'фолк',
+  'middle eastern music': 'восточная', jazz: 'джаз', disco: 'диско', 'classical music': 'классика', opera: 'опера', 'electronic music': 'электроника',
+  'house music': 'хаус', techno: 'техно', dubstep: 'дабстеп', 'drum and bass': 'драм-н-бейс', electronica: 'электроника',
+  'electronic dance music': 'EDM', 'ambient music': 'эмбиент', 'trance music': 'транс', 'music of latin america': 'латино', 'salsa music': 'сальса',
+  flamenco: 'фламенко', blues: 'блюз', 'music for children': 'детская', 'new-age music': 'нью-эйдж', 'vocal music': 'вокальная', 'a capella': 'а капелла',
+  'music of africa': 'африканская', afrobeat: 'афробит', 'christian music': 'христианская', 'gospel music': 'госпел', 'music of asia': 'азиатская',
+  'carnatic music': 'карнатская', 'music of bollywood': 'болливуд', ska: 'ска', 'traditional music': 'народная', 'independent music': 'инди',
+  'background music': 'фоновая', 'theme music': 'заставка', jingle: 'джингл', soundtrack: 'саундтрек', lullaby: 'колыбельная', 'video game music': 'музыка из игр',
+  'christmas music': 'рождественская', 'dance music': 'танцевальная', 'wedding music': 'свадебная',
+};
+const MUSIC_MOODS = { 'happy music': 'весёлая', 'funny music': 'смешная', 'sad music': 'грустная', 'tender music': 'нежная', 'exciting music': 'драйвовая', 'angry music': 'злая', 'scary music': 'жуткая' };
+const MUSIC_PARTS = {
+  singing: 'вокал', 'male singing': 'мужской вокал', 'female singing': 'женский вокал', 'child singing': 'детский вокал', choir: 'хор', rapping: 'рэп', beatboxing: 'битбокс',
+  guitar: 'гитара', 'electric guitar': 'электрогитара', 'bass guitar': 'бас-гитара', 'acoustic guitar': 'акустическая гитара', 'steel guitar, slide guitar': 'слайд-гитара',
+  piano: 'фортепиано', 'electric piano': 'электропиано', 'keyboard (musical)': 'клавишные', synthesizer: 'синтезатор', organ: 'орган', 'hammond organ': 'орган Хаммонда',
+  'drum kit': 'ударная установка', drum: 'барабаны', 'drum machine': 'драм-машина', 'snare drum': 'малый барабан', 'bass drum': 'бочка', cymbal: 'тарелки',
+  'violin, fiddle': 'скрипка', cello: 'виолончель', 'double bass': 'контрабас', orchestra: 'оркестр', 'string section': 'струнные', harp: 'арфа',
+  trumpet: 'труба', saxophone: 'саксофон', trombone: 'тромбон', 'brass instrument': 'духовые', flute: 'флейта', clarinet: 'кларнет', harmonica: 'губная гармошка',
+  accordion: 'аккордеон', bagpipes: 'волынка', sitar: 'ситар', banjo: 'банджо', mandolin: 'мандолина', ukulele: 'укулеле', 'scratching (performance technique)': 'скретч',
+};
+const MUSIC_DETAIL = new Set([...Object.keys(MUSIC_GENRES), ...Object.keys(MUSIC_MOODS), ...Object.keys(MUSIC_PARTS)]);
+
+/** Music in a recording from CED windows ({ start, end, tags: [{ name, prob }] }): where, which genre, mood, what plays. */
+function describeMusic(windows, { minSeconds = 4 } = {}) {
+  const isMusic = (w) => w.tags.some((t) => (t.name.toLowerCase() === 'music' && t.prob >= 0.3) || (MUSIC_GENRES[t.name.toLowerCase()] && t.prob >= 0.3));
+  const mw = windows.filter((w) => w.tags && isMusic(w));
+  const seconds = mw.reduce((a, w) => a + (w.end - w.start), 0);
+  if (seconds < minSeconds) return null;
+  const mean = new Map();
+  for (const w of mw) for (const t of w.tags) { const k = t.name.toLowerCase(); mean.set(k, (mean.get(k) || 0) + t.prob / mw.length); }
+  const pick = (dict, min, n) => [...mean].filter(([k, v]) => dict[k] && v >= min).sort((a, b) => b[1] - a[1]).slice(0, n)
+    .map(([k, v]) => ({ label: dict[k], score: +v.toFixed(2) }));
+  const spans = [];
+  for (const w of mw) { const l = spans.at(-1); if (l && w.start - l.end <= 0.01) l.end = w.end; else spans.push({ start: w.start, end: w.end }); }
+  return { seconds: +seconds.toFixed(1), spans, genres: pick(MUSIC_GENRES, 0.06, 3), moods: pick(MUSIC_MOODS, 0.05, 2), parts: pick(MUSIC_PARTS, 0.08, 4) };
+}
+
 const EMOTION_RU = { angry: 'злость', disgusted: 'отвращение', fearful: 'страх', happy: 'радость', neutral: 'нейтрально', other: 'нейтрально', sad: 'грусть', surprised: 'удивление' };
 
 /** 16 kHz mono Float32Array from WAV bytes (PCM 16/24/32-bit or float32, any rate, any channels). */
@@ -118,7 +159,7 @@ function joinPieces(pieces, { maxGap = 0.8, maxLen = 25 } = {}) {
 /** CED top-k for a window -> the sounds worth naming. */
 function keepEvents(tags, min = EVENT_MIN) {
   return (tags || [])
-    .filter((t) => t.prob >= min && !NOT_EVENTS.has(String(t.name).toLowerCase()))
+    .filter((t) => t.prob >= min && !NOT_EVENTS.has(String(t.name).toLowerCase()) && !MUSIC_DETAIL.has(String(t.name).toLowerCase()))
     .map((t) => ({ label: EVENT_RU[String(t.name).toLowerCase()] || String(t.name).toLowerCase(), en: t.name, score: +t.prob.toFixed(2) }));
 }
 
@@ -165,7 +206,7 @@ const clock = (t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).
 const secs = (t) => (t >= 60 ? `${Math.floor(t / 60)} мин ${String(Math.round(t % 60)).padStart(2, '0')} с` : `${Math.round(t)} с`);
 
 /** Segments + events -> summary numbers and the tagged text every model reads. Counting is done here, not by a model. */
-function describe({ duration, segments, events }) {
+function describe({ duration, segments, events, music = null }) {
   const bySpeaker = new Map();
   for (const s of segments) {
     if (!s.speaker) continue;
@@ -177,11 +218,18 @@ function describe({ duration, segments, events }) {
   for (const e of events) counts[e.label] = (counts[e.label] || 0) + 1;
   const emotions = segments.filter((s) => s.emotion).map((s) => ({ at: s.start, speaker: s.speaker, emotion: s.emotion, score: s.emotion_score }));
   const speech = segments.reduce((a, s) => a + (s.end - s.start), 0);
-  const summary = { duration: +duration.toFixed(1), speech: +speech.toFixed(1), speakers, events: counts, emotions };
+  const summary = { duration: +duration.toFixed(1), speech: +speech.toFixed(1), speakers, events: counts, emotions, music };
 
   const head = [`Сводка: ${secs(duration)}, речь ${secs(speech)}.`];
   if (speakers.length) head.push(`Голоса (${speakers.length}): ${speakers.map((s) => `${s.id} ${secs(s.seconds)}, реплик ${s.lines}`).join('; ')}.`);
   if (Object.keys(counts).length) head.push(`Звуки: ${Object.entries(counts).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(', ')}.`);
+  if (music) {
+    const where = music.spans.slice(0, 4).map((x) => `${clock(x.start)}–${clock(x.end)}`).join(', ') + (music.spans.length > 4 ? ', …' : '');
+    const bits = [music.genres.length && music.genres.map((g) => `${g.label} ${g.score.toFixed(2)}`).join(', '),
+      music.moods.length && `настроение: ${music.moods.map((m) => m.label).join(', ')}`,
+      music.parts.length && `слышно: ${music.parts.map((p) => p.label).join(', ')}`].filter(Boolean);
+    head.push(`Музыка: ${secs(music.seconds)} (${where})${bits.length ? ` — ${bits.join('; ')}` : ''}.`);
+  }
   if (emotions.length) head.push(`Эмоции: ${emotions.map((e) => `${e.emotion} (${e.speaker}, ${clock(e.at)})`).join(', ')}.`);
   const rows = [
     ...segments.map((s) => ({ at: s.start, line: `[${clock(s.start)}–${clock(s.end)}] ${s.speaker || '—'}${tagsOf(s)}: ${s.text || '—'}` })),
@@ -197,4 +245,4 @@ function tagsOf(s) {
   return t.length ? ` (${t.join('; ')})` : '';
 }
 
-module.exports = { SR, QUIET_RMS, readWav, resample, rms, createSpeakerBook, joinPieces, keepEvents, mergeEvents, readEmotion, describe, clock, EVENT_RU, EMOTION_RU };
+module.exports = { SR, QUIET_RMS, readWav, resample, rms, createSpeakerBook, joinPieces, keepEvents, describeMusic, mergeEvents, readEmotion, describe, clock, EVENT_RU, EMOTION_RU };
