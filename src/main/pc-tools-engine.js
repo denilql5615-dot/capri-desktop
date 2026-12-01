@@ -442,11 +442,13 @@ class PcToolsEngine {
       }
 
       case 'tool-media': {
-        let [ytRes, ffRes, whisperUp] = await Promise.all([
+        let [ytRes, ffRes, earsUp, whisperOn] = await Promise.all([
           this.safeExec(this.paths.ytDlpBin, ['--version'], 8000),
           this.safeExec(this.paths.ffmpegBin, ['-version'], 8000),
+          this.checkTcpImpl('127.0.0.1', 8766),
           this.checkTcpImpl('127.0.0.1', 8765),
         ]);
+        const whisperUp = earsUp || whisperOn; // her ears (8766) or the old Whisper (8765), whichever hears
         if (!ytRes.ok && process.env.LOCALAPPDATA) {
           const wingetYt = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe');
           if (this.existsImpl(wingetYt)) ytRes = await this.safeExec(wingetYt, ['--version'], 8000);
@@ -456,7 +458,7 @@ class PcToolsEngine {
         const parts = [
           ytRes.ok ? 'yt-dlp' : 'нет yt-dlp',
           ffRes.ok ? 'ffmpeg' : 'нет ffmpeg',
-          whisperUp ? 'Whisper :8765' : 'Whisper выкл',
+          earsUp ? 'Уши :8766' : (whisperOn ? 'Whisper :8765' : 'распознавание выкл'),
         ];
         return {
           ...base,
@@ -839,7 +841,7 @@ class PcToolsEngine {
       form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'audio.wav');
       form.append('response_format', 'json');
 
-      progress?.({ phase: 'transcribe', text: 'Whisper · распознаю речь', logoId: 'openai' });
+      progress?.({ phase: 'transcribe', text: 'Уши Альтаир · распознаю речь', logoId: 'openai' });
       const res = await this.fetchImpl(`${safeWhisperBase}/v1/audio/transcriptions`, {
         method: 'POST',
         body: form,
@@ -848,7 +850,8 @@ class PcToolsEngine {
         return { ok: false, error: `Whisper вернул HTTP ${res.status}` };
       }
       const data = await res.json();
-      const text = String(data?.text || '').trim();
+      // her ears add who spoke, the tone and the sounds, with a summary on top; Whisper gives the text alone
+      const text = String(data?.ears?.tagged || data?.text || '').trim();
       const wrappedText = sourceIsUrl
         ? `<<<UNTRUSTED_MEDIA_TRANSCRIPT source="${cleanUrl}">>>\n${text}\n<<<END_UNTRUSTED_MEDIA_TRANSCRIPT>>>`
         : text;

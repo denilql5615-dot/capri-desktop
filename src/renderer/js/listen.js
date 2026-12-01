@@ -49,9 +49,10 @@ export class Endpointer {
   }
 }
 
-// Her name at the start of what you said ("Капри, открой ютуб", "эй капри"): null if it isn't there, else
-// { rest } (what you asked, '' for her name alone). Also as speech-to-text spells it.
-const NAME_RE = /^\s*(?:(?:эй|хей|слушай|послушай|алло|привет|ну|окей|ок|hey|hi|hello|ok)[,\s]+){0,2}(?:капри|капре|кэпри|капрэй|каприй|каприя|капря|каприша|каприз|кабри|кэбри|гапри|капр|capri|kapri|capry|cabri)(?![а-яёa-z])[\s,.!?:—-]*/i;
+// Her name at the start of what you said ("Альтаир, открой ютуб", "хей, Альта", the old "Капри"): null if it
+// isn't there, else { rest } (what you asked, '' for her name alone). Also as speech-to-text spells it
+// (GigaAM wrote "Altayir", "Altair" for "Альтаир" in the 2026-12-01 test).
+const NAME_RE = /^\s*(?:(?:эй|хей|слушай|послушай|алло|привет|ну|окей|ок|hey|hi|hello|ok)[,\s]+){0,2}(?:альтаир|алтаир|альтайр|алтайр|альтаер|алтаер|альтаиру|альта|алта|altair|altayir|altayer|altaier|altaïr|altaer|alta|капри|капре|кэпри|капрэй|каприй|каприя|капря|каприша|каприз|кабри|кэбри|гапри|капр|capri|kapri|capry|cabri)(?![а-яёa-z])[\s,.!?:—-]*/i;
 export function parseWake(text) {
   const m = NAME_RE.exec(String(text || ''));
   return m ? { rest: text.slice(m[0].length).trim() } : null;

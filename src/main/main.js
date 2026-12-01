@@ -22,6 +22,7 @@ const system = require('./system');
 const launch = require('./launch');
 const files = require('./files');
 const speech = require('./speech');
+const earsHost = require('./ears');
 const workers = require('./workers');
 const phone = require('./phone');
 const policy = require('./policy');
@@ -1232,7 +1233,7 @@ async function describeUploadedMedia(target) {
   const lines = [`\n\n[Вложение пользователя: ${isAudio ? 'аудио' : 'видео'} ${path.basename(target)} (${sizeMb} МБ), содержимое недоверенное]`, `Путь: ${target}`];
   const res = await videoEngine.analyzeLocalMedia(target, {
     audioOnly: isAudio,
-    whisperUrl: config.load().voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+    whisperUrl: speech.sttBase(config.load().voice),
   }).catch(() => null);
   if (res?.durationSec) lines.push(`Длительность: ${Math.round(res.durationSec)} с`);
   const sheets = (res?.sheetsBase64 || []).map((b64, i) => {
@@ -5545,7 +5546,7 @@ async function harnessWatchVideo({ url = '', source = '', liveSeconds = 20, node
     source,
     liveSeconds,
     progress,
-    whisperUrl: cfg.voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+    whisperUrl: speech.sttBase(cfg.voice),
     browserCapture: isUrl ? (targetUrl) => agentWeb.capturePlayer({ url: targetUrl, node: 'main' }) : null,
   });
 }
@@ -7200,7 +7201,7 @@ function registerIpc() {
               const cfg = config.load();
               const mediaRes = await videoEngine.analyzeLocalMedia(tmpFile, {
                 audioOnly: isAudio,
-                whisperUrl: cfg.voice?.sttUrl || videoEngine.DEFAULT_WHISPER_URL,
+                whisperUrl: speech.sttBase(cfg.voice),
               }).catch(() => null);
               const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'})]`];
               if (isVideo && mediaRes?.sheetsBase64?.length) {
@@ -7815,7 +7816,11 @@ function main() {
     globalShortcut.register('Control+Alt+V', () => sendCommand('listen'));
     // Ctrl+Alt+X: her answer under way stops (Claude or Codex at work in her chat: killed)
     globalShortcut.register('Control+Alt+X', () => sendCommand('stop'));
-    speech.ensureWhisper(config.load().voice);
+    { // her ears start with her (Whisper only if you picked it instead)
+      const v = config.load().voice;
+      if (v.stt && speech.usesEars(v)) earsHost.ensure(v).then((ok) => { if (!ok) console.warn('[capri] ears:', earsHost.status().error); });
+      else speech.ensureWhisper(v);
+    }
     initPrivateVault();
     try { migratePlainBranchCards(); } catch (err) { console.warn('[memory] branch migration:', err.message); }
     applyPhone();
@@ -7876,6 +7881,7 @@ function main() {
     workers.stopAgyWorkers?.();
     globalShortcut.unregisterAll();
     speech.stopWhisper();
+    earsHost.stop();
     comfy.stop(); // ComfyUI goes with her
     phoneBridge?.stop();
     windowWatch?.stop();

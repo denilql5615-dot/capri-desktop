@@ -1,11 +1,13 @@
 'use strict';
 
 // Her voice, both ways, through local servers that speak the OpenAI audio protocol:
-// what you say, written down by Whisper (D:\Capri\services\whisper-server, started here if it's
-// installed and not up yet), and what she answers, said by VoiceStudio. Recordings are sent to
-// those servers only and never kept.
+// what you say, written down by her ears (ears/: GigaAM-Multilingual-v2 with voices, sounds and emotions,
+// on the processor) or, only if you pick it (voice.sttEngine 'whisper'), the old Whisper server
+// (D:\Capri\services\whisper-server); what she answers, said by VoiceStudio. Recordings are sent to
+// those local servers only and never kept.
 
 const fs = require('node:fs');
+const ears = require('./ears');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -38,8 +40,30 @@ async function post(url, init, ms) {
 // other languages.
 const WAKE_PROMPT = 'Привет. Открой ютуб. Который час? Да. Нет. Давай, на час.';
 
-/** What you said, as text (16 kHz mono WAV in). `wake`: a bit of the always-on stream. */
+const usesEars = (voice = {}) => (voice.sttEngine || 'ears') === 'ears';
+/** Where media transcription (/transcribe, the video engine) sends audio: her ears, or Whisper if picked. */
+const sttBase = (voice = {}) => (usesEars(voice) ? ears.url(voice) : String(voice.sttUrl || 'http://127.0.0.1:8765').replace(/\/v1\/?$/, ''));
+
+/** What you said, as text (16 kHz mono WAV in). `wake`: a bit of the always-on stream (text only, quick). */
 async function transcribe(wav, voice, { wake = false } = {}) {
+  return (await hear(wav, voice, { wake })).text;
+}
+
+/** What you said and how: { text, ears } — ears (her ears only): speakers, sounds, emotion, summary, tagged text. */
+async function hear(wav, voice, { wake = false } = {}) {
+  if (usesEars(voice)) {
+    if (!(await ears.ensure(voice))) throw new Error(`ears: ${ears.status().error}`);
+    const form = new FormData();
+    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav');
+    form.append('mode', wake ? 'wake' : 'command');
+    const res = await post(`${ears.url(voice)}/v1/audio/transcriptions`, { method: 'POST', body: form }, STT_TIMEOUT_MS);
+    const json = await res.json();
+    return { text: String(json.text || '').trim(), ears: json.ears || null };
+  }
+  return { text: await whisperText(wav, voice, { wake }), ears: null };
+}
+
+async function whisperText(wav, voice, { wake = false } = {}) {
   const form = new FormData();
   form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav');
   form.append('model', voice.sttModel);
@@ -72,6 +96,9 @@ async function speak(text, voice) {
 /** A failed transcription in words you can act on ("fetch failed" says nothing). */
 function sttError(err, voice) {
   const msg = err?.message || String(err);
+  if (usesEars(voice)) {
+    return /^ears:/.test(msg) ? `Уши Альтаир не запустились: ${msg.slice(5).trim()}` : `Уши Альтаир не расслышали: ${msg}`;
+  }
   if (/fetch failed|ECONNREFUSED|timed out|aborted/i.test(msg)) {
     return isLocal(voice.sttUrl)
       ? 'Whisper не отвечает. Запусти start.bat в папке whisper-server или напиши текстом.'
@@ -95,7 +122,7 @@ async function up(url) {
 // At her start, and before each transcription: a server that went away since (another app that had
 // started it quit) comes back. With `wait`, until it answers (the model takes a while to load).
 async function ensureWhisper(voice, { wait = false, dir = WHISPER_DIR } = {}) {
-  if (!voice.stt) return;
+  if (!voice.stt || usesEars(voice)) return; // Whisper only when you picked it
   let u;
   try {
     u = new URL(voice.sttUrl);
@@ -137,4 +164,4 @@ function stopWhisper() {
   if (child && !child.killed) child.kill();
 }
 
-module.exports = { transcribe, speak, sttError, ensureWhisper, stopWhisper };
+module.exports = { transcribe, hear, speak, sttError, ensureWhisper, stopWhisper, sttBase, usesEars };
