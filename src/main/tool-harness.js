@@ -218,7 +218,7 @@ const DEFAULT_CONNECTOR_IDS = [
   'obsidian', 'opennotebook', 'nomad-kiwix', 'gemini-notebook', 'capri-web',
   'proton-pim', 'freshrss', 'freetube', 'youtube', 'penpot', 'presenton',
   'comfyui', 'libreoffice', 'home-server', 'docker', 'github', 'context7',
-  'science-search', 'huggingface', 'google-workspace', 'health-connect', 'wger', 'telegram',
+  'science-search', 'reputation-check', 'huggingface', 'google-workspace', 'health-connect', 'wger', 'telegram',
 ];
 
 const CONNECTOR_ICONS = {
@@ -228,6 +228,7 @@ const CONNECTOR_ICONS = {
   'gemini-notebook': 'book',
   'capri-web': 'search',
   'science-search': 'search',
+  'reputation-check': 'search',
   'proton-pim': 'mail',
   telegram: 'mail',
   freshrss: 'news',
@@ -1797,7 +1798,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'capri-web',
       icon: 'attach',
       label: 'Коннектор',
-      description: 'Query any connected integration by ID (obsidian, proton-pim, opennotebook, nomad-kiwix, freshrss, freetube, libreoffice, home-server, health-connect, wger, google-workspace, youtube, github, context7, science-search, huggingface). For your Obsidian notes prefer obsidian_search.',
+      description: 'Query any connected integration by ID (obsidian, proton-pim, opennotebook, nomad-kiwix, freshrss, freetube, libreoffice, home-server, health-connect, wger, google-workspace, youtube, github, context7, science-search, reputation-check, huggingface). For your Obsidian notes prefer obsidian_search. Use reputation-check for reviews, lawsuits and media mentions of a person or company (Tavily, ad-noise filtered).',
       parameters: {
         type: 'object',
         properties: {

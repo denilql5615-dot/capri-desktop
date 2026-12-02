@@ -11,7 +11,7 @@ const logos = {
   'home-server': 'linuxmint', huggingface: 'huggingface', libreoffice: 'libreoffice',
   'nomad-kiwix': 'kiwix', obsidian: 'obsidian', opennotebook: 'opennotebook',
   penpot: 'penpot', presenton: 'presenton', 'proton-pim': 'protonmail',
-  'science-search': 'openalex', telegram: 'telegram', wger: 'wger', youtube: 'youtube',
+  'science-search': 'openalex', 'reputation-check': 'searxng', telegram: 'telegram', wger: 'wger', youtube: 'youtube',
   'phone-health': 'healthconnect', 'phone-shizuku': 'shizuku', 'phone-habits': 'loophabits',
   'phone-maps': 'organicmaps', 'phone-fossify': 'fossify', 'phone-wger': 'wger',
   'phone-fmd': 'findmydevice', 'phone-termux': 'termux', 'phone-twine': 'twine',

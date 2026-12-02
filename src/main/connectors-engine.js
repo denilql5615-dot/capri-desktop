@@ -65,11 +65,19 @@ const CONFIGURABLE_CONNECTORS = new Set([
   'health-connect',
   'google-workspace',
   'gemini-notebook',
+  'reputation-check',
 ]);
 
 const TELEGRAM_TOKEN_RE = /^\d{6,12}:[A-Za-z0-9_-]{30,}$/;
 const DEFAULT_WGER_URL = 'http://192.168.0.107:8085';
 const OPENNOTEBOOK_URL = 'http://127.0.0.1:8502';
+const TAVILY_KEY_RE = /^tvly-[A-Za-z0-9_-]{10,}$/;
+// Marketplaces/ad-aggregators: noise for a reputation check, not genuine reviews/news.
+const REPUTATION_AD_NOISE_DOMAINS = Object.freeze([
+  'avito.ru', 'market.yandex.ru', 'wildberries.ru', 'ozon.ru', 'aliexpress.com',
+  'olx.ua', 'olx.kz', 'olx.uz', 'pinterest.com',
+]);
+const REPUTATION_AD_NOISE_TEXT_RE = /(?:реклама|промокод|скидк[а-я]+\s*\d|купить\s+со\s+скидк|заказать\s+сейчас|sponsored|advertisement|affiliate\s+link)/i;
 
 const GOOGLE_SETUP_STEPS = Object.freeze([
   '1. Открой Antigravity → Plugins Manager.',
@@ -201,6 +209,22 @@ const CURATED_CONNECTORS = Object.freeze([
     transport: 'https',
     url: 'https://api.openalex.org',
     hintTopic: 'научные статьи OpenAlex/PubMed',
+  },
+  {
+    id: 'reputation-check',
+    name: 'Репутация и СМИ (Tavily)',
+    category: 'knowledge',
+    icon: 'search',
+    description: 'Отзывы, судебные иски и упоминания в СМИ через Tavily — платный API (вне правила «только бесплатное», по решению Danyal 2026-12-02), фильтрует рекламный шум',
+    aliases: ['tavily', 'репутация', 'reputation'],
+    cloudOnly: true,
+    localOnly: false,
+    vaultOnly: false,
+    offlineSafe: false,
+    localSafe: false,
+    transport: 'https',
+    url: 'https://api.tavily.com',
+    hintTopic: 'репутационная проверка: отзывы, иски, упоминания в СМИ без рекламы',
   },
   {
     id: 'youtube',
@@ -524,6 +548,10 @@ const AUTO_TRIGGERS = Object.freeze([
     re: /(?:научн[а-я]+\s+стат|pubmed|openalex|arxiv|клиническ[а-я]+\s+исследовани|мета-?анализ\s+исследован)/i,
   },
   {
+    id: 'reputation-check',
+    re: /(?:репутаци[а-я]+\s+(?:проверк|компани|человек)|проверь\s+репутаци|отзывы\s+о\s|судебн[а-я]+\s+иск|упоминани[а-я]+\s+в\s+сми|что\s+пишут\s+в\s+сми|\btavily\b)/i,
+  },
+  {
     id: 'youtube',
     re: /(?:https?:\/\/(?:www\.)?(?:youtube\.com\/watch|youtu\.be\/|youtube\.com\/shorts)|(?:на|в)\s+(?:youtube|ютуб)\s+(?:ролик|видео|найди|разбери)|разбери\s+(?:ролик|видео)\s+(?:с\s+)?ютуб)/i,
   },
@@ -572,6 +600,7 @@ const RU_CONNECTOR_ALIASES = Object.freeze([
   ['nomad-kiwix', ['номад', 'кивикс', 'энциклопедия', 'офлайн библиотека', 'nomad', 'kiwix']],
   ['capri-web', ['веб поиск', 'интернет', 'браузер', 'веб', 'searxng']],
   ['science-search', ['научные статьи', 'наука', 'пабмед', 'pubmed', 'arxiv', 'openalex']],
+  ['reputation-check', ['репутация', 'отзывы', 'иски', 'судебные иски', 'упоминания в сми', 'tavily']],
   ['youtube', ['ютуб', 'youtube', 'yt']],
   ['gemini-notebook', ['дайджест', 'gemini notebook', 'notebooklm']],
   ['github', ['гитхаб', 'гит', 'репозиторий', 'репозитории', 'репо', 'коммиты', 'github', 'git']],
@@ -821,6 +850,7 @@ const ICON_BY_CONNECTOR = {
   'nomad-kiwix': 'book',
   'capri-web': 'search',
   'science-search': 'search',
+  'reputation-check': 'search',
   youtube: 'play',
   'gemini-notebook': 'book',
   github: 'github',
@@ -1063,6 +1093,12 @@ class ConnectorsEngine {
         }
         return { status: 'offline', detail: `URL задан (${wCfg.url}), ждёт проверки` };
       }
+      case 'reputation-check': {
+        const rCfg = cfg.connectorsConfig?.reputationCheck;
+        return rCfg?.token
+          ? { status: 'offline', detail: 'API-ключ Tavily задан, ждёт проверки' }
+          : { status: 'not_configured', detail: 'API-ключ Tavily не настроен' };
+      }
       case 'gemini-notebook': {
         const meta = cfg.notebookDigestMeta || {};
         const digestExists = fs.existsSync(this.notebookDigestFile());
@@ -1303,6 +1339,19 @@ class ConnectorsEngine {
           detail = `HTTP ${res?.status || 'ERR'}`;
           break;
         }
+        case 'reputation-check': {
+          const rCfg = cfg.connectorsConfig?.reputationCheck;
+          if (!rCfg?.token) {
+            status = 'not_configured';
+            detail = 'API-ключ Tavily не задан';
+          } else {
+            const probe = await this.probeTcpImpl('api.tavily.com', 443, PROBE_TIMEOUT_MS);
+            latencyMs = probe.latencyMs;
+            status = probe.ok ? 'connected' : 'offline';
+            detail = probe.ok ? 'api.tavily.com доступен, ключ задан' : 'api.tavily.com недоступен';
+          }
+          break;
+        }
         case 'wger': {
           const wCfg = cfg.connectorsConfig?.wger;
           const hasCustomUrl = Boolean(wCfg?.url);
@@ -1394,7 +1443,9 @@ class ConnectorsEngine {
     const resolvedUrl = def.id === 'wger' ? String(wgerCfg?.url || DEFAULT_WGER_URL) : (def.url || '');
     const resolvedHasToken = def.id === 'wger'
       ? Boolean(wgerCfg?.token)
-      : (def.id === 'telegram' ? Boolean(cfg?.telegramToken) : Boolean(def.hasToken));
+      : (def.id === 'telegram'
+        ? Boolean(cfg?.telegramToken)
+        : (def.id === 'reputation-check' ? Boolean(cfg?.connectorsConfig?.reputationCheck?.token) : Boolean(def.hasToken)));
 
     const item = {
       id: def.id,
@@ -1476,6 +1527,8 @@ class ConnectorsEngine {
         return this.configureTelegramConnector(payload, { mode, ephemeral });
       case 'wger':
         return this.configureWgerConnector(payload, { mode, ephemeral });
+      case 'reputation-check':
+        return this.configureReputationCheckConnector(payload, { mode, ephemeral });
       case 'health-connect': {
         const saved = this.saveHealthSummary(payload);
         if (!saved.ok) return saved;
@@ -1711,6 +1764,79 @@ class ConnectorsEngine {
       ok: true,
       reachable,
       message,
+      connector,
+      ...catalog,
+    };
+  }
+
+  async configureReputationCheckConnector(payload, { mode = 'chat', ephemeral = false } = {}) {
+    const cfg = this.getConfig() || {};
+    const existingConnectors = cfg.connectorsConfig && typeof cfg.connectorsConfig === 'object'
+      ? { ...cfg.connectorsConfig }
+      : {};
+
+    if (payload.clear === true) {
+      delete existingConnectors.reputationCheck;
+      this.saveConfig({ connectorsConfig: existingConnectors });
+      this.healthCache.delete('reputation-check');
+      const catalog = this.listConnectors({ mode, ephemeral });
+      const connector = catalog.items.find((i) => i.id === 'reputation-check') || null;
+      return {
+        ok: true,
+        connected: false,
+        message: 'API-ключ Tavily удалён.',
+        connector,
+        ...catalog,
+      };
+    }
+
+    const existingRep = existingConnectors.reputationCheck && typeof existingConnectors.reputationCheck === 'object'
+      ? existingConnectors.reputationCheck
+      : {};
+    const rawKey = typeof payload.token === 'string' ? payload.token.trim() : '';
+    const existingPlain = existingRep.token ? this.openKey(existingRep.token) : '';
+    const activeKey = rawKey || existingPlain;
+
+    if (!activeKey) {
+      return { ok: false, error: 'Укажи API-ключ Tavily (начинается с tvly-).' };
+    }
+    if (!TAVILY_KEY_RE.test(activeKey)) {
+      return { ok: false, error: 'Непохоже на ключ Tavily: формат должен быть tvly-...' };
+    }
+
+    let status = 'offline';
+    let detail = '';
+    try {
+      const res = await this.fetchImpl('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ api_key: activeKey, query: 'test', max_results: 1 }),
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+      if (res && res.ok) {
+        status = 'connected';
+        detail = 'Ключ Tavily проверен.';
+      } else if (res && (res.status === 401 || res.status === 403)) {
+        return { ok: false, error: `Tavily отклонил ключ (HTTP ${res.status}).` };
+      } else {
+        status = 'offline';
+        detail = `Tavily вернул HTTP ${res?.status || 'ERR'}.`;
+      }
+    } catch (err) {
+      return { ok: false, error: `Не удалось проверить ключ Tavily: ${err?.message || 'ошибка сети'}.` };
+    }
+
+    const sealedKey = this.sealKey(activeKey);
+    existingConnectors.reputationCheck = { token: sealedKey };
+    this.saveConfig({ connectorsConfig: existingConnectors });
+    this.healthCache.delete('reputation-check');
+
+    const catalog = this.listConnectors({ mode, ephemeral });
+    const connector = catalog.items.find((i) => i.id === 'reputation-check') || null;
+    return {
+      ok: true,
+      connected: status === 'connected',
+      message: detail || 'Ключ Tavily сохранён.',
       connector,
       ...catalog,
     };
@@ -2090,6 +2216,7 @@ class ConnectorsEngine {
       huggingface: 'ищу модели',
       context7: 'ищу библиотеки',
       wger: 'запрашиваю последние тренировки',
+      'reputation-check': 'ищу отзывы, иски и упоминания в СМИ (Tavily)',
       opennotebook: 'ищу источники в активном блокноте',
       penpot: 'читаю активный макет',
       presenton: 'проверяю обработчик презентаций',
@@ -2280,6 +2407,69 @@ class ConnectorsEngine {
           fenced: true,
           activitySummary: `получено статей: ${articles}`,
           text: parts.length ? parts.join('\n\n') : `По запросу «${term}» статьи в OpenAlex/PubMed не найдены или API недоступен.`,
+        };
+      }
+
+      case 'reputation-check': {
+        const rCfg = cfg.connectorsConfig?.reputationCheck;
+        const apiKey = rCfg?.token ? this.openKey(rCfg.token) : '';
+        if (!apiKey) {
+          return { fenced: true, text: 'Tavily не настроен: добавь API-ключ в настройках коннектора «Репутация и СМИ».' };
+        }
+
+        const subject = q
+          .replace(/(?:^|\s)(?:проверь|пробей|пробей репутацию|найди|узнай|поищи|покажи|репутаци[а-я]*|отзывы|иски|упоминани[а-я]*|в\s+сми|про|о|об|по|на\s+тему)(?=\s|$)/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!subject) {
+          return { fenced: true, text: 'Укажи имя человека или название компании для репутационной проверки.' };
+        }
+
+        progress?.({ phase: 'search', text: `Tavily · репутация «${subject}»` });
+
+        const runTavily = async (searchQuery, topic) => {
+          try {
+            const res = await this.fetchImpl('https://api.tavily.com/search', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                api_key: apiKey,
+                query: searchQuery,
+                search_depth: 'advanced',
+                topic: topic || 'general',
+                max_results: 6,
+                exclude_domains: REPUTATION_AD_NOISE_DOMAINS,
+              }),
+              signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+            });
+            if (!res || !res.ok) return [];
+            const json = await res.json();
+            const rows = Array.isArray(json?.results) ? json.results : [];
+            return rows.filter((r) => !REPUTATION_AD_NOISE_TEXT_RE.test(`${r.title || ''} ${r.content || ''}`));
+          } catch {
+            return [];
+          }
+        };
+
+        const [reviews, legal, media] = await Promise.all([
+          runTavily(`${subject} отзывы OR review`, 'general'),
+          runTavily(`${subject} судебный иск OR lawsuit OR суд`, 'general'),
+          runTavily(`${subject} упоминания СМИ`, 'news'),
+        ]);
+
+        const section = (title, rows) => (rows.length
+          ? `${title}:\n` + rows.slice(0, 5).map((r) => {
+            const snip = r.content ? `\n  ${String(r.content).replace(/\s+/g, ' ').slice(0, 220)}` : '';
+            return `- ${r.title || r.url} — ${r.url}${snip}`;
+          }).join('\n')
+          : `${title}: ничего не найдено (после фильтра рекламного шума).`);
+
+        const total = reviews.length + legal.length + media.length;
+        return {
+          fenced: true,
+          activitySummary: `найдено: ${total}`,
+          text: `Репутационная проверка «${subject}» (Tavily, без рекламного шума):\n\n`
+            + [section('Отзывы', reviews), section('Судебные иски', legal), section('Упоминания в СМИ', media)].join('\n\n'),
         };
       }
 

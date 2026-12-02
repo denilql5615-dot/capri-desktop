@@ -652,6 +652,7 @@ const CONNECTOR_ICON_BY_ID = {
   'nomad-kiwix': 'database',
   'capri-web': 'globe',
   'science-search': 'search',
+  'reputation-check': 'search',
   youtube: 'play',
   'gemini-notebook': 'file-text',
   github: 'branch',
@@ -675,6 +676,7 @@ const CONFIGURABLE_CONNECTOR_IDS = new Set([
   'health-connect',
   'google-workspace',
   'gemini-notebook',
+  'reputation-check',
 ]);
 
 const DEFAULT_GOOGLE_WORKSPACE_STEPS = [
@@ -3229,6 +3231,7 @@ export async function openCatalogModal({
     wger: { url: '', token: '' },
     'health-connect': { steps: '', sleepHours: '', avgHr: '', notes: '' },
     'google-workspace': { setupSteps: [...DEFAULT_GOOGLE_WORKSPACE_STEPS] },
+    'reputation-check': { token: '' },
   };
 
   const backdrop = document.createElement('div');
@@ -5880,6 +5883,8 @@ export async function openCatalogModal({
         } else if (id === 'wger') {
           connectorSetupDrafts.wger.token = '';
           if (payload.url) connectorSetupDrafts.wger.url = payload.url;
+        } else if (id === 'reputation-check') {
+          connectorSetupDrafts['reputation-check'].token = '';
         } else if (id === 'gemini-notebook') {
           const parsed = extractDigestPayload(res);
           if (parsed) digestResult = parsed;
@@ -6396,6 +6401,7 @@ export async function openCatalogModal({
       'health-connect': 'Локальный чек-ин здоровья',
       'google-workspace': 'Вход в Google Workspace',
       'gemini-notebook': 'Дайджест Gemini Notebook',
+      'reputation-check': 'Настройка Tavily (репутация и СМИ)',
     };
     title.textContent = titles[id] || `Настройка ${c.name || id}`;
 
@@ -6503,6 +6509,79 @@ export async function openCatalogModal({
           return;
         }
         await handleConnectorConfigure('telegram', tok ? { token: tok, link: true } : { link: true });
+      });
+
+      panel.appendChild(form);
+      return panel;
+    }
+
+    if (id === 'reputation-check') {
+      const steps = document.createElement('ul');
+      steps.className = 'slash-connector-setup__steps';
+      for (const line of [
+        '1. Получи API-ключ на tavily.com (платный, есть бесплатный лимит ~1000 запросов/мес).',
+        '2. Вставь ключ ниже — он проверяется сразу и хранится зашифрованным (DPAPI).',
+      ]) {
+        const li = document.createElement('li');
+        li.textContent = line;
+        steps.appendChild(li);
+      }
+      panel.appendChild(steps);
+
+      const form = document.createElement('form');
+      form.className = 'slash-connector-setup__form';
+      form.autocomplete = 'off';
+
+      const tokenInput = document.createElement('input');
+      tokenInput.type = 'password';
+      tokenInput.className = 'slash-skill-form__input';
+      tokenInput.autocomplete = 'off';
+      tokenInput.placeholder = 'tvly-...';
+      tokenInput.value = connectorSetupDrafts['reputation-check'].token;
+      tokenInput.disabled = busy;
+      tokenInput.addEventListener('input', () => {
+        connectorSetupDrafts['reputation-check'].token = tokenInput.value;
+      });
+      form.appendChild(makeField('API-ключ Tavily', tokenInput, 'Шифруется через Windows DPAPI', true));
+
+      if (feedback?.text) {
+        const fb = document.createElement('p');
+        fb.className = `slash-connector-setup__feedback ${feedback.ok ? 'is-ok' : 'is-error'}`;
+        fb.textContent = feedback.text;
+        form.appendChild(fb);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'slash-connector-setup__actions';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'slash-connector-btn';
+      cancelBtn.disabled = busy;
+      cancelBtn.textContent = 'Скрыть';
+      cancelBtn.addEventListener('click', () => {
+        openSetupConnectorId = null;
+        renderModal();
+      });
+
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'submit';
+      submitBtn.className = 'slash-connector-btn slash-connector-btn--primary';
+      submitBtn.disabled = busy;
+      submitBtn.textContent = busy ? 'Проверяю…' : 'Сохранить и проверить';
+
+      actions.append(cancelBtn, submitBtn);
+      form.appendChild(actions);
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const tok = connectorSetupDrafts['reputation-check'].token.trim();
+        if (!tok && c.status === 'not_configured') {
+          connectorConfigFeedback.set('reputation-check', { ok: false, text: 'Вставь API-ключ Tavily (tvly-...).' });
+          renderModal();
+          return;
+        }
+        await handleConnectorConfigure('reputation-check', tok ? { token: tok } : {});
       });
 
       panel.appendChild(form);

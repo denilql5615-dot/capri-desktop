@@ -116,6 +116,35 @@ function makeFixtureEnv() {
     if (u.includes('context7.com')) {
       return { ok: true, status: 200, json: async () => ({ results: [{ id: '/electron/electron', title: 'Electron', description: 'Desktop framework' }] }) };
     }
+    if (u.includes('api.tavily.com/search')) {
+      const body = JSON.parse(init?.body || '{}');
+      if (body.api_key === 'bad-tavily-key') {
+        return { ok: false, status: 401, json: async () => ({ detail: 'Unauthorized' }) };
+      }
+      if (body.api_key !== 'tvly-test-good-key-0000000000') {
+        return { ok: false, status: 401, json: async () => ({ detail: 'Unauthorized' }) };
+      }
+      if (body.topic === 'news') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ results: [{ title: 'СМИ пишут о компании', url: 'https://news.example.org/a', content: 'Нейтральная заметка в СМИ.' }] }),
+        };
+      }
+      if (/иск|lawsuit|суд/i.test(body.query)) {
+        return { ok: true, status: 200, json: async () => ({ results: [] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            { title: 'Честный отзыв клиента', url: 'https://reviews.example.org/a', content: 'Нормальный отзыв без рекламы.' },
+            { title: 'Скидка 50%! Купить сейчас', url: 'https://adfarm.example.org/b', content: 'Реклама, промокод внутри.' },
+          ],
+        }),
+      };
+    }
     if (u.includes('127.0.0.1:8123/api/v2/workout')) {
       return {
         ok: true,
@@ -216,10 +245,10 @@ test('ConnectorsEngine exposes 23 curated connectors across 4 ordered categories
       listed.categories.map((c) => c.title),
       ['Почта, календарь и связь', 'Память, знания и медиа', 'Код, модели и инфраструктура', 'Здоровье и личный спорт'],
     );
-    assert.equal(CURATED_CONNECTORS.length, 23);
-    assert.equal(listed.items.length, 23);
-    assert.equal(listed.stats.total, 23);
-    assert.equal(listed.stats.enabled, 23);
+    assert.equal(CURATED_CONNECTORS.length, 24);
+    assert.equal(listed.items.length, 24);
+    assert.equal(listed.stats.total, 24);
+    assert.equal(listed.stats.enabled, 24);
 
     const byId = new Map(listed.items.map((i) => [i.id, i]));
     assert.equal(byId.get('proton-pim').cloudOnly, true);
@@ -238,6 +267,9 @@ test('ConnectorsEngine exposes 23 curated connectors across 4 ordered categories
     assert.equal(byId.get('wger').localOnly, true);
     assert.equal(byId.get('wger').offlineSafe, true);
     assert.equal(byId.get('wger').configurable, true);
+    assert.equal(byId.get('reputation-check').cloudOnly, true);
+    assert.equal(byId.get('reputation-check').configurable, true);
+    assert.equal(byId.get('reputation-check').category, 'knowledge');
   } finally {
     fs.rmSync(env.base, { recursive: true, force: true });
   }
@@ -336,6 +368,50 @@ test('External fetches are fenced as untrusted data and escape embedded fence ma
   }
 });
 
+test('reputation-check (Tavily): configure seals key via DPAPI, rejects bad format/auth, filters ad noise', async () => {
+  const env = makeFixtureEnv();
+  try {
+    // not configured yet: query refuses cleanly
+    const unconfigured = await env.engine.queryConnector({ id: 'reputation-check', query: 'Acme Corp' });
+    assert.equal(unconfigured.ok, true);
+    assert.match(unconfigured.reply, /не настроен/);
+
+    // rejects obviously wrong key format before any network call
+    const badFormat = await env.engine.configureConnector({ id: 'reputation-check', token: 'not-a-tavily-key' });
+    assert.equal(badFormat.ok, false);
+    assert.match(badFormat.error, /tvly-/);
+
+    // rejects a well-formed but server-refused key
+    const badAuth = await env.engine.configureConnector({ id: 'reputation-check', token: 'bad-tavily-key' });
+    assert.equal(badAuth.ok, false);
+
+    // accepts and seals a working key; plaintext never leaks into saved config
+    const ok = await env.engine.configureConnector({ id: 'reputation-check', token: 'tvly-test-good-key-0000000000' });
+    assert.equal(ok.ok, true);
+    assert.ok(!JSON.stringify(ok).includes('tvly-test-good-key-0000000000'));
+    assert.ok(env.getCfg().connectorsConfig.reputationCheck.token.startsWith('enc:'));
+    assert.ok(!env.getCfg().connectorsConfig.reputationCheck.token.includes('tvly-test-good-key-0000000000'));
+
+    // query now runs, fences output, and drops the ad-noise result while keeping the genuine review
+    const res = await env.engine.queryConnector({ id: 'reputation-check', query: 'Acme Corp' });
+    assert.equal(res.ok, true);
+    assert.equal(res.fenced, true);
+    assert.match(res.reply, /^<<<UNTRUSTED CONNECTOR DATA \(reputation-check\)/);
+    assert.match(res.reply, /Честный отзыв клиента/);
+    assert.doesNotMatch(res.reply, /Скидка 50%! Купить сейчас/);
+    assert.match(res.reply, /СМИ пишут о компании/);
+    assert.match(res.reply, /Судебные иски: ничего не найдено/);
+    assert.match(res.reply, /<<<END UNTRUSTED \(reputation-check\)>>>$/);
+
+    // clear removes the key
+    const cleared = await env.engine.configureConnector({ id: 'reputation-check', clear: true });
+    assert.equal(cleared.ok, true);
+    assert.equal(env.getCfg().connectorsConfig.reputationCheck, undefined);
+  } finally {
+    fs.rmSync(env.base, { recursive: true, force: true });
+  }
+});
+
 test('Custom MCP 2-step add/remove seals token via DPAPI and never leaks plaintext token', async () => {
   const env = makeFixtureEnv();
   try {
@@ -406,7 +482,7 @@ test('Health probe cache uses 30s TTL and checkAll populates all connectors', as
 
     const all = await env.engine.checkAll();
     assert.equal(all.ok, true);
-    assert.equal(all.items.length, 23);
+    assert.equal(all.items.length, 24);
   } finally {
     fs.rmSync(env.base, { recursive: true, force: true });
   }
@@ -431,6 +507,7 @@ test('Hybrid auto-routing: @mentions, NL triggers without @, zero greeting false
     assert.deepEqual(env.engine.detectAutoConnectors('Покажи git status в capri-desktop', active), ['github']);
     assert.deepEqual(env.engine.detectAutoConnectors('Найди научные статьи pubmed про сон', active), ['science-search']);
     assert.deepEqual(env.engine.detectAutoConnectors('Сколько шагов и как я спал сегодня?', active), ['health-connect']);
+    assert.deepEqual(env.engine.detectAutoConnectors('Проверь репутацию компании Acme', active), ['reputation-check']);
 
     // Compact hints <= 120 tokens
     const hints = env.engine.buildConnectorHints({ mode: 'chat', isCloud: false });
@@ -486,7 +563,7 @@ test('SlashCommandEngine wires live connectors section and /connectors command',
     const connSec = catalog.sections.find((s) => s.id === 'connectors');
     assert.ok(connSec);
     assert.equal(connSec.stage, undefined);
-    assert.equal(connSec.items.length, 23);
+    assert.equal(connSec.items.length, 24);
     assert.equal(connSec.items.find((i) => i.id === 'proton-pim').pausedInMode, false);
     assert.equal(connSec.items.find((i) => i.id === 'obsidian').pausedInMode, false);
 
@@ -540,7 +617,7 @@ test('PhoneBridge exposes /connectors HTTP endpoints, /ping flag, and 1-step [[u
 
     const list = await reqJson('GET', '/connectors?mode=private&ephemeral=false');
     assert.equal(list.status, 200);
-    assert.equal(list.data.items.length, 23);
+    assert.equal(list.data.items.length, 24);
     assert.equal(list.data.items.find((i) => i.id === 'proton-pim').pausedInMode, false);
 
     const tog = await reqJson('POST', '/connectors/toggle', { id: 'youtube', enabled: false });
