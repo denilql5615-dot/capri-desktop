@@ -10,6 +10,7 @@
 const fs = require('node:fs');
 const ears = require('./ears');
 const herVoice = require('./voice');
+const { forSpeech: speakable } = require('./voice/normalize');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -89,7 +90,12 @@ async function speak(text, voice) {
     .trim()
     .slice(0, MAX_SPOKEN);
   if (!input) return null;
-  if (usesOwnVoice(voice)) return new Uint8Array(await herVoice.toMp3(await herVoice.synth(input, voice, { timeoutMs: TTS_TIMEOUT_MS })));
+  if (usesOwnVoice(voice)) {
+    // numbers, dates, code and names as she should say them (voice/normalize.js); from the raw text: it sees the backticks
+    const spoken = speakable(String(text || '')).slice(0, MAX_SPOKEN * 2);
+    if (!spoken) return null;
+    return new Uint8Array(await herVoice.toMp3(await herVoice.synth(spoken, voice, { timeoutMs: TTS_TIMEOUT_MS })));
+  }
   const res = await post(`${base(voice.ttsUrl)}/audio/speech`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

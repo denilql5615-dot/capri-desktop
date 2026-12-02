@@ -25,7 +25,9 @@ function ensure(voice = {}, { dataDir } = {}) {
   const dir = voice.earsDir || DEFAULT_DIR;
   const lack = missing(dir);
   if (lack.length) { last = { ok: false, error: `нет моделей ушей в ${dir}: ${lack.join(', ')}` }; return Promise.resolve(false); }
-  const args = JSON.stringify({ dir, port: voice.earsPort || DEFAULT_PORT, data: dataDir || dir, threads: voice.earsThreads || 4, ced: voice.earsCed || 'ced-base' });
+  const args = JSON.stringify({ dir, port: voice.earsPort || DEFAULT_PORT, data: dataDir || dir, threads: voice.earsThreads || 4, ced: voice.earsCed || 'ced-base',
+    // her own voice, so the sentry never wakes on herself (ears-host.js)
+    selfVoice: voice.ttsRef || 'D:\\Capri\\models\\voice\\altair_ref.wav', selfMatch: voice.selfMatch || 0.65 }); // her clips 0.68–0.79, other voices −0.02–0.22 (one low dark female 0.68)
   const proc = fork(path.join(__dirname, 'ears-host.js'), [args], {
     serialization: 'advanced', windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },

@@ -14,8 +14,11 @@ const DEFAULTS = {
   ttsServer: 'D:\\Capri\\tools\\llama.cpp\\llama-server.exe',
   ttsDir: 'D:\\Capri\\models\\tts\\gguf',
   ttsModelFile: 'Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf',
-  ttsMmprojFile: 'mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf',
+  // our own codec conversion WITH the reference encoder (ggml-org's lacks it): the voice continues the
+  // reference itself (ICL) — closer timbre, its breathing and intonation (Danyal's pick, 2026-12-02)
+  ttsMmprojFile: 'mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0-icl.gguf',
   ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
+  ttsSeed: 3, // the take Danyal liked best; a fixed seed keeps her delivery the same from line to line
   ttsPort: 8767,
   ttsIdleMin: 20,
   ttsCtx: 2048, // a line of text + up to 512 audio frames; the server default reserved ~3 GB of VRAM
@@ -117,7 +120,7 @@ async function synth(text, voice, { timeoutMs = 60000, seed } = {}) {
   if (!(await ensure(voice))) throw new Error(`voice: ${last.error}`);
   const ref = reference(voice);
   const body = { input: text, lang: 'ru', speaker_ref_b64: ref.b64, ...(ref.text && { speaker_ref_text: ref.text }),
-    n_predict: framesFor(text), response_format: 'wav', ...(seed != null && { seed }) };
+    n_predict: framesFor(text), response_format: 'wav', seed: seed ?? opt(voice, 'ttsSeed') };
   const res = await fetch(`${url(voice)}/tts`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
   armIdle(voice);
   if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
