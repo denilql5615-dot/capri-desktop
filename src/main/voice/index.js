@@ -54,7 +54,8 @@ function ensure(voice) {
   stopping = false;
   const args = ['-m', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')), '-mm', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')),
     '-ngl', '99', '--host', '127.0.0.1', '--port', String(opt(voice, 'ttsPort')), '--no-webui', '--tts-lang', 'ru', '-np', '1', '-c', String(opt(voice, 'ttsCtx')),
-    '-b', '256', '-ub', '128']; // small batches: 2.7 GB of VRAM instead of 3.1, same speed (0.27x real time warm)
+    '-b', '256', '-ub', '128', // small batches: 2.7 GB of VRAM instead of 3.1, same speed (0.27x real time warm)
+    '-lm', 'none']; // no memory-mapped copy of the model in RAM: 2.3 GB instead of 3.1 (2026-12-02)
   const proc = spawn(opt(voice, 'ttsServer'), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   child = proc;
   let tail = '';
