@@ -91,10 +91,37 @@ function cut(samples) {
   return out;
 }
 
+// Her own voice (2026-12-02): a sample of it lets the sentry ignore «Альтаир» said by HER — from her speakers,
+// a recording or a test file — instead of waking on herself. Loaded on first use; cosine on CAM++ prints.
+const SELF_MATCH = Number(opts.selfMatch || 0.65);
+let selfPrint;
+function selfVoice() {
+  if (selfPrint !== undefined) return selfPrint;
+  selfPrint = null;
+  try {
+    if (opts.selfVoice && fs.existsSync(opts.selfVoice)) {
+      const v = voiceprint(P.readWav(fs.readFileSync(opts.selfVoice)));
+      const n = Math.hypot(...v); selfPrint = Array.from(v, (x) => x / n);
+    }
+  } catch (err) { console.warn('[ears] self voice:', err.message); }
+  return selfPrint;
+}
+function selfSimilarity(samples) {
+  const me = selfVoice();
+  if (!me || samples.length < 0.8 * P.SR) return null;
+  const v = voiceprint(samples); const n = Math.hypot(...v) || 1;
+  let c = 0; for (let i = 0; i < v.length; i++) c += (v[i] / n) * me[i];
+  return +c.toFixed(3);
+}
+
 /** mode: "wake" (text only, quick), "command" (one phrase, everything), "full" (a recording, cut by VAD). */
 async function analyze(samples, mode) {
   const duration = samples.length / P.SR;
-  if (mode === 'wake') return { text: text(samples.subarray(0, 30 * P.SR)), duration };
+  if (mode === 'wake') {
+    const self = selfSimilarity(samples.subarray(0, 30 * P.SR));
+    if (self != null && self >= SELF_MATCH) return { text: '', duration, self }; // her own voice: never wakes her
+    return { text: text(samples.subarray(0, 30 * P.SR)), duration, ...(self != null && { self }) };
+  }
   // a full answer waits (up to 20 s, once after a start) for the emotion model to warm up, not to skip the tone
   if (!emoLabels) await Promise.race([emoReady, new Promise((r) => setTimeout(r, 20000))]);
   const pieces = mode === 'command' && duration <= 30 ? [{ start: 0, samples }] : cut(samples);

@@ -24,3 +24,24 @@ test('speech.usesOwnVoice: her own voice unless VoiceStudio is picked', () => {
   assert.strictEqual(speech.usesOwnVoice({ ttsEngine: 'altair' }), true);
   assert.strictEqual(speech.usesOwnVoice({ ttsEngine: 'voicestudio' }), false);
 });
+
+test('forSpeech: numbers, dates, units, times and code are said, not spelled', () => {
+  const { forSpeech, cardinal, ordinal } = require('../src/main/voice/normalize');
+  assert.strictEqual(cardinal(0), 'ноль');
+  assert.strictEqual(cardinal(1000), 'тысяча');
+  assert.strictEqual(cardinal(2), 'два');
+  assert.strictEqual(cardinal(2, { fem: true }), 'две');
+  assert.strictEqual(cardinal(1500000), 'один миллион пятьсот тысяч');
+  assert.strictEqual(ordinal(2026), 'две тысячи двадцать шестого');
+  assert.strictEqual(ordinal(3, 'nom'), 'третье');
+  assert.strictEqual(ordinal(1990, 'prep'), 'тысяча девятьсот девяностом');
+  assert.strictEqual(forSpeech('Сегодня 2 декабря 2026 года.'), 'Сегодня второе декабря две тысячи двадцать шестого года.');
+  assert.strictEqual(forSpeech('До 3 декабря.'), 'До третьего декабря.');
+  assert.strictEqual(forSpeech('Свободно 12,4 ГБ, загрузка 18%.'), 'Свободно двенадцать целых четыре десятых гигабайта, загрузка восемнадцать процентов.');
+  assert.strictEqual(forSpeech('Через 2 минуты и 5 минут.'), 'Через две минуты и пять минут.');
+  assert.strictEqual(forSpeech('Сейчас 23:45.'), 'Сейчас двадцать три сорок пять.');
+  assert.strictEqual(forSpeech('Запустила llama.cpp, ветка fix/yt-cookies.'), 'Запустила лама си-пи-пи, ветка fix yt cookies.');
+  assert.strictEqual(forSpeech('**Важно:** проверь `config.js` и https://x.y/z'), 'Важно: проверь и');
+  assert.strictEqual(forSpeech('Сервер .107 и ПК.'), 'Сервер точка сто семь и пэ-ка.');
+  assert.strictEqual(forSpeech('Список: 1) голос; 2) уши.'), 'Список: голос; уши.');
+});
