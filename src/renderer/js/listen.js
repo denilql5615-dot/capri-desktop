@@ -128,6 +128,22 @@ const join = (chunks) => {
   return all;
 };
 
+/** Her answer in pieces to say one after another: the first sentence alone (it sounds soonest), then
+ * sentences grouped up to ~220 characters; about 1200 characters in all (the rest is read in the panel). */
+export function speechParts(text, { first = 160, size = 220, total = 1200 } = {}) {
+  const clean = String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/\s+/g, ' ').trim().slice(0, total);
+  const sentences = clean.match(/[^.!?…]+(?:[.!?…]+["»)]*|$)/g)?.map((s) => s.trim()).filter(Boolean) || [];
+  const parts = [];
+  for (const s of sentences) {
+    const last = parts.at(-1);
+    const limit = parts.length === 1 ? size : (parts.length ? size : first);
+    if (last && parts.length > 1 && last.length + s.length + 1 <= limit) parts[parts.length - 1] = `${last} ${s}`;
+    else if (last && parts.length === 1 && last.length < 40 && last.length + s.length + 1 <= first) parts[0] = `${last} ${s}`;
+    else parts.push(s);
+  }
+  return parts;
+}
+
 export class Listen {
   constructor({ host, chat, panel }) {
     this.host = host;
@@ -313,22 +329,38 @@ export class Listen {
   }
 
   // her answer, out loud (only the latest: a new one, or you talking, cuts it off)
+  // Sentence by sentence (her own voice, 2026-12-02): the first one sounds while the next is being made,
+  // so a long answer starts in seconds instead of after the whole of it.
   async say(text) {
     if (!this.voice.tts) return;
     const turn = ++this.said;
-    const mp3 = await this.host.speak(text);
-    if (!mp3 || turn !== this.said) return;
-    this.hush(false);
-    const url = URL.createObjectURL(new Blob([mp3], { type: 'audio/mpeg' }));
-    const audio = new Audio(url);
-    const done = () => {
-      URL.revokeObjectURL(url);
-      if (this.audio === audio) this.audio = null;
-      this.quietUntil = performance.now() + 500; // the room still rings with her for a moment
-    };
-    audio.onended = audio.onerror = done;
-    this.audio = audio;
-    audio.play().catch(done);
+    const parts = speechParts(text);
+    let next = parts.length ? this.host.speak(parts[0]) : null;
+    for (let i = 0; i < parts.length; i += 1) {
+      const mp3 = await next;
+      if (turn !== this.said) return;
+      next = i + 1 < parts.length ? this.host.speak(parts[i + 1]) : null;
+      if (!mp3) continue;
+      if (i === 0) this.hush(false);
+      await this.play(mp3);
+      if (turn !== this.said) return;
+    }
+  }
+
+  play(mp3) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(new Blob([mp3], { type: 'audio/mpeg' }));
+      const audio = new Audio(url);
+      const done = () => {
+        URL.revokeObjectURL(url);
+        if (this.audio === audio) this.audio = null;
+        this.quietUntil = performance.now() + 500; // the room still rings with her for a moment
+        resolve();
+      };
+      audio.onended = audio.onerror = audio.onpause = done;
+      this.audio = audio;
+      audio.play().catch(done);
+    });
   }
 
   hush(cancel = true) {

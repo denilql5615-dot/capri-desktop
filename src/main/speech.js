@@ -3,17 +3,19 @@
 // Her voice, both ways, through local servers that speak the OpenAI audio protocol:
 // what you say, written down by her ears (ears/: GigaAM-Multilingual-v2 with voices, sounds and emotions,
 // on the processor) or, only if you pick it (voice.sttEngine 'whisper'), the old Whisper server
-// (D:\Capri\services\whisper-server); what she answers, said by VoiceStudio. Recordings are sent to
-// those local servers only and never kept.
+// (D:\Capri\services\whisper-server); what she answers, said in her own voice (voice/: Qwen3-TTS in
+// llama.cpp, since 2026-12-02) or, if picked (voice.ttsEngine 'voicestudio'), by VoiceStudio. Recordings
+// are sent to those local servers only and never kept.
 
 const fs = require('node:fs');
 const ears = require('./ears');
+const herVoice = require('./voice');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const WHISPER_DIR = process.env.CAPRI_WHISPER_DIR || 'D:\\Capri\\services\\whisper-server';
 const STT_TIMEOUT_MS = 60000;
-const TTS_TIMEOUT_MS = 30000;
+const TTS_TIMEOUT_MS = 60000; // her own voice: ~0.6x real time, plus a cold start of a few seconds
 const WHISPER_BOOT_MS = 60000; // large-v3-turbo onto the graphics card
 const MAX_SPOKEN = 1200; // a long answer is read in the panel; she says the start of it
 
@@ -75,6 +77,8 @@ async function whisperText(wav, voice, { wake = false } = {}) {
   return String(json.text || '').trim();
 }
 
+const usesOwnVoice = (voice) => (voice?.ttsEngine || 'altair') === 'altair';
+
 /** Her line, as mp3 bytes. Markdown and emoji are dropped: they'd be read out. */
 async function speak(text, voice) {
   const input = String(text || '')
@@ -85,6 +89,7 @@ async function speak(text, voice) {
     .trim()
     .slice(0, MAX_SPOKEN);
   if (!input) return null;
+  if (usesOwnVoice(voice)) return new Uint8Array(await herVoice.toMp3(await herVoice.synth(input, voice, { timeoutMs: TTS_TIMEOUT_MS })));
   const res = await post(`${base(voice.ttsUrl)}/audio/speech`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -164,4 +169,4 @@ function stopWhisper() {
   if (child && !child.killed) child.kill();
 }
 
-module.exports = { transcribe, hear, speak, sttError, ensureWhisper, stopWhisper, sttBase, usesEars };
+module.exports = { transcribe, hear, speak, sttError, ensureWhisper, stopWhisper, sttBase, usesEars, usesOwnVoice };

@@ -67,7 +67,7 @@ const DEFAULTS = {
   pcReact: true,     // she reacts to your PC: the processor at full tilt, the battery, the network, a USB stick, a game (pc.js)
   watchScreen: false, // she looks at your screen now and then and says something about it (look.js)
   lookAsked: false,  // she told you what looking means (where the picture goes) and you said yes
-  // her voice (speech.js): Ctrl+Alt+V and you talk, her ears write it down, VoiceStudio says her answer
+  // her voice (speech.js): Ctrl+Alt+V and you talk, her ears write it down, her own voice says the answer
   voice: {
     stt: true,
     // what hears you: 'ears' (ears/: GigaAM-Multilingual-v2 + voices, sounds, emotions, on the processor) or
@@ -84,7 +84,11 @@ const DEFAULTS = {
     // she listens for her name ("Альтаир, …") all the time, through her ears on this PC only: off until you say so
     wake: false,
     tts: true,
-    ttsUrl: 'http://127.0.0.1:3900/v1', // local VoiceStudio
+    // what speaks: 'altair' (voice/: her own voice, Qwen3-TTS 1.7B Q4 in llama.cpp cloning
+    // models/voice/altair_ref.wav; stops after ttsIdleMin quiet minutes to free the GPU) or 'voicestudio'
+    ttsEngine: 'altair',
+    ttsIdleMin: 20,
+    ttsUrl: 'http://127.0.0.1:3900/v1', // local VoiceStudio, with ttsEngine 'voicestudio'
     ttsModel: 'tts-1',
     ttsVoice: 'capri_dry',
   },

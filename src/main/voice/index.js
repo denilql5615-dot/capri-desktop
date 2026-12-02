@@ -1,0 +1,137 @@
+'use strict';
+
+// Her own voice (2026-12-02): Qwen3-TTS 1.7B Base Q4 in llama.cpp's llama-server, cloning the reference
+// voice made for her (D:\Capri\models\voice\altair_ref.wav, a VoiceDesign take Danyal chose). One process
+// on 127.0.0.1, started on the first line she says, stopped after a quiet spell to give the GPU back,
+// brought back after a crash (at most 3 times a minute). Replaces VoiceStudio (still selectable).
+// Bench: genesis-src/reports + Obsidian «Голос Альтаир»: similarity 0.84, ~0.6x real time on the RTX 4060.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, execFile } = require('node:child_process');
+
+const DEFAULTS = {
+  ttsServer: 'D:\\Capri\\tools\\llama.cpp\\llama-server.exe',
+  ttsDir: 'D:\\Capri\\models\\tts\\gguf',
+  ttsModelFile: 'Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf',
+  ttsMmprojFile: 'mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf',
+  ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
+  ttsPort: 8767,
+  ttsIdleMin: 20,
+  ttsCtx: 2048, // a line of text + up to 512 audio frames; the server default reserved ~3 GB of VRAM
+};
+const START_TIMEOUT_MS = 90000;
+const FRAMES_PER_SEC = 12.5; // the 12 Hz codec
+const MAX_FRAMES = 512;
+
+let child = null;
+let ready = null;
+let last = { ok: false, error: 'не запускалась' };
+let restarts = [];
+let idleTimer = null;
+let refCache = null;
+let stopping = false;
+
+const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
+const url = (voice) => `http://127.0.0.1:${opt(voice, 'ttsPort')}`;
+
+function missing(voice) {
+  const need = [opt(voice, 'ttsServer'), path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')),
+    path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')), opt(voice, 'ttsRef')];
+  return need.filter((p) => !fs.existsSync(p));
+}
+
+async function healthy(voice) {
+  try { const r = await fetch(`${url(voice)}/health`, { signal: AbortSignal.timeout(1500) }); return r.ok; } catch { return false; }
+}
+
+/** Start her voice if it is not running; resolves true when it answers. */
+function ensure(voice) {
+  armIdle(voice);
+  if (ready) return ready;
+  const gone = missing(voice);
+  if (gone.length) { last = { ok: false, error: `нет файлов голоса: ${gone.join(', ')}` }; return Promise.resolve(false); }
+  stopping = false;
+  const args = ['-m', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')), '-mm', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')),
+    '-ngl', '99', '--host', '127.0.0.1', '--port', String(opt(voice, 'ttsPort')), '--no-webui', '--tts-lang', 'ru', '-np', '1', '-c', String(opt(voice, 'ttsCtx')),
+    '-b', '256', '-ub', '128']; // small batches: 2.7 GB of VRAM instead of 3.1, same speed (0.27x real time warm)
+  const proc = spawn(opt(voice, 'ttsServer'), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  child = proc;
+  let tail = '';
+  proc.stderr.on('data', (d) => { tail = (tail + d).slice(-2000); });
+  ready = new Promise((resolve) => {
+    const t0 = Date.now();
+    const poll = async () => {
+      if (child !== proc) return resolve(false);
+      if (await healthy(voice)) { last = { ok: true, port: opt(voice, 'ttsPort'), loadMs: Date.now() - t0 }; return resolve(true); }
+      if (Date.now() - t0 > START_TIMEOUT_MS) { last = { ok: false, error: 'голос не поднялся за 90 с' }; return resolve(false); }
+      setTimeout(poll, 400);
+    };
+    poll();
+    proc.on('exit', (code) => {
+      if (child === proc) { child = null; ready = null; }
+      if (stopping) return resolve(false);
+      last = { ok: false, error: `голос остановился (${code}) ${tail.replace(/\s+/g, ' ').slice(-300)}`.trim() };
+      console.warn('[capri] voice:', last.error);
+      const now = Date.now();
+      restarts = restarts.filter((t) => now - t < 60000);
+      if (restarts.length < 3) { restarts.push(now); setTimeout(() => ensure(voice), 2000); }
+      resolve(false);
+    });
+  });
+  return ready;
+}
+
+function armIdle(voice) {
+  clearTimeout(idleTimer);
+  const min = Number(opt(voice, 'ttsIdleMin'));
+  if (min > 0) { idleTimer = setTimeout(() => stop(), min * 60000); idleTimer.unref?.(); }
+}
+
+function stop() {
+  clearTimeout(idleTimer);
+  stopping = true;
+  if (child) { try { child.kill(); } catch {} }
+  child = null; ready = null;
+}
+
+function reference(voice) {
+  const file = opt(voice, 'ttsRef');
+  const stat = fs.statSync(file);
+  if (!refCache || refCache.file !== file || refCache.mtime !== stat.mtimeMs) {
+    const txt = file.replace(/\.wav$/i, '.txt');
+    refCache = { file, mtime: stat.mtimeMs, b64: fs.readFileSync(file).toString('base64'), text: fs.existsSync(txt) ? fs.readFileSync(txt, 'utf8').trim() : '' };
+  }
+  return refCache;
+}
+
+/** Frames enough for the text with room to breathe, so a sentence never runs on into babble. */
+function framesFor(text) {
+  const sec = String(text).length / 11 + 1.5; // Russian speech: ~11-15 characters a second
+  return Math.min(MAX_FRAMES, Math.ceil(sec * 1.8 * FRAMES_PER_SEC));
+}
+
+/** One line in her voice: WAV bytes (24 kHz mono). */
+async function synth(text, voice, { timeoutMs = 60000, seed } = {}) {
+  if (!(await ensure(voice))) throw new Error(`voice: ${last.error}`);
+  const ref = reference(voice);
+  const body = { input: text, lang: 'ru', speaker_ref_b64: ref.b64, ...(ref.text && { speaker_ref_text: ref.text }),
+    n_predict: framesFor(text), response_format: 'wav', ...(seed != null && { seed }) };
+  const res = await fetch(`${url(voice)}/tts`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+  armIdle(voice);
+  if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+/** WAV -> MP3 (what the chat window and the phone already play). */
+function toMp3(wav, ffmpegBin = 'ffmpeg') {
+  return new Promise((resolve, reject) => {
+    const p = execFile(ffmpegBin, ['-v', 'error', '-f', 'wav', '-i', 'pipe:0', '-codec:a', 'libmp3lame', '-b:a', '96k', '-f', 'mp3', 'pipe:1'],
+      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+    p.stdin.end(wav);
+  });
+}
+
+const status = () => ({ ...last, running: Boolean(child) });
+
+module.exports = { DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url };
