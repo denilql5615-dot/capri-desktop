@@ -384,11 +384,10 @@ function createAgentWeb({
         'Ответь кратко на русском. Отдели факты от гипотез, укажи ссылки на конкретные исходники и один следующий шаг.',
       ].join('\n'), {
         model: worker === 'hydrogen' ? 'code' : 'research',
-        task: true,
         open: () => browser.openSession(browserOpts(cfg)),
       });
     },
-    async askGemini({ prompt, chat, model, files, task, signal, onActivity } = {}) {
+    async askGemini({ prompt, chat, model, neon, notebook, files, task, signal, onActivity } = {}) {
       if (torState?.isChatTainted()) {
         throw new Error('Gemini недоступен: в этот чат пришёл материал из Tor.');
       }
@@ -402,6 +401,8 @@ function createAgentWeb({
       const said = await gemini.ask(prompt, {
         chat,
         model,
+        ...(neon !== undefined && { neon: Boolean(neon) }),
+        ...(notebook !== undefined && { notebook }),
         ...(task !== undefined && { task }),
         files,
         signal,

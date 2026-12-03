@@ -18,18 +18,22 @@ const { readUsageIn } = require('./gemini-usage');
 const { activityPhase } = require('./activity-phase');
 
 const GEMINI_URL = 'https://gemini.google.com/app';
-const GEMINI_TAB = /^https:\/\/gemini\.google\.com\/app(?:[/?#]|$)/i; // its chat, not its hidden helper frames
+const GEMINI_TAB = /^https:\/\/gemini\.google\.com\/(?:app|notebook)(?:[/?#]|$)/i; // its chat or notebook, not hidden helper frames
+const DEFAULT_NOTEBOOK = 'genesis hub';
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const notebookCache = new Map();
 
-// what each model is for (public benchmarks and reviews, Nov 2026 — vault note GENESIS/Модели — роли
-// агентов): the role names agents use, and the name in Gemini's menu. Carbon isn't on this account;
-// 3.1 Pro is the previous generation.
+// what each model is for (public benchmarks and reviews, Nov–Dec 2026 — vault note GENESIS/Модели — роли
+// агентов): Hydrogen is the default in notebook mode; Neon consumes ~10x more quota and is opt-in only.
 const MODELS = {
-  fast: 'Flash-Lite', // quick facts, summaries, translations
-  everyday: 'Hydrogen', // everyday tasks and quick analysis
-  code: 'Hydrogen', // code: its coding beats Argon's at the same cost, about twice as fast
-  research: 'Neon', // research and analysis: replaced Argon in gemini.google.com (Nov 2026)
-  hardest: 'Neon', // the hardest reasoning and a final check
+  fast: 'Hydrogen', // Flash-Lite isn't in the notebook switcher; fast default is Hydrogen
+  everyday: 'Hydrogen', // everyday tasks, code, reviews and quick analysis (default)
+  hydrogen: 'Hydrogen',
+  code: 'Hydrogen',
+  research: 'Neon', // deep analysis only (explicit opt-in)
+  hardest: 'Neon', // hardest reasoning and final checks (explicit opt-in)
+  neon: 'Neon',
+  carbon: 'Carbon',
 };
 
 let queue = Promise.resolve();
@@ -57,9 +61,11 @@ function readUsage(open) {
   });
 }
 
-/** A chat id from an address or an id: "ccfa5ca0a07a98a5", or null. */
+/** A chat id from an address or an id: "ccfa5ca0a07a98a5", or null (never from /notebook/<uuid>). */
 function chatId(value) {
-  const m = String(value || '').match(/(?:\/app\/)?([0-9a-f]{8,})\b/i);
+  const raw = String(value || '').trim();
+  if (!raw || /(?:^|\/)notebook\//i.test(raw)) return null;
+  const m = raw.match(/(?:^|\/app\/)([0-9a-f]{8,})\b/i) || (/^[0-9a-f]{8,}$/i.test(raw) ? [raw, raw] : null);
   return m ? m[1] : null;
 }
 
@@ -131,14 +137,116 @@ async function inlineFiles(files, { extract, read = (f) => fs.readFileSync(f, 'u
   return parts.join('\n\n');
 }
 
-async function askIn(page, prompt, { chat = null, model = null, task = null, files = [], clipboard = null, extract = null, timeoutMs = 0, pollMs = 1500, requireSignIn = true, stableTicks = 2, signal, onActivity, onSent } = {}) {
+/** Normalizes a notebook name for matching, or extracts a direct notebook path/URL if given. */
+function notebookUrlFor(target) {
+  const raw = String(target || '').trim();
+  if (!raw) return null;
+  if (/^https:\/\/gemini\.google\.com\/notebook\/[0-9a-f-]+/i.test(raw)) return raw;
+  const m = raw.match(/(?:^|\/notebook\/)([0-9a-f]{8}-[0-9a-f-]{12,})$/i);
+  return m ? `https://gemini.google.com/notebook/${m[1]}` : null;
+}
+
+/**
+ * Opens the target Gemini notebook (default "genesis hub"): uses cached/direct URL when available,
+ * otherwise navigates to /app, opens the sidebar "Блокноты" section, and selects the matching notebook.
+ */
+async function openNotebook(page, target, { pollMs = 1000, cache = notebookCache, requireSignIn = true } = {}) {
+  const direct = notebookUrlFor(target);
+  const key = String(target || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const cached = direct || cache.get(key) || null;
+  if (cached) {
+    await page.goto(cached, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+    await pause(Math.min(pollMs, 1500));
+    const landed = await page.evaluate(() => ({
+      path: location.pathname,
+      hasChip: Boolean(document.querySelector('gem-source-list-chip')),
+    }));
+    if (/^\/notebook\//i.test(landed.path) || landed.hasChip) return cached;
+    cache.delete(key);
+  }
+
+  await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+  if (requireSignIn) {
+    const signedOut = await page.evaluate(() =>
+      [...document.querySelectorAll('button[aria-label], a[aria-label]')].some((b) => /^(sign in|войти)$/i.test((b.getAttribute('aria-label') || '').trim()))
+    );
+    if (signedOut === true) {
+      throw new Error('в окне Капри (Camoufox MAIN) не выполнен вход в Google на gemini.google.com — войди там один раз сам');
+    }
+  }
+
+  // Wait for the main menu / sidebar toggle (position: fixed -> check bounding rect, not offsetParent)
+  for (let i = 0; i < 12; i++) {
+    const r = await page.evaluate((wantKey) => {
+      const isVis = (el) => {
+        const rect = el.getBoundingClientRect();
+        const st = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+      };
+      const txt = (el) => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      const aria = (el) => String(el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const links = [...document.querySelectorAll('a[href*="/notebook/"]')].filter(isVis);
+      const hit = links.find((a) => `${txt(a)} ${aria(a)}`.toLowerCase().includes(wantKey));
+      if (hit) return { found: hit.href || hit.getAttribute('href') };
+      const nbBtn = [...document.querySelectorAll('button, [role="button"]')].find((b) =>
+        isVis(b) && /^(?:блокноты|notebooks|развернуть или свернуть раздел ["«]?(?:блокноты|notebooks)["»]?)$/i.test(aria(b) || txt(b))
+      );
+      if (nbBtn) {
+        const createVisible = [...document.querySelectorAll('a[href*="/notebooks/create"]')].some(isVis);
+        if (!createVisible && !links.length) nbBtn.click();
+        return { sidebarOpen: true };
+      }
+      const menuBtn = [...document.querySelectorAll('button')].find((b) =>
+        isVis(b) && /открыть боковую панель|главное меню|open side|main menu/i.test(aria(b))
+      );
+      if (menuBtn) { menuBtn.click(); return { toggledMenu: true }; }
+      return { waiting: true };
+    }, key);
+    if (r?.found) {
+      const full = r.found.startsWith('http') ? r.found : `https://gemini.google.com${r.found}`;
+      cache.set(key, full);
+      await page.goto(full, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+      await pause(Math.min(pollMs, 1500));
+      return full;
+    }
+    await pause(Math.min(pollMs, 800));
+  }
+
+  const foundNames = await page.evaluate(() => {
+    const isVis = (el) => {
+      const rect = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    };
+    return [...document.querySelectorAll('a[href*="/notebook/"]')]
+      .filter(isVis)
+      .map((a) => String(a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 12);
+  });
+  throw new Error(`в Gemini не найден блокнот «${target}»${foundNames.length ? ` (найдены: ${foundNames.join(' · ')})` : ''}`);
+}
+
+async function askIn(page, prompt, { chat = null, model = null, neon = false, notebook = DEFAULT_NOTEBOOK, task = null, files = [], clipboard = null, extract = null, timeoutMs = 0, pollMs = 1500, requireSignIn = true, stableTicks = 2, signal, onActivity, onSent } = {}) {
   signal?.throwIfAborted();
   const text = String(prompt || '').trim();
   if (!text) throw new Error('пустой вопрос');
   const attach = checkFiles(files);
   const id = chatId(chat);
-  await page.goto(id ? `${GEMINI_URL}/${id}` : GEMINI_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+  const asTask = task === true;
+  const useNotebook = !id && !asTask && notebook !== false && notebook !== null && String(notebook).trim() !== '';
+  if (id) {
+    await page.goto(`${GEMINI_URL}/${id}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+  } else if (useNotebook) {
+    await openNotebook(page, notebook, { pollMs, requireSignIn });
+  } else {
+    await page.goto(GEMINI_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
+  }
   const state = () => page.evaluate(() => {
     const labels = [...document.querySelectorAll('button[aria-label]')].map((b) => b.getAttribute('aria-label') || '');
     const responses = [...document.querySelectorAll('model-response')];
@@ -167,14 +275,14 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
   if (requireSignIn && !before.signedIn) {
     throw new Error('в окне Капри (Camoufox MAIN) не выполнен вход в Google на gemini.google.com — войди там один раз сам');
   }
-  // the model for this question, picked in its own menu (it stays picked for the next ones)
-  const want = model ? (MODELS[model] || String(model)) : null;
-  // Argon answers in Gemini's "Задача" (Task) mode; in plain chat it drops text questions after minutes
-  // of thinking (found 2026-11-17: the same question, 4 min and dropped in chat, 20 s as a task)
-  // Danyal 2026-11-24: Web Gemini works ONLY in "Задача" mode, every model — in plain chat it refuses
-  // (Hydrogen answered a council question with a canned refusal); task: false is for tests only
-  const asTask = task ?? true;
-  // a continued task chat has no «Задача» button: it is already a task
+  // Hydrogen is default in notebook mode; Neon only on explicit flag/role.
+  const effectiveModel = neon === true ? 'neon' : model;
+  const resolveRole = (m) => {
+    const raw = String(m || '').trim();
+    return MODELS[raw.toLowerCase()] || MODELS[raw] || raw;
+  };
+  const want = effectiveModel ? resolveRole(effectiveModel) : (useNotebook ? MODELS.everyday : null);
+  // Legacy Task mode only when explicitly requested with task: true (Google removed Task mode in Dec 2026)
   if (asTask && !id) {
     // its button shows up a few seconds after the page; since 2026-12 it may sit in the «Загрузка и инструменты»
     // (Upload and tools) menu and its «Другие инструменты» (More tools) submenu, as a chip or a menu item, or
@@ -228,24 +336,29 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
     await pause(2500);
   }
   const MODEL_ALIASES = {
-    'Flash-Lite': ['flash-lite', 'быстрая', 'fast', 'повседневные дела'],
-    Hydrogen: ['hydrogen', '4 hydrogen', 'думающая', 'thinking'],
+    Hydrogen: ['hydrogen', '4 hydrogen', 'повседневные дела', 'думающая', 'thinking'],
     Neon: ['neon', '4 neon', 'глубокий анализ', 'deep think', 'pro'],
+    Carbon: ['carbon', '4 carbon', 'код и сложные задачи'],
   };
   const wantList = want ? (MODEL_ALIASES[want] || [want.toLowerCase()]) : [];
-  if (want && !wantList.some((w) => before.model.toLowerCase().includes(w))) {
+  if (want && !wantList.some((w) => String(before.model || '').toLowerCase().includes(w))) {
     // the page wires its switcher a moment after it shows: open the menu until its items are there
     let opened = false;
     for (let i = 0; i < 4 && !opened; i++) {
       await pause(1500);
       await page.evaluate(() => { const b = document.querySelector('bard-mode-switcher button'); if (b) b.click(); });
       await pause(1200);
-      opened = await page.evaluate(() => document.querySelectorAll('[role=menuitemradio], [role=menuitem], [role=option]').length > 0);
+      opened = await page.evaluate(() => document.querySelectorAll('[role=menuitemradio], [role=menuitem], [role=option], mat-option').length > 0);
     }
     const pickRes = await page.evaluate((aliases) => {
+      const isVis = (e) => {
+        const r = e.getBoundingClientRect();
+        const st = getComputedStyle(e);
+        return (e.offsetParent !== null || (r.width > 0 && r.height > 0)) && st.visibility !== 'hidden' && st.display !== 'none';
+      };
       const items = [...document.querySelectorAll('[role=menuitemradio], [role=menuitem], [role=option], mat-option, button')]
-        .filter((e) => e.offsetParent !== null && (e.innerText || e.textContent || '').trim());
-      const menuLabels = [...document.querySelectorAll('[role=menuitemradio], [role=menuitem], [role=option]')]
+        .filter((e) => isVis(e) && (e.innerText || e.textContent || '').trim());
+      const menuLabels = [...document.querySelectorAll('[role=menuitemradio], [role=menuitem], [role=option], mat-option')]
         .map((e) => (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim())
         .filter(Boolean);
       const item = items.find((e) => {
@@ -262,12 +375,20 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
       throw new Error(`в меню Gemini нет модели «${want}»${seen}`);
     }
     // the switch settles a few seconds after the click: a question sent before it hangs and is dropped
+    let settledModel = '';
+    let switched = false;
     for (let i = 0; i < 10; i++) {
       await pause(1000);
-      const now = await page.evaluate(() => ((document.querySelector('bard-mode-switcher') || {}).innerText || '').replace(/\s+/g, ' ').toLowerCase());
-      if (wantList.some((a) => now.includes(a)) && i >= 2) break;
+      settledModel = await page.evaluate(() => ((document.querySelector('bard-mode-switcher') || {}).innerText || '').replace(/\s+/g, ' ').trim().toLowerCase());
+      if (wantList.some((a) => settledModel.includes(a))) {
+        switched = true;
+        if (i >= 2) break;
+      }
     }
     await page.keyboard.press('Escape').catch(() => {});
+    if (!switched) {
+      throw new Error(`не удалось переключить модель Gemini на «${want}» (сейчас: «${settledModel || 'неизвестно'}»)`);
+    }
     await pause(1500);
   }
   // files. Gemini ignores files set into its upload fields by automation, so: images go in as a real
@@ -391,16 +512,16 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
  * One question at a time across her (and your agents'), a pause between them, in Gemini's lasting tab.
  * open(): a session of her MAIN window (browser.openSession) with withKept() and close().
  */
-function ask(prompt, { open, chat, model, files, minGapMs = 4000, onQuota, ...rest } = {}) {
+function ask(prompt, { open, chat, model, neon = false, files, minGapMs = 4000, onQuota, ...rest } = {}) {
   const run = async () => {
     rest.signal?.throwIfAborted();
     const wait = lastAt + minGapMs - Date.now();
     if (wait > 0) await pause(wait);
     rest.signal?.throwIfAborted();
     const s = await open();
-    const inTab = (m) => {
+    const inTab = (m, extra = {}) => {
       const go = async (page) => {
-        const said = await askIn(page, prompt, { chat, model: m, files, ...rest });
+        const said = await askIn(page, prompt, { chat, model: m, neon, files, ...rest, ...extra });
         if (onQuota && s.attached && !rest.signal?.aborted) {
           const windows = await readUsageIn(page).catch(() => []);
           if (windows.length) onQuota(windows);
@@ -409,14 +530,16 @@ function ask(prompt, { open, chat, model, files, minGapMs = 4000, onQuota, ...re
       };
       return s.withKept ? s.withKept(GEMINI_TAB, GEMINI_URL, go) : s.withTab(go);
     };
+    const requested = neon === true ? 'neon' : model;
+    const resolved = requested ? (MODELS[String(requested).toLowerCase()] || MODELS[requested] || String(requested)) : MODELS.everyday;
     try {
       try {
         return await inTab(model);
       } catch (err) {
-        // Argon dropped it: Hydrogen answers instead, and the answer says so
-        if (err.code !== 'DROPPED' || !model || MODELS[model] === MODELS.everyday) throw err;
-        const said = await inTab('everyday');
-        return { ...said, fellBack: `${MODELS[model] || model} сбросил вопрос — ответил ${MODELS.everyday}` };
+        // Neon/other dropped it: Hydrogen answers instead, and the answer says so
+        if (err.code !== 'DROPPED' || resolved === MODELS.everyday) throw err;
+        const said = await inTab('everyday', { neon: false });
+        return { ...said, fellBack: `${resolved} сбросил вопрос — ответил ${MODELS.everyday}` };
       }
     } finally {
       lastAt = Date.now();
@@ -506,4 +629,4 @@ function electronClipboard() {
   };
 }
 
-module.exports = { ask, askIn, pair, readUsage, chatId, checkFiles, splitFiles, inlineFiles, electronClipboard, MODELS, GEMINI_URL, GEMINI_TAB };
+module.exports = { ask, askIn, openNotebook, pair, readUsage, chatId, checkFiles, splitFiles, inlineFiles, electronClipboard, MODELS, GEMINI_URL, GEMINI_TAB, DEFAULT_NOTEBOOK, clearNotebookCache: () => notebookCache.clear() };

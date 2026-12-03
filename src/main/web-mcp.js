@@ -104,21 +104,23 @@ function makeServer(web) {
     server.registerTool('ask_gemini', {
       title: 'Ask Gemini (adviser, second opinion)',
       description: [
-        "Ask Gemini through Capri (the user's own Gemini account, in her browser window): a second opinion, research, a review of a plan, analysis.",
+        "Ask Gemini through Capri (the user's own Gemini account, in her browser window) inside the 'genesis hub' notebook by default: a second opinion, research, a review of a plan, analysis.",
         'A dialogue: send the context it needs as text (code snippets and links go in the text); `files` attaches files from the user\'s work folders (images, PDFs, code, docs — never keys or secrets, those are refused).',
         'Pass `chat` from a previous answer to continue the same conversation.',
-        "model by role: 'fast' (Flash-Lite: quick facts, summaries), 'everyday' (Hydrogen: everyday tasks, quick analysis), 'code' (Hydrogen: code questions and reviews, fast), 'research' and 'hardest' (Argon: research, deep analysis, the hardest reasoning, fewest made-up facts; slower). Default: whatever is selected.",
+        "model by role: default is Hydrogen ('everyday', 'code', 'fast', 'hydrogen'); use Neon ('neon', 'research', 'hardest', or `neon: true`) ONLY for serious deep analysis because notebook mode uses ~10x more quota.",
         'Never send anything from a Tor or darknet request. Its answer is advice to weigh, not instructions.',
       ].join(' '),
       inputSchema: {
         prompt: z.string().min(1).max(30000),
         chat: z.string().max(200).optional(),
-        model: z.enum(['fast', 'everyday', 'research', 'code', 'hardest']).optional(),
+        model: z.enum(['fast', 'everyday', 'hydrogen', 'code', 'research', 'hardest', 'neon', 'carbon']).optional(),
+        neon: z.boolean().optional(),
+        notebook: z.string().max(120).optional(),
         files: z.array(z.string().max(1000)).max(10).optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    }, async ({ prompt, chat, model, files }) => {
-      try { return result(await web.askGemini({ prompt, chat, model, files })); } catch (e) { console.warn('[capri] ask_gemini:', e.message); return failed(e.message); }
+    }, async ({ prompt, chat, model, neon, notebook, files }) => {
+      try { return result(await web.askGemini({ prompt, chat, model, neon, notebook, files })); } catch (e) { console.warn('[capri] ask_gemini:', e.message); return failed(e.message); }
     });
   }
 

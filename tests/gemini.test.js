@@ -5,36 +5,90 @@ const assert = require('node:assert/strict');
 const gemini = require('../src/main/gemini');
 
 // a fake Gemini tab: answers after a few polls, "Stop" shown while it writes
-function fakePage({ signedIn = true, polls = 3, reply = 'Париж' } = {}) {
-  const seen = { url: null, inserted: '', sent: false, clicks: 0 };
+function fakePage({ signedIn = true, polls = 3, reply = 'Париж', model = 'Gemini Hydrogen', notebookHref = '/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc', notebookTitle = 'genesis hub' } = {}) {
+  const seen = { url: null, urls: [], inserted: '', sent: false, clicks: 0, menuOpened: false, pickedModel: null };
   let n = 0;
   let responses = 0;
+  let currentModel = model;
   const page = {
-    goto: async (u) => { seen.url = u; },
+    goto: async (u) => { seen.url = u; seen.urls.push(u); },
     waitForSelector: async () => {},
     click: async () => { seen.clicks++; },
     keyboard: { press: async () => { seen.sent = true; } },
     evaluate: async (fn, arg) => {
       const src = String(fn);
+      if (src.includes('sign in|войти') && !src.includes('user-query')) return !signedIn;
+      if (src.includes('gem-source-list-chip')) return { path: seen.url?.replace('https://gemini.google.com', '') || '/app', hasChip: String(seen.url).includes('/notebook/') };
+      if (src.includes('wantKey')) {
+        if (!notebookHref) return { waiting: true };
+        const full = `https://gemini.google.com${notebookHref}`;
+        return `${notebookTitle}`.toLowerCase().includes(arg) ? { found: full } : { waiting: true };
+      }
+      if (src.includes('foundNames') || src.includes('a[href*="/notebook/"]')) return notebookHref ? [notebookTitle] : [];
+      if (src.includes('bard-mode-switcher button')) { seen.menuOpened = true; return undefined; }
+      if (src.includes('menuitemradio') && !src.includes('aliases')) return seen.menuOpened ? 3 : 0;
+      if (src.includes('aliases')) {
+        const labels = ['Повседневные дела 4 Hydrogen', 'Глубокий анализ 4 Neon', 'Код и сложные задачи 4 Carbon'];
+        const hit = labels.find((l) => arg.some((a) => l.toLowerCase().includes(a)));
+        if (!hit) return { ok: false, labels };
+        seen.pickedModel = hit;
+        currentModel = hit;
+        return { ok: true, labels };
+      }
+      if (src.includes("document.querySelector('bard-mode-switcher')") && !src.includes('user-query')) return currentModel.toLowerCase();
       if (src.includes('insertText')) { seen.inserted = arg; return undefined; }
       if (src.includes('send message')) { seen.sent = true; responses = 1; return true; }
       // state()
       if (seen.sent) n++;
       const writing = seen.sent && n < polls;
-      return { signedIn, busy: writing, count: responses, text: seen.sent ? (writing ? reply.slice(0, 2) : reply) : '', path: seen.sent ? '/app/ccfa5ca0a07a98a5' : '/app' };
+      return { signedIn, busy: writing, count: responses, asked: seen.sent ? 1 : 0, text: seen.sent ? (writing ? reply.slice(0, 2) : reply) : '', path: seen.sent ? '/app/ccfa5ca0a07a98a5' : (seen.url?.replace('https://gemini.google.com', '') || '/app'), model: currentModel };
     },
   };
   return { page, seen };
 }
 
-test('askIn: one insert of the whole prompt, sent, waits for "Stop" to go and the text to settle', async () => {
-  const { page, seen } = fakePage();
+test('askIn: opens genesis hub notebook by default, switches Neon -> Hydrogen, sends and settles', async () => {
+  gemini.clearNotebookCache();
+  const { page, seen } = fakePage({ model: 'Gemini Neon' });
   const activity = [];
   const r = await gemini.askIn(page, 'Оцени план:\n1) …', { pollMs: 1, onActivity: (step) => activity.push([step.name, step.state]) });
   assert.deepEqual({ answer: r.answer, chat: r.chat, signedIn: r.signedIn }, { answer: 'Париж', chat: 'ccfa5ca0a07a98a5', signedIn: true });
-  assert.equal(seen.url, 'https://gemini.google.com/app');
+  assert.equal(seen.urls[0], 'https://gemini.google.com/app');
+  assert.equal(seen.urls[1], 'https://gemini.google.com/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc');
+  assert.equal(seen.pickedModel, 'Повседневные дела 4 Hydrogen');
   assert.equal(seen.inserted, 'Оцени план:\n1) …');
   assert.deepEqual(activity, [['generation', 'running'], ['generation', 'done'], ['responseReady', 'running'], ['responseReady', 'done']]);
+  // Second call uses cached notebook URL directly without visiting /app first
+  const second = fakePage({ model: 'Gemini Hydrogen' });
+  await gemini.askIn(second.page, 'Второй вопрос', { pollMs: 1 });
+  assert.deepEqual(second.seen.urls, ['https://gemini.google.com/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc']);
+  assert.equal(second.seen.pickedModel, null);
+  gemini.clearNotebookCache();
+});
+
+test('askIn: neon flag switches notebook model from Hydrogen to Neon', async () => {
+  gemini.clearNotebookCache();
+  const { page, seen } = fakePage({ model: 'Gemini Hydrogen' });
+  await gemini.askIn(page, 'Глубокий разбор', { neon: true, pollMs: 1 });
+  assert.equal(seen.pickedModel, 'Глубокий анализ 4 Neon');
+  gemini.clearNotebookCache();
+});
+
+test('askIn: missing notebook throws a clear error', async () => {
+  gemini.clearNotebookCache();
+  const { page } = fakePage({ notebookHref: '' });
+  await assert.rejects(gemini.askIn(page, 'Привет', { pollMs: 1 }), /не найден блокнот «genesis hub»/);
+  gemini.clearNotebookCache();
+});
+
+test('GEMINI_TAB matches both /app and /notebook URLs, and chatId ignores /notebook/<uuid>', () => {
+  assert.equal(gemini.GEMINI_TAB.test('https://gemini.google.com/app'), true);
+  assert.equal(gemini.GEMINI_TAB.test('https://gemini.google.com/app/3ac6b6bb0edcf1d0'), true);
+  assert.equal(gemini.GEMINI_TAB.test('https://gemini.google.com/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc'), true);
+  assert.equal(gemini.GEMINI_TAB.test('https://gemini.google.com/usage'), false);
+  assert.equal(gemini.chatId('https://gemini.google.com/app/3ac6b6bb0edcf1d0'), '3ac6b6bb0edcf1d0');
+  assert.equal(gemini.chatId('3ac6b6bb0edcf1d0'), '3ac6b6bb0edcf1d0');
+  assert.equal(gemini.chatId('/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc'), null);
 });
 
 test('a cancelled Web Gemini request waiting in the queue never opens a tab', async () => {
@@ -135,16 +189,17 @@ test('askIn: a question that shows up and then vanishes without an answer is "dr
     const src = String(fn);
     if (src.includes('user-query') && src.includes('model-response')) { // state()
       n++;
-      if (n === 1) return { signedIn: true, busy: false, count: 0, asked: 0, text: '', path: '/app', model: 'Gemini Argon' };
-      if (n < 4) return { signedIn: true, busy: true, count: 0, asked: 1, text: '', path: '/app', model: 'Gemini Argon' };
-      return { signedIn: true, busy: false, count: 0, asked: 0, text: '', path: '/app', model: 'Gemini Argon' };
+      if (n === 1) return { signedIn: true, busy: false, count: 0, asked: 0, text: '', path: '/app', model: 'Gemini Neon' };
+      if (n < 4) return { signedIn: true, busy: true, count: 0, asked: 1, text: '', path: '/app', model: 'Gemini Neon' };
+      return { signedIn: true, busy: false, count: 0, asked: 0, text: '', path: '/app', model: 'Gemini Neon' };
     }
     return ev(fn, arg);
   };
-  await assert.rejects(gemini.askIn(page, 'вопрос', { pollMs: 1 }), (e) => e.code === 'DROPPED');
+  await assert.rejects(gemini.askIn(page, 'вопрос', { notebook: false, pollMs: 1 }), (e) => e.code === 'DROPPED');
 });
 
 test('ask: one question at a time, a pause between them, the session closed each time', async () => {
+  gemini.clearNotebookCache();
   const order = [];
   let closes = 0;
   const open = async () => ({
@@ -155,12 +210,15 @@ test('ask: one question at a time, a pause between them, the session closed each
   assert.deepEqual(order, ['start', 'end', 'start', 'end']); // never two at once
   assert.equal(closes, 2);
   assert.ok(x.answer && y.answer);
+  gemini.clearNotebookCache();
 });
 
-test('MODELS maps research and hardest roles to Neon', () => {
+test('MODELS maps research and hardest roles to Neon, fast/everyday/code to Hydrogen', () => {
   assert.equal(gemini.MODELS.research, 'Neon');
   assert.equal(gemini.MODELS.hardest, 'Neon');
   assert.equal(gemini.MODELS.code, 'Hydrogen');
+  assert.equal(gemini.MODELS.everyday, 'Hydrogen');
+  assert.equal(gemini.MODELS.fast, 'Hydrogen');
 });
 
 test('pair: two Web Gemini models in ONE MAIN session at once; the second tab opens after the first question went out', async () => {
@@ -211,7 +269,7 @@ test('pair: a failing first tab still lets the second one run, and each caller g
   assert.equal(x.status, 'rejected');
   assert.equal(y.value.answer, 'ок');
 });
-test('Task mode: opens the «Инструменты» menu once and picks «Задача» inside it (2026-12 interface)', async () => {
+test('Task mode: opens the «Инструменты» menu once and picks «Задача» inside it (legacy task: true)', async () => {
   const { page } = fakePage();
   const ev = page.evaluate;
   const calls = [];
@@ -222,14 +280,14 @@ test('Task mode: opens the «Инструменты» menu once and picks «За
     }
     return ev(fn, arg);
   };
-  const r = await gemini.askIn(page, 'Привет', { pollMs: 1 });
+  const r = await gemini.askIn(page, 'Привет', { task: true, pollMs: 1 });
   assert.equal(r.answer, 'Париж');
   assert.deepEqual(calls, [[true, false], [false, true]]);
 });
 
-test('Task mode: when it is nowhere, the error says so and names the buttons on the page', async () => {
+test('Task mode: when it is nowhere, the error says so and names the buttons on the page (legacy task: true)', async () => {
   const { page } = fakePage();
   const ev = page.evaluate;
   page.evaluate = async (fn, arg) => (String(fn).includes('TOOLS') ? { on: false, labels: ['Новый чат', 'Deep Research'] } : ev(fn, arg));
-  await assert.rejects(gemini.askIn(page, 'Привет', { pollMs: 1 }), /не нашлось режима «Задача».*на странице: Новый чат · Deep Research/);
+  await assert.rejects(gemini.askIn(page, 'Привет', { task: true, pollMs: 1 }), /не нашлось режима «Задача».*на странице: Новый чат · Deep Research/);
 });

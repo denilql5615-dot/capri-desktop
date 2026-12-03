@@ -987,7 +987,7 @@ function ensureAgentSessions() {
         const prompt = existingChatId
           ? cloudLastUser
           : workers.codexBrief([{ role: 'system', content: combinedHints }, ...cloudMessages], cwd);
-        const res = await agentWeb.askGemini({ prompt, chat: existingChatId, model: webModel, task: true, signal, onActivity: meta?.onActivity, skipHistoryLog: true });
+        const res = await agentWeb.askGemini({ prompt, chat: existingChatId, model: webModel, signal, onActivity: meta?.onActivity, skipHistoryLog: true });
         signal?.throwIfAborted();
         const text = String(res?.answer || '').trim();
         if (text) delta(text);
@@ -5391,11 +5391,14 @@ if (typeof agentWeb?.askGemini === 'function') {
   agentWeb.askGemini = async (opts = {}) => {
     const res = await rawAskGemini(opts);
     if (!opts?.skipHistoryLog && res?.answer) {
-      const roleModel = opts?.model === 'code' || opts?.model === 'everyday' ? 'gemini-web-hydrogen' : 'gemini-web-neon';
+      const m = String(opts?.model || '').toLowerCase();
+      const isNeon = opts?.neon === true || m === 'research' || m === 'hardest' || m === 'neon';
+      const isCarbon = m === 'carbon';
+      const roleModel = isNeon ? 'gemini-web-neon' : isCarbon ? 'gemini-web-carbon' : 'gemini-web-hydrogen';
       setImmediate(() => recordAltairCloudExchange({
         agent: 'gemini-web',
         model: roleModel,
-        actualModel: res.model || (roleModel === 'gemini-web-hydrogen' ? 'gemini-4-hydrogen' : 'gemini-4-neon'),
+        actualModel: res.model || (isNeon ? 'gemini-4-neon' : isCarbon ? 'gemini-4-carbon' : 'gemini-4-hydrogen'),
         prompt: opts?.prompt || '',
         answer: res.answer,
         webChatId: res.chat || opts?.chat || '',
