@@ -222,7 +222,9 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
       if (r?.more) moreOpened = true;
       if (Array.isArray(r?.labels)) seenLabels = r.labels;
     }
-    if (!on) throw new Error(`у Gemini не нашлось режима «Задача»${seenLabels.length ? ` (на странице: ${seenLabels.join(' · ')})` : ''}`);
+    // Dec 2026: Google dropped the Chat/Task choice from the page, and the plain chat still refuses everything
+    // (checked 2026-12-03: «Я просто языковая модель…» even to «столица Франции?») — so fail loudly, naming the page
+    if (!on) throw new Error(`у Gemini не нашлось режима «Задача» (в обычном чате веб-Gemini отказывает)${seenLabels.length ? ` — на странице: ${seenLabels.join(' · ')}` : ''}`);
     await pause(2500);
   }
   const MODEL_ALIASES = {

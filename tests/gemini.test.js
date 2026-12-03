@@ -227,9 +227,9 @@ test('Task mode: opens the «Инструменты» menu once and picks «За
   assert.deepEqual(calls, [[true, false], [false, true]]);
 });
 
-test('Task mode: when it is nowhere, the error names the buttons on the page', async () => {
+test('Task mode: when it is nowhere, the error says so and names the buttons on the page', async () => {
   const { page } = fakePage();
   const ev = page.evaluate;
   page.evaluate = async (fn, arg) => (String(fn).includes('TOOLS') ? { on: false, labels: ['Новый чат', 'Deep Research'] } : ev(fn, arg));
-  await assert.rejects(gemini.askIn(page, 'Привет', { pollMs: 1 }), /не нашлось режима «Задача» \(на странице: Новый чат · Deep Research\)/);
+  await assert.rejects(gemini.askIn(page, 'Привет', { pollMs: 1 }), /не нашлось режима «Задача».*на странице: Новый чат · Deep Research/);
 });
