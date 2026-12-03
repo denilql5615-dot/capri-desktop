@@ -176,17 +176,55 @@ async function askIn(page, prompt, { chat = null, model = null, task = null, fil
   const asTask = task ?? true;
   // a continued task chat has no «Задача» button: it is already a task
   if (asTask && !id) {
-    // its button shows up a few seconds after the page
+    // its button shows up a few seconds after the page; since 2026-12 it may sit in the «Загрузка и инструменты»
+    // (Upload and tools) menu and its «Другие инструменты» (More tools) submenu, as a chip or a menu item, or
+    // show its name only in aria-label — look everywhere, open each menu once, never switch an already chosen
+    // mode off, and name what is on the page if it is not there
     let on = false;
+    let menuOpened = false;
+    let moreOpened = false;
+    let seenLabels = [];
     for (let i = 0; i < 12 && !on; i++) {
       await pause(1000);
-      on = await page.evaluate(() => {
-        const b = [...document.querySelectorAll('button')].find((x) => /^(Задача|Task)$/i.test((x.innerText || '').trim()));
-        if (b) b.click();
-        return Boolean(b);
-      });
+      const r = await page.evaluate(([openMenu, openMore]) => {
+        const TASK = /^(Задача|Task)$/i;
+        const TOOLS = /^(?:(?:Загрузка|Upload) (?:и|and) )?(?:инструменты|tools)$/i; // «Загрузка и инструменты» since 2026-12
+        const MORE = /^(?:Другие инструменты|More tools)$/i;
+        const text = (x) => String(x.innerText || x.textContent || '').trim().replace(/\s+/g, ' ');
+        const aria = (x) => String(x.getAttribute('aria-label') || '').trim();
+        const items = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="tab"], [role="checkbox"], [role="switch"]')];
+        const isTask = (x) => TASK.test(text(x)) || TASK.test(aria(x)) || /^(Задача|Task)\b/i.test(aria(x));
+        // since late 2026 the Chat/Task buttons may be gone: the answer type is a setting, and the prompt box
+        // then says «опишите задачу» / «describe a task» — that box already is a task
+        const box = document.querySelector('rich-textarea [contenteditable], div[contenteditable="true"], textarea');
+        const hint = box ? String(box.getAttribute('aria-label') || box.getAttribute('data-placeholder') || box.getAttribute('placeholder') || box.closest('[data-placeholder]')?.getAttribute('data-placeholder') || '').trim() : '';
+        if (/задач|task/i.test(hint)) return { on: true };
+        const b = items.find(isTask);
+        if (b) {
+          const chosen = ['aria-pressed', 'aria-checked', 'aria-selected'].some((a) => b.getAttribute(a) === 'true');
+          if (!chosen) b.click();
+          return { on: true };
+        }
+        if (openMenu) {
+          const tools = items.find((x) => TOOLS.test(text(x)) || TOOLS.test(aria(x)));
+          if (tools) { tools.click(); return { on: false, menu: true }; }
+        }
+        if (openMore) {
+          const more = items.find((x) => MORE.test(text(x)) || MORE.test(aria(x)));
+          if (more) { more.click(); return { on: false, more: true }; }
+        }
+        const labels = [...new Set(items.map((x) => (text(x) || aria(x)).slice(0, 30)).filter(Boolean))].slice(0, 40);
+        if (hint) labels.unshift(`поле ввода: «${hint.slice(0, 60)}»`);
+        return { on: false, labels };
+      }, [!menuOpened, menuOpened && !moreOpened]);
+      if (r === true || r?.on === true || (r && typeof r === 'object' && !('on' in r))) on = true;
+      if (r?.menu) menuOpened = true;
+      if (r?.more) moreOpened = true;
+      if (Array.isArray(r?.labels)) seenLabels = r.labels;
     }
-    if (!on) throw new Error('у Gemini не нашлось режима «Задача»');
+    // Dec 2026: Google dropped the Chat/Task choice from the page, and the plain chat still refuses everything
+    // (checked 2026-12-03: «Я просто языковая модель…» even to «столица Франции?») — so fail loudly, naming the page
+    if (!on) throw new Error(`у Gemini не нашлось режима «Задача» (в обычном чате веб-Gemini отказывает)${seenLabels.length ? ` — на странице: ${seenLabels.join(' · ')}` : ''}`);
     await pause(2500);
   }
   const MODEL_ALIASES = {
