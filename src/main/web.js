@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const { escapePromptDelimiters, escapeHeaderField } = require('./tor-guard');
 
-const DEFAULT_URL = 'http://192.168.0.108:8888';
+const DEFAULT_URL = 'http://192.168.0.107:8888';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0';
 const PAGE_CHARS = 8000;
 const HOWTO_CHARS = 12000; // fits 32k context models without cutting forum threads mid-post
