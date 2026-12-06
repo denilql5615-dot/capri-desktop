@@ -159,19 +159,21 @@ test('setContextFor/ctxFor enforces 16384 across chat, jsonChat, pick, warm for 
     setContextFor(customRuled, null);
   });
 
+  const unruled = 'capri-e4b-stage9-v2:latest';
   // Rule check helper: explicit overrides lose unless no rule exists
   assert.equal(ctxFor(MAIN), 16384);
   assert.equal(ctxFor(MAIN, 16384), 16384);
   assert.equal(ctxFor(MAIN, 32768), 16384);
-  assert.equal(ctxFor(FAST), null);
-  assert.equal(ctxFor(FAST, 8192), 8192);
+  assert.equal(ctxFor(FAST), 65536);
+  assert.equal(ctxFor(unruled), null);
+  assert.equal(ctxFor(unruled, 8192), 8192);
 
-  // 26B receives num_ctx: 16384 in chat, jsonChat, and pick even if different numCtx passed
+  // MAIN receives num_ctx: 16384 in chat, jsonChat, and pick even if different numCtx passed
   await chat({ model: MAIN, messages: [{ role: 'user', content: 'hi' }], numPredict: 2048 }, () => {});
   await chat({ model: MAIN, messages: [{ role: 'user', content: 'hi' }], numCtx: 32768 }, () => {});
   await jsonChat({ model: MAIN, messages: [{ role: 'user', content: 'hi' }], schema: { type: 'object' }, numPredict: 16, think: false });
   await pick({ model: MAIN, messages: [{ role: 'user', content: 'hi' }] });
-  // warm skips /26b/i by design, so verify warm rule on a non-26b ruled model
+  // warm skips auxiliary MAIN (Qwen 4) by design, so verify warm rule on a non-auxiliary ruled model
   warm(MAIN);
   warm(customRuled);
   await Promise.resolve();
@@ -184,12 +186,12 @@ test('setContextFor/ctxFor enforces 16384 across chat, jsonChat, pick, warm for 
   assert.equal(seen[0].body.options.num_predict, 2048);
   assert.equal(seen[0].body.think, false);
 
-  // E4B has no rule: num_ctx stays absent across chat, jsonChat, pick, warm
+  // Unruled legacy model has no rule: num_ctx stays absent across chat, jsonChat, pick, warm
   seen.length = 0;
-  await chat({ model: FAST, messages: [{ role: 'user', content: 'hi' }] }, () => {});
-  await jsonChat({ model: FAST, messages: [{ role: 'user', content: 'hi' }], schema: { type: 'object' }, numPredict: 16, think: false });
-  await pick({ model: FAST, messages: [{ role: 'user', content: 'hi' }] });
-  warm(FAST);
+  await chat({ model: unruled, messages: [{ role: 'user', content: 'hi' }] }, () => {});
+  await jsonChat({ model: unruled, messages: [{ role: 'user', content: 'hi' }], schema: { type: 'object' }, numPredict: 16, think: false });
+  await pick({ model: unruled, messages: [{ role: 'user', content: 'hi' }] });
+  warm(unruled);
   await Promise.resolve();
 
   assert.equal(seen.length, 4);
@@ -245,4 +247,60 @@ test('chat and jsonChat retry once automatically on transient llama-server CUDA 
   assert.equal(reply, 'готово');
   assert.equal(chatCalls, 2);
   assert.equal(unloadCalls, 1);
+});
+
+test('chatTurn dispatches think modes cleanly for E4B, 26B (<|think|>), Qwen4 (use_mmap), Inkling and streams thinking', async (t) => {
+  const { chatTurn } = require('../src/main/ollama');
+  const { FAST, MAIN } = require('../src/main/brains');
+  const before = global.fetch;
+  const seen = [];
+  global.fetch = async (_url, init) => {
+    seen.push(JSON.parse(init.body));
+    const bytes = new TextEncoder().encode(
+      '{"message":{"thinking":"шаг 1. "},"done":false}\n'
+      + '{"message":{"thinking":"шаг 2","content":"итог"},"done":true,"prompt_eval_count":10,"eval_count":20}\n',
+    );
+    return { ok: true, body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }) };
+  };
+  t.after(() => { global.fetch = before; });
+
+  const thoughts = [];
+  const r1 = await chatTurn({
+    model: 'qwen4:35b-a3b',
+    messages: [{ role: 'user', content: 'тест' }],
+    think: 'xhigh',
+    numPredict: 240,
+    onThinking: (p) => thoughts.push(p),
+  }, () => {});
+  assert.equal(seen[0].think, 'xhigh');
+  assert.equal(seen[0].options.use_mmap, true);
+  assert.equal(seen[0].options.num_ctx, 16384);
+  assert.equal(seen[0].options.num_predict, 4096);
+  assert.equal(r1.thinking, 'шаг 1. шаг 2');
+  assert.equal(thoughts.join(''), 'шаг 1. шаг 2');
+
+  const gemma26 = 'capri-gemma26b-heretic:noproj';
+  const gemmaE4 = 'capri-e4b-stage9-v2:noproj';
+  await chatTurn({ model: gemma26, messages: [{ role: 'user', content: 'x' }], think: 'true' }, () => {});
+  assert.equal(seen[1].think, undefined);
+  assert.equal(seen[1].messages[0].role, 'system');
+  assert.ok(seen[1].messages[0].content.startsWith('<|think|>'));
+
+  await chatTurn({ model: gemma26, messages: [{ role: 'user', content: 'x' }], think: 'false' }, () => {});
+  assert.equal(seen[2].think, false);
+  assert.equal(seen[2].messages.length, 1);
+
+  await chatTurn({ model: gemmaE4, messages: [{ role: 'user', content: 'x' }], think: 'true' }, () => {});
+  assert.equal(seen[3].think, undefined);
+  assert.equal(seen[3].messages[0].role, 'system');
+  assert.ok(seen[3].messages[0].content.startsWith('<|think|>'));
+
+  await chatTurn({ model: gemmaE4, messages: [{ role: 'user', content: 'x' }], think: 'false' }, () => {});
+  assert.equal(seen[4].think, false);
+  assert.equal(seen[4].messages.length, 1);
+
+  await chatTurn({ model: FAST, messages: [{ role: 'user', content: 'x' }], think: 'high' }, () => {});
+  assert.equal(seen[5].think, undefined);
+  assert.ok(seen[5].messages[0].content.includes('Thinking effort level: 0.9'));
+  assert.equal(seen[5].options.num_ctx, 65536);
 });

@@ -175,4 +175,7 @@ function stopWhisper() {
   if (child && !child.killed) child.kill();
 }
 
-module.exports = { transcribe, hear, speak, sttError, ensureWhisper, stopWhisper, sttBase, usesEars, usesOwnVoice };
+const stopVoice = () => herVoice.stop();
+const usesIgpuVoice = (voice) => herVoice.usesIgpu(voice);
+
+module.exports = { transcribe, hear, speak, stopVoice, usesIgpuVoice, sttError, ensureWhisper, stopWhisper, sttBase, usesEars, usesOwnVoice };

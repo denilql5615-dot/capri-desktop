@@ -2,23 +2,32 @@
 
 const { isAuxiliaryModel } = require('./phone-model');
 
-// Her two local brains, one model family (Gemma 4 Heretic-std, chosen by the 2026-11-16 benchmark):
-// - fast (E4B, ~6 GB): always in memory. Routes messages, answers small talk, looks at the screen,
-//   takes notes. Weak at math: real work goes to the cloud workers or to the main one.
-// - main (26B, ~17 GB): loaded only when asked for ("основная модель", "локально"), for roleplay, or
-//   when the cloud chain (Claude → Codex → Antigravity) gave no answer. The fast one is unloaded first
-//   (8 GB of VRAM: never two big models at once). Keep the selected model until a switch.
+// Her two local brains (chosen by the 2026-12-05/06 full 3-wave 249-task benchmark):
+// - fast (Inkling 2 Mini GSQ-RCO Uncensored Turbo, 9.3 GB, 64K q4_0, ~33 tok/s): primary autonomous brain,
+//   orchestrator, router, persona voice, tools, and 18+. Leaves 10-14 GB RAM free alongside Radeon 780M Voice/Eyes.
+// - main (Qwen 4 35B-A3B, 36 GB, 16K mmap, effort=low): heavy local worker loaded only on demand ("основная модель",
+//   "локально") or when the router/cloud escalates. Fast Turbo sidecar sleeps before Qwen 4 loads (8 GB VRAM).
 // Roleplay is not a model: it's a prompt added to her chat (RP_PROMPT), never to workers, the router,
 // notes, tasks on the PC or anything that sounds like an emergency.
 
-const FAST = 'capri-e4b-stage9-v2:latest';
-const MAIN = 'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0';
-const VISION = 'hf.co/llmfan46/gemma-4-E4B-it-uncensored-heretic-GGUF:Q4_K_M';
+const FAST = 'capri-inkling-gsq-uncensored:noproj';
+const FAST_FALLBACK = 'capri-inkling-gsq-uncensored:turbo';
+const MAIN = 'capri-qwen4-35b-a3b:noproj';
+const MAIN_FALLBACK = 'qwen4:35b-a3b';
+const VISION = 'capri-inkling-gsq-uncensored:noproj';
 const VISION_BUSY = 'Локальная модель занята. Повтори запрос после её ответа.';
 const ANALYSIS_PREDICT = 2048;
 const ANALYSIS_CHARS = 4000;
 // stored by older builds as her one chat model: read as "auto" (the roles) from now on
-const LEGACY = ['gemma4:26b-a4b-it-qat', 'qwen3:8b', 'qwen3.5:4b', 'hf.co/limloop/MN-12B-Faun-RP-RU-GGUF:Q3_K_M'];
+const LEGACY = [
+  'gemma4:26b-a4b-it-qat', 'qwen3:8b', 'qwen3.5:4b', 'hf.co/limloop/MN-12B-Faun-RP-RU-GGUF:Q3_K_M',
+  'capri-e4b-stage9-v2:latest', 'capri-e4b-stage9-v2:noproj', 'capri-e4b-stage9-v2-av:latest',
+  'hf.co/llmfan46/gemma-4-E4B-it-uncensored-heretic-GGUF:Q4_K_M',
+  'capri-gemma26b-heretic:noproj',
+  'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0',
+  'capri-inkling-heretic:noproj', 'capri-inkling-heretic:eff02', 'capri-inkling-heretic:16k',
+  'capri-inkling-gsq-base:noproj',
+];
 
 const L = '(?<![а-яёa-z])';
 // "основной моделью", "подумай как следует", "включи большую": the main one, for this and the next 5 minutes
@@ -81,13 +90,27 @@ function withRp(messages) {
 class Brains {
   /**
    * ollama: { unload(model), warm(model, keepAlive) }; fast / main: the model names (configurable).
+   * onBeforeHeavy: optional async hook called before loading a heavy brain (e.g. put LFM3 Eyes on Vulkan1 to sleep).
    */
-  constructor({ ollama, fast = FAST, main = MAIN } = {}) {
-    Object.assign(this, { ollama, fast, main });
+  constructor({ ollama, fast = FAST, main = MAIN, onBeforeHeavy = null } = {}) {
+    Object.assign(this, { ollama, fast, main, onBeforeHeavy });
     this.selected = fast;
     this.mainRuns = 0;
     this.visionRunning = false;
     this.transition = null;
+  }
+
+  /** Prefer :noproj tags when installed, falling back gracefully to legacy projector tags if absent. */
+  syncInstalled(installed = []) {
+    if (!Array.isArray(installed) || !installed.length) return;
+    const prevFast = this.fast;
+    const prevMain = this.main;
+    const nextFast = installed.includes(FAST) ? FAST : (installed.includes(FAST_FALLBACK) ? FAST_FALLBACK : this.fast);
+    const nextMain = installed.includes(MAIN) ? MAIN : (installed.includes(MAIN_FALLBACK) ? MAIN_FALLBACK : this.main);
+    if (this.selected === prevFast) this.selected = nextFast;
+    else if (this.selected === prevMain) this.selected = nextMain;
+    this.fast = nextFast;
+    this.main = nextMain;
   }
 
   /** Both models installed: the roles are on. One missing: her old single-model ways. */
@@ -149,6 +172,9 @@ class Brains {
         if (this.selected === name) this.forget();
       }
       signal?.throwIfAborted();
+      if (model !== this.fast && typeof this.onBeforeHeavy === 'function') {
+        await this.onBeforeHeavy(model);
+      }
       this.selected = model;
       return await run();
     } finally {
@@ -172,6 +198,7 @@ class Brains {
           if (!(await this.ollama.unload(name))) throw new Error('Текущая модель не выгрузилась. Переключение остановлено.');
           if (this.selected === name) this.forget();
         }
+        if (typeof this.onBeforeHeavy === 'function') await this.onBeforeHeavy(this.main);
         this.selected = this.main;
       });
       try {
@@ -219,4 +246,4 @@ class Brains {
   }
 }
 
-module.exports = { Brains, FAST, MAIN, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp };
+module.exports = { Brains, FAST, FAST_FALLBACK, MAIN, MAIN_FALLBACK, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp };

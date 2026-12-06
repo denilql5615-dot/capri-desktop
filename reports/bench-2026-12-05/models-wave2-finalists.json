@@ -1,0 +1,33 @@
+[
+  {
+    "key": "inkling_gsq_uncensored",
+    "label": "Inkling 2 Mini GSQ-RCO Uncensored Turbo (IQ2_S, 64K q4_0, non-loop MoE off11)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "low",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO IQ2_S Turbo 64K q4",
+    "sizeGB": 9.3,
+    "role": "finalist_orchestrator"
+  },
+  {
+    "key": "qwen4",
+    "label": "Qwen 4 35B-A3B (noproj, effort=low)",
+    "ollamaName": "capri-qwen4-35b-a3b:noproj",
+    "effort": "low",
+    "numCtx": 16384,
+    "quant": "Q4_K_M",
+    "sizeGB": 36.0,
+    "mmapModel": true,
+    "role": "finalist_worker"
+  },
+  {
+    "key": "26b",
+    "label": "Gemma 4 26B A4B Heretic (noproj, think=true)",
+    "ollamaName": "capri-gemma26b-heretic:noproj",
+    "effort": "true",
+    "numCtx": 32768,
+    "quant": "Q4_0 (think:on)",
+    "sizeGB": 16.0,
+    "role": "finalist_gemma_think"
+  }
+]

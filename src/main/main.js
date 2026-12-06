@@ -34,7 +34,8 @@ const chatLog = require('./chats');
 const chatTrash = require('./chat-trash');
 const { AgentSessions, MODELS: SESSION_MODELS, CATALOG: SESSION_CATALOG, isAllowedModel } = require('./agent-sessions');
 const { CloudHistoryIndex, PROVIDER_TITLES, formatSessionExport, normalizeExternalModel } = require('./cloud-history');
-const { isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel } = require('./phone-model');
+const { BENCH_MODELS, isBenchModel, isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel, PHONE_MODEL_KEYS } = require('./phone-model');
+const localCatalog = require('./local-catalog');
 const { LOCAL_CONTEXT_DEFAULTS, getContextLimits, buildContextStats, resolveContextLimit } = require('./context-stats');
 const { SlashCommandEngine, compactHistory, isIsolatedMode } = require('./slash-commands');
 const { SkillsEngine } = require('./skills-engine');
@@ -134,14 +135,98 @@ const SOUND_EXT = /\.(mp3|wav|ogg|m4a)$/i;
 const OLLAMA_SITE = 'https://ollama.com';
 
 // Her two local brains (brains.js): the fast one always in, the main one when asked for or needed.
+// Her eyes (eyes/index.js): LFM3-VL-2B Q8_0 on Radeon 780M (Vulkan1, 0 MiB RTX VRAM); sleeps before heavy CUDA brains.
 const brainsLib = require('./brains');
+const eyesHost = require('./eyes');
+const inklingTurbo = require('./inkling-turbo');
 const harness = require('./harness');
 const harnessManager = harness.createHarnessManager();
-const brains = new brainsLib.Brains({ ollama });
+const brains = new brainsLib.Brains({
+  ollama,
+  onBeforeHeavy: (model) => eyesHost.sleepForHeavyBrain(`brain:${model}`),
+});
 ollama.pin(brains.fast);
 ollama.pin(brains.main);
 ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
 ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
+if (DEV && process.env.CAPRI_BENCH_MODELS === '1') {
+  for (const benchModel of Object.values(BENCH_MODELS)) {
+    ollama.setContextFor(benchModel, /gsq/i.test(benchModel) ? 16384 : 12288);
+  }
+}
+
+/** Any heavy local model currently loaded in Ollama (not the fast E4B router and not nomic-embed). */
+async function loadedHeavyModel(signal) {
+  const loaded = await ollama.loadedModels(signal).catch(() => null);
+  if (!Array.isArray(loaded) || !loaded.length) return null;
+  return loaded.find((m) => m && m !== brains.fast && m !== brainsLib.FAST_FALLBACK && !/nomic-embed/i.test(m)) || null;
+}
+
+/** Strip long audio/file transcript blocks so LFM3-VL Eyes (4K ctx) gets only the concise visual question. */
+function cleanPromptForEyes(rawPrompt) {
+  const cleaned = String(rawPrompt || '')
+    .split(/\n\s*\[Вложение:|\n\s*Расшифровка речи|\n\s*Звуковая обстановка/i)[0]
+    .trim();
+  return cleaned.slice(0, 360);
+}
+
+/** Run LFM3-VL-2B Eyes on attached images and inline the visual facts for text-only (:noproj) brains. */
+async function preprocessImagesWithEyes(messages, cfg, { signal, targetModel, eyesCache } = {}) {
+  const idx = Array.isArray(messages) ? messages.findLastIndex((m) => m?.role === 'user' && Array.isArray(m.images) && m.images.length) : -1;
+  if (idx < 0) return null;
+  const userMsg = messages[idx];
+  const prompt = String(userMsg.content || '').trim();
+  const isNoprojTarget = Boolean(targetModel && /:noproj$/i.test(String(targetModel)));
+
+  // Reuse already-computed Eyes description across multi-step ToolHarness rounds (0 ms, never re-wakes Eyes)
+  if (eyesCache && typeof eyesCache.visionText === 'string') {
+    const next = messages.map((m, i) => {
+      if (i !== idx) return m;
+      const { images: _drop, ...rest } = m;
+      const prefix = `[Глаза Альтаир (LFM3-VL-2B) видят на изображении:\n${eyesCache.visionText || '(пусто)'}\n]`;
+      return { ...rest, content: prompt ? `${prefix}\n\n${prompt}` : prefix };
+    });
+    return { messages: next, visionText: eyesCache.visionText };
+  }
+
+  if (!eyesHost.available(cfg)) {
+    if (!isNoprojTarget) return null;
+    const next = messages.map((m, i) => {
+      if (i !== idx) return m;
+      const { images: _drop, ...rest } = m;
+      return { ...rest, content: `[Глаза Альтаир недоступны — изображение не удалось прочитать]\n\n${prompt}`.trim() };
+    });
+    return { messages: next, visionText: '' };
+  }
+
+  // If a heavy 16-36 GB brain is still resident and free RAM is tight, unload it BEFORE waking Vulkan1 Eyes
+  if (os.freemem() < 4.5 * 1024 ** 3 && await loadedHeavyModel(signal)) {
+    await ollama.unloadAll().catch(() => {});
+  }
+
+  let visionText = '';
+  try {
+    const eyesPrompt = cleanPromptForEyes(prompt);
+    const res = await eyesHost.describeImages(userMsg.images, eyesPrompt, { cfg, signal });
+    visionText = String(res?.text || '').trim();
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn('[capri] eyes describe failed:', err?.message || err);
+    if (!isNoprojTarget) return null;
+    visionText = `(Глаза не смогли описать кадры: ${String(err?.message || err).slice(0, 140)})`;
+  }
+  if (targetModel && targetModel !== brains.fast && targetModel !== brainsLib.FAST_FALLBACK) {
+    await eyesHost.sleepForHeavyBrain(`vision-handoff:${targetModel}`);
+  }
+  if (eyesCache && typeof eyesCache === 'object') eyesCache.visionText = visionText;
+  const next = messages.map((m, i) => {
+    if (i !== idx) return m;
+    const { images: _drop, ...rest } = m;
+    const prefix = `[Глаза Альтаир (LFM3-VL-2B) видят на изображении:\n${visionText || '(пусто)'}\n]`;
+    return { ...rest, content: prompt ? `${prefix}\n\n${prompt}` : prefix };
+  });
+  return { messages: next, visionText };
+}
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'capri', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
@@ -1540,13 +1625,14 @@ function initPrivateVault() {
 // Her notes that fit your last message, put right by it for this answer: small local models mostly go by
 // the last thing they read (chat.js does the same with her mood), up in her persona they'd skip them
 // commonNotes false: the common notes stay out (the phone's 18+ asks so), the branch's own memory still comes in
-function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '', onActivity = null, commonNotes = true } = {}) {
+function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRecentPhone = false, branch = '', onActivity = null, commonNotes = true, maxVaultChars = 0 } = {}) {
   const at = messages.map((m) => m.role).lastIndexOf('user');
   const said = messages[at]?.content;
   if (typeof said !== 'string') return messages;
   const dir = notesDir();
   const privateDir = config.load().privateVaultDir;
   const searchOpts = { branch, includeTor: branch === 'tor' };
+  const vaultLimit = maxVaultChars > 0 ? 2 : undefined;
   const matchedNotes = vaultOnly || !commonNotes ? [] : notes.recall(notes.list(dir), said, { matchedOnly });
   // a branch reads its own encrypted store (private-vault, decision 2026-11-30); private never sees 18+ and back
   const vaultBranch = branch === 'nsfw' ? 'nsfw' : (vaultOnly || branch === 'private' || branch === 'tor') ? 'private' : '';
@@ -1561,13 +1647,13 @@ function withNotes(messages, { vaultOnly = false, matchedOnly = false, includeRe
   const vaultHits = vaultOnly
     ? [
       ...branchVault(),
-      ...notes.searchVault(dir, said, undefined, { branch: branch || 'private' }),
+      ...notes.searchVault(dir, said, vaultLimit, { branch: branch || 'private' }),
     ]
-    : [...(commonNotes ? notes.searchVault(dir, said, undefined, searchOpts) : []), ...(vaultBranch ? branchVault() : [])];
+    : [...(commonNotes ? notes.searchVault(dir, said, vaultLimit, searchOpts) : []), ...(vaultBranch ? branchVault() : [])];
   const recentPhone = (!vaultOnly && !branch && includeRecentPhone) ? recentPhoneHistoryPrompt(said, messages) : '';
   const recalled = [
     vaultOnly ? '' : notes.prompt(matchedNotes),
-    notes.vaultPrompt(vaultHits),
+    notes.vaultPrompt(vaultHits, { maxChars: maxVaultChars }),
     recentPhone,
   ].filter(Boolean).join('\n\n');
   if (typeof onActivity === 'function' && branch !== 'tor') {
@@ -1754,7 +1840,7 @@ async function switchSpokenModel(wanted) {
     updateConfig({ provider: 'ollama', chatModel: 'auto', ...(/^(обычн|рабоч)/i.test(said) && { rp: false }) });
     if (/^(основн|больш)/i.test(said)) await brains.use('main');
     else await brains.release();
-    return { ok: true, model: brains.current() === brains.main ? 'основную (Heretic 26B)' : 'быструю (Heretic E4B)' };
+    return { ok: true, model: brains.current() === brains.main ? 'тяжёлого воркера (Qwen 4)' : 'основную базу (Inkling 64K)' };
   }
   const model = ollama.findSpokenModel(models, said);
   if (!model) return { ok: false, error: `Не нашла установленную модель «${String(wanted || '').slice(0, 80)}».` };
@@ -2430,7 +2516,7 @@ function rebuildTray() {
         { type: 'separator' },
         // her two brains (brains.js): the fast one always in, the main one when needed; or one model by hand
         ...(cfg.provider === 'ollama' && brains.ready(chatModels) ? [
-          { label: 'Авто: быстрая E4B + основная 26B', type: 'radio', checked: brains.isAuto(cfg.chatModel, chatModels), click: () => updateConfig({ chatModel: 'auto' }) },
+          { label: 'Авто: база Inkling 64K + воркер Qwen 4', type: 'radio', checked: brains.isAuto(cfg.chatModel, chatModels), click: () => updateConfig({ chatModel: 'auto' }) },
           { label: 'Показывать раздел 18+', type: 'checkbox', checked: cfg.showNsfw === true, click: (item) => updateConfig({ showNsfw: item.checked, ...(item.checked ? {} : { rp: false }) }) },
           ...(cfg.showNsfw === true ? [{ label: 'Ролевой режим (18+)', type: 'checkbox', checked: cfg.rp === true, click: (item) => updateConfig({ rp: item.checked }) }] : []),
           { type: 'separator' },
@@ -2673,24 +2759,25 @@ function phoneToken() {
 
 const PHONE_REACT = { pet: 'pet', poke: 'poke', shake: 'shake', back: 'back' };
 
-function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode = false, localMode = '', useVault = true, requestedModel } = {}) {
+function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode = false, localMode = '', useVault = true, requestedModel, compact = false } = {}) {
   const installed = Array.isArray(chatModels) ? chatModels : [];
-  const hasE4b = !installed.length || installed.includes(brains.fast);
-  const has26b = !installed.length || installed.includes(brains.main);
-  const hasQwen36 = installed.includes('capri-qwen36-heretic:latest');
-  const hasQwen38 = installed.includes('capri-qwen38-heretic:latest');
-  const localList = [
-    hasE4b ? 'Gemma 4 Lite / E4B (установлена и доступна локально)' : 'Gemma 4 Lite / E4B (настроена)',
-    has26b ? 'Gemma 4 26B Heretic (установлена и доступна локально)' : 'Gemma 4 26B Heretic (настроена)',
-    hasQwen36 ? 'Qwen 3.6 Heretic (установлена и доступна локально)' : 'Qwen 3.6 Heretic (настроена в каталоге)',
-    hasQwen38 ? 'Qwen 3.8 Heretic (установлена и доступна локально)' : 'Qwen 3.8 Heretic (настроена в каталоге)',
-  ].join(', ');
-  const cloudList = isolated
-    ? 'отключены в текущем изолированном режиме'
-    : 'Claude (Opus 5.5, Sonnet 5.5, Haiku 5.5), Codex (GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra), Antigravity (Gemini 4 Carbon, Gemini 4 Neon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash, резерв Claude 5.5, Оркестратор), Gemini Web (Neon/Hydrogen · Задачи)';
+  const catalog = localCatalog.buildLocalCatalog(installed, { fast: brains.fast, large: brains.main });
+  const localList = catalog.models
+    .filter((m) => !m.retired && (!compact || m.selectable))
+    .map((m) => (compact ? m.title : `${m.title} (${m.selectable ? 'установлена и доступна локально' : 'настроена в каталоге'})`))
+    .join(', ');
   const vaultState = privateMode
     ? 'Приватный Vault (строго локально)'
     : (ephemeral || localMode === 'nsfw' || useVault === false ? 'выключен для этого чата (Obsidian off)' : 'включён');
+  if (compact) {
+    return [
+      `Локальные модели на ПК: ${localList || 'нет'}; Vault: ${vaultState}${requestedModel ? `; текущая: ${requestedModel}` : ''}.`,
+      'Подтверждай запись заметки, поиск или действие только по фактическому результату инструмента.',
+    ].join('\n');
+  }
+  const cloudList = isolated
+    ? 'отключены в текущем изолированном режиме'
+    : 'Claude (Opus 5.5, Sonnet 5.5, Haiku 5.5), Codex (GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra), Antigravity (Gemini 4 Carbon, Gemini 4 Neon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash, резерв Claude 5.5, Оркестратор), Gemini Web (Neon/Hydrogen · Задачи)';
   return [
     `Рантайм-инвентарь моделей на ПК: локальные — ${localList}; облачные — ${cloudList}.`,
     `Статус инструментов: Obsidian Vault — ${vaultState}${requestedModel ? `; запрошена модель — ${requestedModel}` : ''}.`,
@@ -2728,6 +2815,91 @@ function phonePersona(opts = {}) {
 // The phone's remote (phone.js /control): her router on or off, who works on the PC (computerWorker:
 // Claude, Codex or she herself), her voice on the PC
 const WORKERS = ['claude', 'codex', 'capri'];
+function currentLocalModelId(cfg = config.load()) {
+  if (!cfg.chatModel || cfg.chatModel === 'auto' || brains.isAuto(cfg.chatModel, chatModels || [])) return 'auto';
+  const entry = localCatalog.findEntryByModelName(cfg.chatModel);
+  if (entry && !entry.retired) return entry.id;
+  return cfg.chatModel;
+}
+
+function localCatalogPayload(cfg = config.load()) {
+  return {
+    provider: cfg.provider || 'ollama',
+    selectedId: currentLocalModelId(cfg),
+    chatModel: cfg.chatModel || 'auto',
+    efforts: { ...(cfg.localThinkingEffort || {}) },
+    ...localCatalog.buildLocalCatalog(chatModels || [], { fast: brains.fast, large: brains.main }),
+  };
+}
+
+function resolveChatThink(cfg, modelName, { voice = false, explicitEffort } = {}) {
+  if (voice) return undefined;
+  const entry = localCatalog.findEntryByModelName(modelName);
+  if (!entry || entry.retired || entry.thinkingMode === 'none') return undefined;
+  if (explicitEffort !== undefined && explicitEffort !== '') return explicitEffort;
+  const saved = cfg?.localThinkingEffort?.[entry.id];
+  if (saved !== undefined) return saved;
+  if (!brains.isAuto(cfg?.chatModel, chatModels || [])) return entry.defaultEffort;
+  return undefined;
+}
+
+async function releaseVramForModel(targetModel) {
+  if (!targetModel || ollama.isCloud(targetModel)) return;
+  const isFast = targetModel === brains.fast;
+  if (!isFast && !speech.usesIgpuVoice?.(config.load().voice)) {
+    try { speech.stopVoice?.(); } catch {}
+  }
+  const loaded = await ollama.loadedModels().catch(() => null);
+  if (!Array.isArray(loaded)) return;
+  for (const name of loaded) {
+    if (!name || name === targetModel) continue;
+    await ollama.unload(name).catch(() => {});
+    if (brains.selected === name) brains.forget();
+  }
+}
+
+function scheduleHeavyModelPrepare(modelName) {
+  if (!modelName || ollama.isCloud(modelName)) return;
+  setImmediate(async () => {
+    await releaseVramForModel(modelName);
+    if (modelName !== brains.main) {
+      await ollama.warm(modelName, undefined, { explicit: true });
+    }
+    await ollama.trimHeavyWorkingSet();
+  });
+}
+
+function applyLocalModelSelection(id) {
+  const cfg = config.load();
+  if (id === 'auto') {
+    updateConfig({ provider: 'ollama', chatModel: 'auto' });
+    scheduleHeavyModelPrepare(brains.fast);
+    chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload());
+    return { ok: true, ...localCatalogPayload() };
+  }
+  const catalog = localCatalog.buildLocalCatalog(chatModels || [], { fast: brains.fast, large: brains.main });
+  const item = catalog.models.find((m) => m.id === id);
+  if (!item || !item.selectable) {
+    return { ok: false, error: 'Модель недоступна на ПК.' };
+  }
+  const alreadySelected = cfg.provider === 'ollama' && cfg.chatModel === item.modelName;
+  updateConfig({ provider: 'ollama', chatModel: item.modelName });
+  if (!alreadySelected) scheduleHeavyModelPrepare(item.modelName);
+  chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload());
+  return { ok: true, ...localCatalogPayload() };
+}
+
+function applyLocalEffortSelection(modelId, effort) {
+  const entry = localCatalog.findEntryById(modelId);
+  if (!entry || entry.retired) return { ok: false, error: 'Неизвестная локальная модель.' };
+  const normalized = localCatalog.normalizeEffortForEntry(entry, effort);
+  if (!normalized) return { ok: false, error: 'Недопустимое усилие для этой модели.' };
+  const cur = config.load().localThinkingEffort || {};
+  updateConfig({ localThinkingEffort: { ...cur, [entry.id]: normalized } });
+  chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload());
+  return { ok: true, ...localCatalogPayload() };
+}
+
 function phoneControl() {
   const cfg = config.load();
   return {
@@ -2736,6 +2908,7 @@ function phoneControl() {
     voice: Boolean(cfg.voice.tts), provider: cfg.provider, model: pickModel(cfg) || '',
     showNsfw: Boolean(cfg.showNsfw === true),
     connection: chatModels?.length ? 'connected' : 'disconnected', codexInstalled: Boolean(workers.findCodex()),
+    localCatalog: localCatalogPayload(cfg),
   };
 }
 
@@ -2937,7 +3110,8 @@ async function compactDesktopChat({ mode = 'chat', ephemeral = false, agent = nu
   const baseHistory = Array.isArray(history) ? history : (isolated ? [] : (readMemory().history || []));
   const cfg = config.load();
   const activeModel = model || pickModel(cfg) || brains.fast || 'auto';
-  const summarizer = (cfg.provider === 'ollama' && brains.ready(chatModels) && !brains.visionRunning && !brains.mainActive() && !brains.auxiliary)
+  const hotHeavy = cfg.provider === 'ollama' ? await loadedHeavyModel() : null;
+  const summarizer = (cfg.provider === 'ollama' && brains.ready(chatModels) && !brains.visionRunning && !brains.mainActive() && !brains.auxiliary && !hotHeavy)
     ? async ({ older, focus: f, signal }) => {
       const transcript = older.map((m) => `${m.role === 'user' ? 'Пользователь' : 'Ассистент'}: ${m.content}`).join('\n\n').slice(0, 12000);
       const prompt = [
@@ -3284,7 +3458,7 @@ function ensureSlashEngine() {
           ...baseHistory,
           { role: 'user', content: text },
         ];
-        const chosen = resolveRequestedModel(model, { fast: brains.fast, large: brains.main }) || pickModel(cfg) || brains.fast;
+        const chosen = resolveRequestedModel(model, { fast: brains.fast, large: brains.main, installed: chatModels || [] }) || pickModel(cfg) || brains.fast;
         const abort = new AbortController();
         const reply = await chatWithFallback(cfg, { messages: msgs, memoryText: '', toolsText: '' }, () => {}, abort.signal, () => false, null, {
           localOnly: isolated,
@@ -3334,9 +3508,12 @@ async function processCouncilOutcome(query, result) {
   }
   const cleanFallback = council.stripInternalSections(result.verdict);
   const cfg = config.load();
-  const synthModel = (cfg.provider === 'ollama' && brains.ready(chatModels))
-    ? (brains.mainActive() ? brains.main : brains.fast)
-    : pickModel(cfg);
+  const hotHeavy = cfg.provider === 'ollama' ? await loadedHeavyModel() : null;
+  const synthModel = (cfg.provider === 'ollama' && hotHeavy)
+    ? hotHeavy
+    : (cfg.provider === 'ollama' && brains.ready(chatModels))
+      ? (!brains.isAuto(cfg.chatModel, chatModels) ? pickModel(cfg) : (brains.mainActive() ? brains.main : brains.fast))
+      : pickModel(cfg);
   if (cfg.provider === 'ollama' && synthModel && !brains.visionRunning) {
     try {
       const synth = await ollama.chat({
@@ -3441,7 +3618,7 @@ async function applyPhone() {
         const said = user?.content || '';
         const hasImages = Boolean(user?.images?.length);
         const requestedModel = resolveRequestedModel(opts.requestedModel, {
-          fast: brains.fast, large: brains.main,
+          fast: brains.fast, large: brains.main, installed: chatModels || [],
         });
         if (!opts.fastLocal && !opts.ephemeral && opts.source !== 'vault' && opts.localMode !== 'nsfw' && (!opts.localOnly || opts.localMode === 'task') && !hasImages) {
           const fast = await quickAnswer(said, { useVault: opts.useVault !== false });
@@ -3451,6 +3628,7 @@ async function applyPhone() {
         if ((!chatModels && !opts.localOnly) || (requestedModel && !chatModels?.includes(requestedModel))) await refreshModels();
         if (opts.fastLocal) {
           if (cfg.provider !== 'ollama' || !brains.ready(chatModels) || brains.mainActive() || brains.auxiliary || brains.visionRunning) return { text: '' };
+          if (await loadedHeavyModel(signal)) return { text: '' };
           const text = await ollama.chat({ model: brains.fast, messages, numPredict: 320 }, () => {}, signal);
           return { text, brain: brains.fast };
         }
@@ -3460,15 +3638,24 @@ async function applyPhone() {
         if ((torSensitive || opts.mobile) && !isLocalOnlyModelAllowed({ cfg, model: pickedModel, llm, ollama, localOnly: true })) {
           throw new Error(opts.localOnly || opts.mobile ? 'Для этого режима нужна доступная локальная модель.' : TOR_CLOUD_BLOCK_MSG);
         }
-        // a picture attached to "draw it like this / in this pose" (Danyal 2026-11-26): the 26B sees images and calls
-        // tools, so the turn goes to it with the picture instead of the describe-only vision model
+        // a picture attached to "draw it like this / in this pose" (Danyal 2026-11-26): the 26B calls
+        // tools, so the turn goes to it (with LFM3 Eyes visual description when Eyes are available)
         const drawWithReference = hasImages && Array.isArray(opts.tools) && opts.tools.length > 0 && DRAW_REF_RE.test(String(said));
-        if (!requestedModel && hasImages && !drawWithReference && !opts.skipPrep && cfg.provider === 'ollama' && chatModels?.includes(brainsLib.VISION)
+        let preprocessedByEyes = false;
+        if (hasImages && cfg.provider === 'ollama') {
+          const targetForSleep = requestedModel || (drawWithReference ? brains.main : pickedModel);
+          const pre = await preprocessImagesWithEyes(messages, cfg, { signal, targetModel: targetForSleep, eyesCache: opts._eyesCache });
+          if (pre) {
+            messages = pre.messages;
+            preprocessedByEyes = true;
+          }
+        }
+        if (!preprocessedByEyes && !requestedModel && hasImages && !drawWithReference && !opts.skipPrep && cfg.provider === 'ollama' && chatModels?.includes(brainsLib.VISION)
           && (opts.requireVision || brains.isAuto(cfg.chatModel, chatModels))) {
           if (chats.size) throw new Error(brainsLib.VISION_BUSY);
           return { text: await brains.see(messages, signal, opts.numPredict), brain: brainsLib.VISION };
         }
-        if (opts.requireVision && !drawWithReference) throw new Error('Локальная Vision-модель недоступна.');
+        if (opts.requireVision && !drawWithReference && !preprocessedByEyes) throw new Error('Локальная Vision-модель недоступна.');
         let model;
         if (requestedModel) {
           if (cfg.provider !== 'ollama' || !chatModels?.includes(requestedModel)) {
@@ -3589,7 +3776,12 @@ async function applyPhone() {
         const autoOverride = !model ? pickMobileAutoOverride() : undefined;
         model ||= autoOverride;
         let usedModel = model || pickModel(cfg);
+        if (cfg.provider === 'ollama' && usedModel && usedModel !== brains.fast && usedModel !== brainsLib.FAST_FALLBACK) {
+          await eyesHost.sleepForHeavyBrain(`chat:${usedModel}`);
+        }
         let usage = null;
+        const thinkingParts = [];
+        const resolvedThink = resolveChatThink(cfg, usedModel, { explicitEffort: opts.effort });
         const generate = () => chatWithFallback(
           cfg,
           prepared,
@@ -3602,6 +3794,12 @@ async function applyPhone() {
             persistFallback: !opts.localOnly && !model,
             strictModel: Boolean(requestedModel),
             model,
+            think: resolvedThink,
+            onThinking: (piece) => {
+              if (!piece) return;
+              thinkingParts.push(piece);
+              try { opts.onThinking?.(piece); } catch {}
+            },
             tools: opts.tools,
             returnTurn: Boolean(opts.tools),
             onActivity: opts.onActivity,
@@ -3615,6 +3813,7 @@ async function applyPhone() {
           : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
         if (brainTurn?.turn) brainTurn.usedMain = (usedModel || cfg.provider || 'ollama') === brains.main;
         const text = typeof rawTurn === 'string' ? rawTurn : String(rawTurn?.text || '');
+        const thinking = (typeof rawTurn === 'object' && rawTurn?.thinking) ? String(rawTurn.thinking) : thinkingParts.join('');
         const toolCalls = typeof rawTurn === 'string' ? [] : (Array.isArray(rawTurn?.toolCalls) ? rawTurn.toolCalls : []);
         const finalModel = usedModel || cfg.provider;
         const baseSys = opts.contextParts?.systemPrompt ?? messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
@@ -3631,7 +3830,7 @@ async function applyPhone() {
           actualPromptTokens: usage?.promptTokens,
           actualEvalTokens: usage?.evalTokens,
         });
-        return { text, toolCalls, brain: finalModel, context, usage };
+        return { text, ...(thinking && { thinking }), toolCalls, brain: finalModel, context, usage };
       },
       // the phone message is over (phone.js, once per message): hold the brain turn for the next message's
       // verdict, or close it on an error; then the deferred judge runs while the GPU is free
@@ -3745,13 +3944,19 @@ async function applyPhone() {
         if (!said || !answer || notes.isSmallTalk(said) || hasSecret(said)) return;
         if (shouldSkipChatPersistence({ torState, messages: [{ role: 'user', content: said }], tor })) return;
         const cfg = config.load();
-        const model = cfg.provider === 'ollama' ? (brains.mainActive() ? null : brains.fast) : null;
+        const activeModel = pickModel(cfg);
+        const nonFastActive = brains.mainActive() || brains.auxiliary || (activeModel && activeModel !== brains.fast);
+        const model = cfg.provider === 'ollama' && !nonFastActive ? brains.fast : null;
         if (!model || brains.visionRunning || chats.size) return;
         const dir = notesDir();
         const known = notes.list(dir).map((n) => n.title);
         const conv = [{ role: 'user', content: said }, { role: 'assistant', content: answer }];
-        void ollama.jsonChat({ model, messages: notes.extractMessages(conv, known), schema: notes.EXTRACT_SCHEMA })
+        void loadedHeavyModel().then((hotHeavy) => {
+          if (hotHeavy) return null; // never evict a heavy local brain (Qwen4/26B/Inkling) just for background extraction
+          return ollama.jsonChat({ model, messages: notes.extractMessages(conv, known), schema: notes.EXTRACT_SCHEMA });
+        })
           .then((raw) => {
+            if (!raw) return;
             const facts = notes.parseFacts(raw);
             if (!facts.length) return;
             const today = new Date().toISOString().slice(0, 10);
@@ -3773,8 +3978,11 @@ async function applyPhone() {
           return;
         }
         const cfg = config.load();
-        // whichever brain is loaded: private and 18+ run on the 26B, a swap would cost more than the extract
-        const model = cfg.provider === 'ollama' ? (brains.mainActive() ? brains.main : brains.fast) : null;
+        // whichever brain is loaded: keep active heavy/selected brain in VRAM, never swap to E4B just to extract
+        const activeModel = pickModel(cfg);
+        const model = cfg.provider === 'ollama'
+          ? (brains.mainActive() ? brains.main : (activeModel && activeModel !== brains.fast ? activeModel : brains.fast))
+          : null;
         if (!model || brains.visionRunning) return;
         const privateDir = cfg.privateVaultDir;
         const conv = [{ role: 'user', content: said }, { role: 'assistant', content: answer }];
@@ -3830,7 +4038,7 @@ async function applyPhone() {
         });
         return { ok: saved.length > 0, branch: cleanBranch, saved };
       },
-      speak: (text) => (config.load().voice.tts ? speech.speak(text, config.load().voice) : Promise.resolve(null)),
+      speak: (text) => speech.speak(text, config.load().voice),
       event: (kind) => PHONE_REACT[kind] && sendCommand('phone', { kind: PHONE_REACT[kind] }),
       status: async () => {
         const [ram, gpu] = await Promise.all([
@@ -3855,9 +4063,11 @@ async function applyPhone() {
       },
       freeVram: async () => {
         const text = await quickAnswer('освободи память');
-        return {
+        const cleanThinking = turnThinking.trim();
+      return {
         ok: true,
         text,
+        ...(cleanThinking && { thinking: cleanThinking }),
         ...(turnArtifacts.length && { artifacts: turnArtifacts }),
         ...(turnLinks.length && { links: turnLinks }),
       };
@@ -3894,13 +4104,25 @@ async function applyPhone() {
         if (typeof patch.router === 'boolean') updateConfig({ router: patch.router });
         if (typeof patch.showNsfw === 'boolean') updateConfig({ showNsfw: patch.showNsfw, ...(patch.showNsfw ? {} : { rp: false }) });
         if (WORKERS.includes(patch.worker)) updateConfig({ computerWorker: patch.worker });
+        if (typeof patch.chatModel === 'string') {
+          const id = patch.chatModel.trim();
+          const entry = id === 'auto' ? null : (localCatalog.findEntryById(id) || localCatalog.findEntryByModelName(id));
+          if (id === 'auto') updateConfig({ provider: 'ollama', chatModel: 'auto' });
+          else if (entry && !entry.retired) applyLocalModelSelection(entry.id);
+        }
+        if (patch.localThinkingEffort && typeof patch.localThinkingEffort === 'object') {
+          for (const [mId, eff] of Object.entries(patch.localThinkingEffort)) {
+            if (typeof eff === 'string') applyLocalEffortSelection(mId, eff);
+          }
+        }
         rebuildTray();
+        chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload());
         return phoneControl();
       },
       // "переключись на ролевую" in the phone chat: the same switch as her name and that on the PC
       switchModel: (wanted) => switchSpokenModel(wanted),
       // a phone exchange: her hub's Chats (a phone chat of its own) and your vault, like one here
-      log: ({ said, answer }) => {
+      log: ({ said, answer, thinking, model }) => {
         if (shouldSkipChatPersistence({
           torState,
           messages: [{ role: 'user', content: said }, { role: 'assistant', content: answer }],
@@ -3908,7 +4130,13 @@ async function applyPhone() {
         })) return;
         let store = chatLog.read(chatsFile());
         store = chatLog.add(store, { role: 'user', content: said, via: 'phone' });
-        store = chatLog.add(store, { role: 'assistant', content: answer, via: 'phone' });
+        store = chatLog.add(store, {
+          role: 'assistant',
+          content: answer,
+          via: 'phone',
+          ...(thinking && { thinking }),
+          ...(model && { model }),
+        });
         chatLog.write(chatsFile(), store);
         chatsWin?.webContents.send('chats:changed');
         toVault(config.load(), null, said, answer.replace(/\n?\[\[photo:[^\]]*\]\]/g, ''));
@@ -4097,7 +4325,8 @@ function pickModel(cfg = config.load()) {
   if (cfg.provider === 'ollama' && brains.ready(chatModels) && brains.isAuto(cfg.chatModel, chatModels)) {
     return brains.auxiliary ? brains.fast : brains.current();
   }
-  if (chatModels.includes(cfg.chatModel)) return cfg.chatModel;
+  const pickedEntry = localCatalog.findEntryByModelName(cfg.chatModel);
+  if (chatModels.includes(cfg.chatModel) && !pickedEntry?.retired) return cfg.chatModel;
   const candidates = chatModels.filter((model) => !isAuxiliaryModel(model));
   return candidates.find((m) => !ollama.isCloud(m)) || candidates[0] || null;
 }
@@ -4111,7 +4340,15 @@ async function refreshModels() {
     chatErrorCode = err.code || null;
     return null;
   });
+  if (cfg.provider === 'ollama' && Array.isArray(chatModels) && chatModels.length) {
+    brains.syncInstalled(chatModels);
+    ollama.pin(brains.fast);
+    ollama.pin(brains.main);
+    ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
+    ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
+  }
   rebuildTray();
+  chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload(cfg));
   if (cfg.provider === 'ollama' && chatModels) refreshCloud(); // in the background: it asks ollama.com
   return chatModels;
 }
@@ -4415,13 +4652,17 @@ const loraLooksDeps = {
     const bufs = images.map((b64) => Buffer.from(String(b64 || '').replace(/^data:[^,]*,/, ''), 'base64')).filter((b) => b.length);
     let t = String(tags || '').trim();
     if (!t && bufs.length) {
-      // the costume read off the first photo by the local vision model (no face, no body)
+      // the costume read off the first photo by LFM3 Eyes (or local vision fallback)
       const { cleanCaption } = require('./lora-trainer');
-      t = cleanCaption(await ollama.chat({
-        model: brainsLib.VISION,
-        messages: [{ role: 'user', content: ollama.visionPrompt(LORA_CAPTION_PROMPT), images: [bufs[0].toString('base64')] }],
-        numPredict: 160,
-      }, () => {}, AbortSignal.timeout(120000)).catch(() => '')).split(', ')
+      const cfg = config.load();
+      const rawCap = eyesHost.available(cfg)
+        ? await eyesHost.describeImages([bufs[0]], LORA_CAPTION_PROMPT, { cfg, maxTokens: 160, timeoutMs: 60000 }).then((r) => r.text).catch(() => '')
+        : await ollama.chat({
+          model: brainsLib.VISION,
+          messages: [{ role: 'user', content: ollama.visionPrompt(LORA_CAPTION_PROMPT), images: [bufs[0].toString('base64')] }],
+          numPredict: 160,
+        }, () => {}, AbortSignal.timeout(120000)).catch(() => '');
+      t = cleanCaption(rawCap).split(', ')
         .filter((x) => !/^(upper body|full body|close-up|portrait|indoor|outdoor|soft lighting|bright lighting|natural light(ing)?|daylight)$/i.test(x)).join(', ');
     }
     return loraLibrary().addLook(slug, { name, tags: t, aliases, photos: bufs });
@@ -4454,14 +4695,22 @@ const loraTrainerDeps = {
     const bufs = images.map((b64) => Buffer.from(String(b64 || '').replace(/^data:[^,]*,/, ''), 'base64')).filter((b) => b.length);
     const meta = loraTrainer.prepare({ name, drawer, subject, outfit, kind, images: bufs, paths, drawers: comfyDrawers.DRAWERS });
     return loraTrainer.start(meta.name, {
-      // the whole GPU: chat models and ComfyUI out of it first
-      beforeTrain: async () => { brains.forget(); await ollama.unloadAll().catch(() => []); try { comfy.stop(); } catch {} },
-      // person LoRAs: the local vision model says what changes on each photo (never the face)
-      describe: async (buf) => ollama.chat({
-        model: brainsLib.VISION,
-        messages: [{ role: 'user', content: ollama.visionPrompt(LORA_CAPTION_PROMPT), images: [buf.toString('base64')] }],
-        numPredict: 120,
-      }, () => {}, AbortSignal.timeout(120000)),
+      // the whole GPU: chat models, Eyes sidecar and ComfyUI out of it first
+      beforeTrain: async () => { brains.forget(); eyesHost.stop('lora-train'); inklingTurbo.stop('lora-train'); await ollama.unloadAll().catch(() => []); try { comfy.stop(); } catch {} },
+      // person LoRAs: LFM3 Eyes (or fallback vision model) says what changes on each photo (never the face)
+      describe: async (buf) => {
+        const cfg = config.load();
+        if (eyesHost.available(cfg)) {
+          const r = await eyesHost.describeImages([buf], LORA_CAPTION_PROMPT, { cfg, maxTokens: 120, timeoutMs: 60000 });
+          await eyesHost.sleepForHeavyBrain('lora-train');
+          return r.text;
+        }
+        return ollama.chat({
+          model: brainsLib.VISION,
+          messages: [{ role: 'user', content: ollama.visionPrompt(LORA_CAPTION_PROMPT), images: [buf.toString('base64')] }],
+          numPredict: 120,
+        }, () => {}, AbortSignal.timeout(120000));
+      },
       onDone: ({ ok, stopped, slug, error }) => {
         console.log(`[capri] LoRA ${slug}: ${ok ? 'ready' : (stopped ? 'stopped' : `failed: ${error}`)}`);
         try {
@@ -4986,8 +5235,9 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
   // a new chat used to inherit the last chats' replies, wrong ones included, and wander off into them
   const includeRecentPhone = Boolean(mobile && CONTINUE_EARLIER_RE.test(String(said || '')));
   const skipNotes = !useVault || bareImagePrompt || (shortTalk && !includeRecentPhone);
+  const compactVault = Boolean(mobile && !wantsPersonalRecall);
   const withMemory = skipNotes ? messages : await duringActivity(onActivity, 'memory', () =>
-    withNotes(messages, { matchedOnly: !wantsPersonalRecall, includeRecentPhone, onActivity }));
+    withNotes(messages, { matchedOnly: !wantsPersonalRecall, includeRecentPhone, onActivity, maxVaultChars: compactVault ? 1100 : 0 }));
   const memoryText = skipNotes ? '' : lastUserSuffix(messages, withMemory);
   const pimActivity = quick.isQuickMail(said) || pim.isCalendarQuestion(said) ? onActivity : null;
   const enriched = skipNotes ? messages : await duringActivity(pimActivity, 'tools', () => withPim(withMemory, said));
@@ -5095,12 +5345,15 @@ async function chatWithFallback(cfg, prepared, send, signal, streamed, onSwitch,
           return webRes.answer;
         }
         : null;
-      const generate = () => duringActivity(opts?.onActivity, 'generation', () =>
-        withQuota(cfg.provider === 'claude' ? 'claude' : null, 'chat', () =>
-          opts?.tools?.length
-            ? llm.chatTurn(cfg.provider, llmConfig(cfg), { model, messages, tools: opts.tools, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)
-            : llm.chat(cfg.provider, llmConfig(cfg), { model, messages, numPredict, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)));
-      const needsSwap = cfg.provider === 'ollama' && model && (isAuxiliaryModel(model) || brains.auxiliary);
+      const generate = async () => {
+        if (attemptLocal && model && model !== brains.fast) await releaseVramForModel(model);
+        return duringActivity(opts?.onActivity, 'generation', () =>
+          withQuota(cfg.provider === 'claude' ? 'claude' : null, 'chat', () =>
+            opts?.tools?.length
+              ? llm.chatTurn(cfg.provider, llmConfig(cfg), { model, messages, tools: opts.tools, numPredict, think: opts?.think, onThinking: opts?.onThinking, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)
+              : llm.chat(cfg.provider, llmConfig(cfg), { model, messages, numPredict, think: opts?.think, onThinking: opts?.onThinking, onUsage: opts?.onUsage, claudeWebFallback }, send, signal)));
+      };
+      const needsSwap = cfg.provider === 'ollama' && model && (isAuxiliaryModel(model) || isBenchModel(model) || brains.auxiliary);
       const result = needsSwap ? await brains.withModel(model, generate, signal) : await generate();
       const text = typeof result === 'string' ? result : String(result?.text || '');
       if (opts?.persistFallback !== false && model !== pickModel(cfg)) updateConfig({ chatModel: model });
@@ -5156,13 +5409,33 @@ async function sayAboutSnap({ id, persona, prompt, history = [] }) {
   const chatModel = pickModel(cfg);
   if (!chatModel) return { ok: false, code: 'noai' };
   if (cfg.provider === 'claude') return { ok: false, code: 'novision', model: 'Claude Code' };
-  // both brains can see: whichever is in looks, no swap
+  const capBeforeChat = guardScreenCapture({ torState });
+  if (!capBeforeChat.ok) return capBeforeChat;
+  // Fast path: LFM3-VL-2B Eyes on Radeon 780M (0 MiB RTX VRAM) -> hand visual facts to the active :noproj brain
+  if (cfg.provider === 'ollama' && eyesHost.available(cfg)) {
+    try {
+      const vision = await eyesHost.describeImages([image], prompt, { cfg, maxTokens: 500, timeoutMs: 60000 });
+      const hotHeavy = await loadedHeavyModel();
+      const targetModel = hotHeavy || chatModel;
+      if (targetModel !== brains.fast && targetModel !== brainsLib.FAST_FALLBACK) {
+        await eyesHost.sleepForHeavyBrain(`snap:${targetModel}`);
+      }
+      const before = (Array.isArray(history) ? history : []).filter((m) => typeof m?.content === 'string' && ['user', 'assistant'].includes(m.role));
+      const userText = `[Глаза Альтаир (LFM3-VL-2B) видят на экране:\n${vision.text || '(пусто)'}\n]\n\n${prompt || 'Опиши, что видишь на экране.'}`;
+      const messages = [{ role: 'system', content: persona }, ...before, { role: 'user', content: userText }];
+      const text = await llm.chat(cfg.provider, llmConfig(cfg), {
+        model: targetModel, messages, numPredict: 260,
+      }, () => {}, AbortSignal.timeout(120000));
+      return { ok: true, text, model: `${targetModel} + lfm3-eyes` };
+    } catch (err) {
+      console.warn('[capri] eyes snap fallback:', err.message);
+    }
+  }
+  // Fallback when LFM3 Eyes are absent: use a model with a built-in projector
   const model = cfg.provider !== 'ollama' ? chatModel : brains.isRole(chatModel) ? chatModel : ollama.screenModel(chatModels);
   if (!model || (cfg.provider === 'ollama' && !(await ollama.canSee(model)))) return { ok: false, code: 'novision', model: chatModel };
   const switched = cfg.provider === 'ollama' && model !== chatModel;
   if (switched && !(await ollama.unload(chatModel))) return { ok: false, error: `Не удалось освободить ${chatModel}.`, model };
-  const capBeforeChat = guardScreenCapture({ torState });
-  if (!capBeforeChat.ok) return capBeforeChat;
   const user = cfg.provider === 'ollama'
     ? { role: 'user', content: ollama.visionPrompt(prompt), images: [image] }
     : { role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image}` } }] };
@@ -5276,8 +5549,10 @@ async function torSearch(q, cfg, how = {}) {
   const dark = Boolean(how.dark) || Boolean(how.onion) || Boolean(onion) || tor.wantsDark(q);
   try {
     const roles = brains.ready(await ollama.models().catch(() => []));
-    howtoBrain = settleHowtoBrain(roles);
+    const hotHeavy = await loadedHeavyModel();
+    howtoBrain = settleHowtoBrain(roles, { keepLoaded: Boolean(hotHeavy) });
     const chat = async (messages, { howto } = {}) => {
+      if (hotHeavy) return ollama.chat({ model: hotHeavy, messages, numPredict: howto ? 1200 : 500 }, () => {});
       if (howto) howtoBrain.raised = true;
       const model = await pickTorSearchModel({ cfg, roles, brains, ollama, llm, chatModels, howto });
       if (!model) {
@@ -5352,12 +5627,12 @@ async function torSearch(q, cfg, how = {}) {
 
 // A "how to" search answer is written by the main brain (26B). Once the answer is out, the PC goes back
 // to the fast one — unless the main brain was already hers before the search: then it stays.
-function settleHowtoBrain(roles) {
-  const wasMain = Boolean(roles) && brains.mainActive();
+function settleHowtoBrain(roles, { keepLoaded = false } = {}) {
+  const wasMain = Boolean(roles) && (brains.mainActive() || keepLoaded);
   const state = {
     raised: false,
     async settle() {
-      if (state.raised && !wasMain) await brains.release().catch(() => {});
+      if (state.raised && !wasMain && !keepLoaded) await brains.release().catch(() => {});
     },
   };
   return state;
@@ -6306,8 +6581,15 @@ function registerIpc() {
         }
       };
       let text;
+      let turnThinking = '';
       let turnArtifacts = [];
       let turnLinks = [];
+      const emitThinking = (piece) => {
+        if (!piece) return;
+        turnThinking += piece;
+        overlay?.webContents.send('chat:delta', { id, thinking: piece });
+        chatsWin?.webContents.send('chats:thinking', piece);
+      };
       if (['claude', 'codex', 'gemini', 'computer', 'photo', 'video'].includes(worker)) {
         const genStart = Date.now();
         let workerOutcome = 'completed';
@@ -6523,6 +6805,8 @@ function registerIpc() {
               {
                 localOnly: torAfterPrep || prepared?.stylesLocalOnly === true,
                 tools,
+                think: resolveChatThink(cfg, pickModel(cfg), { voice: Boolean(voice) }),
+                onThinking: emitThinking,
                 returnTurn,
                 onActivity: activity.publish,
                 onSuccess: ({ model, local }) => {
@@ -6633,9 +6917,11 @@ function registerIpc() {
         recentTurns = [{ role: 'user', content: yourWords(messages) }, { role: 'assistant', content: text }];
         toVault(cfg, actualWorker, yourWords(messages), text);
       }
+      const cleanThinking = turnThinking.trim();
       return {
         ok: true,
         text,
+        ...(cleanThinking && { thinking: cleanThinking }),
         ...(turnArtifacts.length && { artifacts: turnArtifacts }),
         ...(turnLinks.length && { links: turnLinks }),
       };
@@ -6686,7 +6972,6 @@ function registerIpc() {
   ipcMain.handle('voice:model', (_e, wanted) => switchSpokenModel(wanted));
   ipcMain.handle('voice:speak', async (_e, text) => {
     const { voice } = config.load();
-    if (!voice.tts) return null;
     return speech.speak(text, voice).catch((err) => {
       console.warn('[capri] voice:', err.message);
       return null; // her answer is in the panel anyway
@@ -6781,6 +7066,12 @@ function registerIpc() {
   });
 
   ipcMain.handle('chats:list', () => chatLog.list(chatLog.read(chatsFile())));
+  ipcMain.handle('chats:local-catalog', async () => {
+    if (!chatModels) await refreshModels();
+    return localCatalogPayload();
+  });
+  ipcMain.handle('chats:set-local-model', (_e, modelId) => applyLocalModelSelection(String(modelId || 'auto')));
+  ipcMain.handle('chats:set-local-effort', (_e, { modelId, effort } = {}) => applyLocalEffortSelection(String(modelId || ''), effort));
   ipcMain.handle('chats:rename', (_e, { id, title } = {}) => {
     const store = chatLog.read(chatsFile());
     const chat = chatLog.rename(store, id, title);
@@ -7292,11 +7583,17 @@ function registerIpc() {
             ? 'Пользователь прислал картинку без подписи. Если это мем или шутка — отреагируй коротко и живо по сути, без лекций и «итоговых вердиктов»; если скрин/задача — коротко ответь по делу.'
             : 'Проанализируй прикреплённые файлы.');
         const fullPrompt = extractedBlocks.length ? `${basePrompt}\n\n${extractedBlocks.join('\n\n').slice(0, 12000)}` : basePrompt;
+        const curCfg = config.load();
+        const selectedLocalId = currentLocalModelId(curCfg);
+        const requestedHubModel = selectedLocalId && selectedLocalId !== 'auto' && PHONE_MODEL_KEYS.includes(selectedLocalId)
+          ? selectedLocalId : undefined;
         result = await phoneBridge.turn({
           text: fullPrompt,
           privateMode: mode === 'private', ephemeral, deepResearch: false, skills: parsedFlags.skills, images: hubImages,
           requireVision: hubImages.length > 0,
           localOnly: true, localMode: mode,
+          ...(requestedHubModel && { requestedModel: requestedHubModel }),
+          onThinking: (piece) => { if (piece) chatsWin?.webContents.send('chats:thinking', piece); },
           onActivity: activity.publish,
         }, false, abort.signal);
       }
@@ -7431,13 +7728,15 @@ function registerIpc() {
     let howtoBrain = null;
     try {
       const roles = brains.ready(await ollama.models().catch(() => []));
-      howtoBrain = settleHowtoBrain(roles);
+      const hotHeavy = await loadedHeavyModel();
+      howtoBrain = settleHowtoBrain(roles, { keepLoaded: Boolean(hotHeavy) });
       // browser-only: one session of her browser (your profile when set) for the search page and every page
       const getSession = async () => (session = session || await capriBrowser.openSession(browserOpts(cfg)));
       const said = await web.answer(q, {
         url: cfg.searxUrl,
-        // a "how to" answer is steps from several pages: the main brain writes it, with room for them
+        // Never evict an already-loaded heavy brain (Qwen4 / 26B / Inkling) just to summarize web results!
         chat: async (messages, { howto } = {}) => {
+          if (hotHeavy) return ollama.chat({ model: hotHeavy, messages, numPredict: howto ? 1200 : 500 }, () => {});
           if (roles && howto) howtoBrain.raised = true;
           const model = roles ? (howto ? await brains.use('main') : brains.current()) : cfg.chatModel;
           return ollama.chat({ model, messages, numPredict: howto ? 1200 : 500 }, () => {});
@@ -7709,6 +8008,7 @@ async function debugHandler(route, body) {
   if (route === 'models') {
     // which model she'd chat with, and why: what Ollama lists and what her config says
     const cfg = config.load(true);
+    if (!chatModels?.length) await refreshModels();
     return { ok: true, value: { chatModels, configured: cfg.chatModel, provider: cfg.provider, picked: pickModel(cfg), torIsolator: cfg.torIsolator === 'on' ? 'on' : 'off', config: config.file() } };
   }
   if (route === 'isolator') {
@@ -7757,6 +8057,10 @@ async function debugHandler(route, body) {
     if (!page) throw new Error('her hub is not open');
     return { ok: true, value: await page.executeJavaScript(String(body.js || 'null')) };
   }
+  if (route === 'eyes') {
+    const cfg = config.load();
+    return { ok: true, available: eyesHost.available(cfg), status: eyesHost.status(), files: eyesHost.resolveFiles(cfg) };
+  }
   if (route === 'drag') {
     // a drag over the overlay with a stand-in pointer, the real one untouched: the button goes down
     // at the first point, follows the others (each `ms` after the one before), and comes up at the last
@@ -7790,6 +8094,18 @@ async function debugHandler(route, body) {
     const file = path.join(dir, `${(body.name || 'frame').replace(/[^\w-]/g, '')}.png`);
     fs.writeFileSync(file, image.toPNG());
     return { ok: true, file };
+  }
+  if (route === 'cleanup-tabs') {
+    const res = await capriBrowser.closeExtraHerTabs(browserOpts(config.load()));
+    return { ok: true, value: res };
+  }
+  if (route === 'sleep-eyes') {
+    await eyesHost.sleepForHeavyBrain(String(body.reason || 'bench'));
+    return { ok: true, status: eyesHost.status() };
+  }
+  if (route === 'inkling-turbo') {
+    if (body?.sleep) await inklingTurbo.sleep(String(body.reason || 'debug'));
+    return { ok: true, status: inklingTurbo.status() };
   }
   throw new Error('unknown debug route');
 }
@@ -7943,6 +8259,8 @@ function main() {
     globalShortcut.unregisterAll();
     speech.stopWhisper();
     earsHost.stop();
+    eyesHost.stop('quit'); // her eyes free Radeon 780M RAM
+    inklingTurbo.stop('quit'); // turbo Inkling frees RTX 4060 VRAM
     voiceHost.stop(); // her voice frees the GPU
     comfy.stop(); // ComfyUI goes with her
     phoneBridge?.stop();

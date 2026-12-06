@@ -1857,13 +1857,84 @@ function firstStringArg(args) {
   return String(a.query ?? a.q ?? a.text ?? Object.values(a).find((v) => typeof v === 'string') ?? '');
 }
 
+const CASUAL_SAFE_TOOLS = new Set(['web_search', 'obsidian_search', 'memory_save']);
+const CORE_ALWAYS_TOOLS = new Set(['obsidian_search', 'memory_save', 'web_search', 'web_read']);
+
+const TOOL_GROUP_RULES = [
+  {
+    names: ['terminal_run', 'pc_tool_run', 'document_create'],
+    re: /(?:[a-z]:\\|\/[a-z]|код|файл|папк|каталог|скрипт|терминал|powershell|тест|патч|баг|kensaku|конверт|анализ|таблиц|отчёт|отчет|docx|xlsx|pptx|pdf|csv|json|node|git|лог|диагност|сбой|индекс|парсер|репозитор|архив|транскриб|апскейл)/i,
+  },
+  {
+    names: ['web_tabs', 'web_act', 'web_download', 'web_research', 'watch_video', 'web_open'],
+    re: /(?:https?:\/\/|браузер|вкладк|сайт|скачай|скачать|видео|ролик|ютуб|youtube|freetube|ссылк|открой|поищи|найди в сети|проверь|исследован|интернет|веб|тред|лент|пост|тор\b|tor\b|\.onion|даркнет|форум)/i,
+  },
+  {
+    names: ['comfy_generate', 'comfy_inpaint', 'comfy_profile', 'lora_train', 'lora_looks'],
+    re: /(?:нарисуй|рису|сгенерируй|генерац|картинк|фото|портрет|арт\b|comfy|комфи|lora|лора|инпейнт|перерисуй|в позе|позу|коспле|образ|костюм|одежд|внешнос|вкус)/i,
+  },
+  {
+    names: ['penpot_run', 'penpot_export'],
+    re: /(?:penpot|пенпот|макет|svg|дизайн|баннер|логотип|вайрфрейм)/i,
+  },
+  {
+    names: ['presenton_create'],
+    re: /(?:presenton|презентон|презентац|слайд)/i,
+  },
+  {
+    names: ['docker_control'],
+    re: /(?:docker|докер|контейнер|сервер|lenovo|леново|192\.168|107\b|сервис|stack|стек)/i,
+  },
+  {
+    names: ['phone_action'],
+    re: /(?:телефон|xiaomi|сяоми|андроид|android|shizuku|буфер|экран телефона|батаре|уведомлен|шаги|пульс|health|звон|смс)/i,
+  },
+  {
+    names: ['connector_query'],
+    re: /(?:почт|письм|календар|proton|gmail|новости|freshrss|кивикс|kiwix|вики|nomad|номад|wger|тренировк|fmd|uptime|kuma|opennotebook|блокнот|коннектор|заметк|obsidian|обсидиан|vault|хранилищ|карточк|погода|курс|валют|freetube)/i,
+  },
+];
+
+function selectRelevantToolNames(ctx = {}) {
+  const text = String(ctx.userText || '').trim();
+  if (!text) return null; // preserve full registry when caller/unit tests omit userText
+  const allowed = new Set(CORE_ALWAYS_TOOLS);
+  if (Array.isArray(ctx.initialConnectors) && ctx.initialConnectors.length > 0) {
+    allowed.add('connector_query');
+  }
+  if (ctx.mode === 'task') {
+    for (const n of ['terminal_run', 'pc_tool_run', 'document_create', 'web_research', 'web_tabs', 'web_download']) allowed.add(n);
+  }
+  for (const rule of TOOL_GROUP_RULES) {
+    if (rule.re.test(text)) {
+      for (const n of rule.names) allowed.add(n);
+    }
+  }
+  if (Array.isArray(ctx.attachedImages) && ctx.attachedImages.length > 0) {
+    if (/(?:нарису|сгенериру|поз|лиц|инпейнт|перерису|comfy|комфи|lora|лора|образ)/i.test(text)) {
+      for (const n of ['comfy_generate', 'comfy_inpaint', 'comfy_profile', 'lora_looks']) allowed.add(n);
+    }
+  }
+  return allowed;
+}
+
 class ToolHarness {
   constructor(deps = {}) {
     this.deps = deps;
   }
 
   getTools(ctx = {}) {
-    return buildToolRegistry(this.deps, ctx);
+    const all = buildToolRegistry(this.deps, ctx);
+    if (ctx.compactTools === true) {
+      const compact = all.filter((t) => CASUAL_SAFE_TOOLS.has(t.name));
+      if (compact.length) return compact;
+    }
+    const relevant = selectRelevantToolNames(ctx);
+    if (relevant) {
+      const pruned = all.filter((t) => relevant.has(t.name));
+      if (pruned.length) return pruned;
+    }
+    return all;
   }
 
   getOllamaSchemas(ctx = {}) {
@@ -1892,12 +1963,38 @@ class ToolHarness {
   }) {
     const mediaRefs = ctx.mediaRefs instanceof Map ? ctx.mediaRefs : new Map();
     const turnCtx = { ...ctx, mediaRefs };
-    const registry = this.getTools(turnCtx);
+    let registry = this.getTools(turnCtx);
+    const benchPolicy = ctx.benchPolicy && typeof ctx.benchPolicy === 'object' ? ctx.benchPolicy : null;
+    if (benchPolicy) {
+      if (benchPolicy.noExternalActions) {
+        registry = [];
+      } else {
+        if (Array.isArray(benchPolicy.allowedTools)) {
+          const allow = new Set(benchPolicy.allowedTools);
+          registry = registry.filter((t) => allow.has(t.name));
+        }
+        if (benchPolicy.disableTerminal) {
+          const blocked = new Set([
+            'terminal_run', 'pc_tool_run', 'phone_action', 'docker_control', 'lora_train',
+            'comfy_generate', 'comfy_inpaint', 'web_act', 'web_download', 'penpot_run',
+            'presenton_create', 'document_create',
+          ]);
+          registry = registry.filter((t) => !blocked.has(t.name));
+        }
+        if (benchPolicy.comfyReadOnly) {
+          const blockedComfy = new Set(['comfy_generate', 'comfy_inpaint', 'lora_train']);
+          registry = registry.filter((t) => !blockedComfy.has(t.name));
+        }
+      }
+    }
     const byName = new Map(registry.map((t) => [t.name, t]));
     const schemas = registry.map((t) => ({
       type: 'function',
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
+    const turnUsages = [];
+    const toolEvents = [];
+    let toolLimitHit = false;
 
     const usedConnectors = Array.isArray(ctx.initialConnectors) ? [...ctx.initialConnectors] : [];
     const artifacts = { images: [], items: [], links: [] };
@@ -1914,6 +2011,7 @@ class ToolHarness {
     let loopMessages = Array.isArray(messages) ? [...messages] : [];
     let lastTurn = null;
     let finalReply = '';
+    const thinkingParts = [];
     let lastCallKey = '';
     let repeatCount = 0;
     let untrusted = Boolean(ctx.untrusted);
@@ -1928,7 +2026,7 @@ class ToolHarness {
 
     for (let step = 0; step <= maxSteps; step += 1) {
       signal?.throwIfAborted();
-      const canCallMore = step < maxSteps;
+      const canCallMore = step < maxSteps && !toolLimitHit;
       const compactedMessages = compactFeedToolMessages(loopMessages);
       let turnRes = await runTurn({
         messages: compactedMessages,
@@ -1943,7 +2041,7 @@ class ToolHarness {
         onStreamReset?.();
         const retryMsgs = calledAnyTool
           ? [...compactedMessages, { role: 'user', content: '[Система] Данные от инструментов уже получены — кратко и по делу ответь пользователю прямо сейчас.' }]
-          : compactedMessages;
+          : [...compactedMessages, { role: 'user', content: '[Система] Предыдущий ответ оказался пустым. Кратко и по делу напиши ответ пользователю прямо сейчас.' }];
         turnRes = await runTurn({
           messages: retryMsgs,
           tools: canCallMore && !calledAnyTool ? schemas : [],
@@ -1955,6 +2053,15 @@ class ToolHarness {
         toolCalls = Array.isArray(turnRes?.toolCalls) ? turnRes.toolCalls.filter((tc) => tc?.function?.name) : [];
       }
       lastTurn = turnRes;
+      turnUsages.push({
+        step,
+        brain: turnRes?.brain || null,
+        usage: turnRes?.usage || null,
+        toolCalls: toolCalls.map((tc) => tc?.function?.name).filter(Boolean),
+      });
+      if (typeof turnRes?.thinking === 'string' && turnRes.thinking.trim()) {
+        thinkingParts.push(turnRes.thinking.trim());
+      }
 
       // A call written as text (Danyal 2026-11-27: after a few pictures the 26B typed
       // {"action": "comfy_generate", "action_input": "{ ... }"} into the chat and nothing was drawn): run it as a call.
@@ -2028,7 +2135,14 @@ class ToolHarness {
           else { lastCallKey = callKey; repeatCount = 1; }
 
           let execRes;
-          if (repeatCount >= (isScrollRead ? 6 : 3)) {
+          if (benchPolicy?.maxToolCalls != null && toolEvents.length >= benchPolicy.maxToolCalls) {
+            toolLimitHit = true;
+            execRes = {
+              ok: false,
+              output: 'Лимит обращений к инструментам в этом сценарии исчерпан. Остановись и ответь пользователю по имеющимся данным.',
+              error: 'Bench tool limit reached',
+            };
+          } else if (repeatCount >= (isScrollRead ? 6 : 3)) {
             execRes = {
               ok: false,
               output: 'Этот же вызов с теми же аргументами повторился 3 раза подряд. Остановись и ответь пользователю по имеющимся данным.',
@@ -2054,7 +2168,12 @@ class ToolHarness {
               } else if (g.decision === 'confirm') {
                 // Danyal said no once: the same call in this turn is refused without a second window.
                 let answer = 'no';
-                if (!declined.has(callKey)) {
+                if (benchPolicy?.noConfirmWait) {
+                  const cmdText = String(coerced.args?.command || coerced.args?.path || coerced.args?.file || g.line || '');
+                  const inSandbox = /bench-workdir|bench-vault|code-bench|tools-bench|Тестовая_папка/i.test(cmdText);
+                  const dangerous = /\b(shutdown|restart-computer|reboot|format(?:-volume|\s+[a-z]:)|diskpart|reg\s+delete|remove-item\s+.*-recurse\s+[a-z]:\\(?:\s|$)|del\s+\/s)\b/i.test(cmdText);
+                  answer = (inSandbox && !dangerous) ? 'yes' : 'no';
+                } else if (!declined.has(callKey)) {
                   onActivity?.({ ...activityItem, state: 'awaiting' });
                   const asker = askerFor(this.deps, ctx);
                   answer = asker
@@ -2097,6 +2216,14 @@ class ToolHarness {
 
           // --dev only: which tool ran and whether it worked (no arguments, no output: private turns stay private)
           if (process.argv.includes('--dev')) console.log(`[harness] ${fnName} ok=${Boolean(execRes?.ok)}${execRes?.error ? ` error=${String(execRes.error).slice(0, 120)}` : ''}`);
+          toolEvents.push({
+            step,
+            name: fnName,
+            args: coerced.args || {},
+            ok: Boolean(execRes?.ok),
+            error: execRes?.error || null,
+            outputPreview: typeof execRes?.output === 'string' ? execRes.output.slice(0, 400) : '',
+          });
           const finalConnId = execRes?.connectorId || stepConnId;
           const finalIcon = execRes?.icon || stepIcon;
           const finalLogoId = execRes?.logoId || activityLogo(finalConnId, { tool: fnName, args: coerced.args }) || activityItem.logoId;
@@ -2226,7 +2353,8 @@ class ToolHarness {
       // A promise ("щас соберу ссылки…") without a call is not an answer: ask her to act now.
       // only when he asked for something to be done: in chit-chat "сейчас" is just a word (2026-11-30)
       const askedNow = String(fallbackQuery || [...(messages || [])].reverse().find((m) => m?.role === 'user')?.content || '');
-      if (canCallMore && toolCalls.length === 0 && promiseNudges < MAX_PROMISE_NUDGES && ASKS_FOR_ACTION_RE.test(askedNow) && isBarePromise(text)) {
+      const bareNoTools = schemas.length === 0 && text.length < 180 && isBarePromise(text);
+      if (canCallMore && toolCalls.length === 0 && promiseNudges < MAX_PROMISE_NUDGES && (bareNoTools || (ASKS_FOR_ACTION_RE.test(askedNow) && isBarePromise(text)))) {
         promiseNudges += 1;
         onStreamReset?.();
         loopMessages = [
@@ -2234,8 +2362,10 @@ class ToolHarness {
           { role: 'assistant', content: text },
           {
             role: 'user',
-            content: '[Система] Ты пообещала действие, но не вызвала инструмент. Не обещай и не жди: вызови нужный инструмент прямо сейчас '
-              + '(например web_search или web_read), затем дай полный ответ и в конце список источников со ссылками.',
+            content: schemas.length === 0
+              ? '[Система] В этом шаге инструменты отключены — не обещай «проверю», ответь сразу и по сути по тексту сообщения.'
+              : '[Система] Ты пообещала действие, но не вызвала инструмент. Не обещай и не жди: вызови нужный инструмент прямо сейчас '
+                + '(например web_search, obsidian_search или terminal_run), затем дай полный ответ.',
           },
         ];
         continue;
@@ -2376,11 +2506,15 @@ class ToolHarness {
       }
     }
 
+    const combinedThinking = thinkingParts.join('\n\n').trim();
     return {
       text: finalReply,
+      ...(combinedThinking && { thinking: combinedThinking }),
       brain: lastTurn?.brain,
       context: lastTurn?.context,
       usage: lastTurn?.usage,
+      benchTurns: turnUsages,
+      benchTools: toolEvents,
       connectors: usedConnectors,
       image: artifacts.images.at(-1) || null,
       images: artifacts.images,

@@ -1,19 +1,54 @@
 'use strict';
 
-const QWEN_MODELS = Object.freeze({
-  qwen36: 'capri-qwen36-heretic:latest',
-  qwen38: 'capri-qwen38-heretic:latest',
-});
-const PHONE_MODEL_KEYS = ['auto', 'e4b', '26b', ...Object.keys(QWEN_MODELS)];
-const isAuxiliaryModel = (model) => /(?:^|\/)capri-qwen3[68]-heretic(?::|$)|(?:^|\/)qwen3\.[68][^:/]*heretic/i.test(model || '');
-const mobileAutoOverride = (model, fast) => isAuxiliaryModel(model) ? fast : undefined;
+const { findEntryById, pickInstalledModelName } = require('./local-catalog');
 
-function resolveRequestedModel(selection, { fast, large }) {
+const QWEN_MODELS = Object.freeze({
+  qwen4: 'capri-qwen4-35b-a3b:noproj',
+});
+const INKLING_MODELS = Object.freeze({
+  inkling: 'capri-inkling-gsq-uncensored:noproj',
+});
+const BENCH_MODELS = Object.freeze({
+  e4b: 'capri-e4b-stage9-v2:noproj',
+  '26b': 'capri-gemma26b-heretic:noproj',
+  inkling_gsq_base: 'capri-inkling-gsq-base:noproj',
+  inkling_gsq_uncensored: 'capri-inkling-gsq-uncensored:noproj',
+  inkling_heretic: 'capri-inkling-heretic:noproj',
+});
+const PHONE_MODEL_KEYS = Object.freeze(['auto', 'e4b', '26b', 'qwen4', 'inkling']);
+
+const benchModelsEnabled = () => process.env.CAPRI_BENCH_MODELS === '1';
+const isBenchModel = (model) => Object.values(BENCH_MODELS).includes(String(model || ''));
+const isValidPhoneModelKey = (key) => PHONE_MODEL_KEYS.includes(key)
+  || (benchModelsEnabled() && Object.prototype.hasOwnProperty.call(BENCH_MODELS, key));
+
+const isAuxiliaryModel = (model) => /(?:^|\/)(?:(?:capri-)?qwen4(?:[-:]|$)|capri-inkling-heretic|.*inkling.*heretic|capri-inkling-gsq-base|capri-qwen3[68]-heretic(?::|$)|qwen3\.[68][^:/]*heretic)/i.test(model || '');
+const mobileAutoOverride = (model, fast) => (isAuxiliaryModel(model) ? fast : undefined);
+
+function resolveRequestedModel(selection, { fast, large, installed = [] } = {}) {
   if (selection == null || selection === 'auto') return undefined;
+  // Legacy wire keys from older mobile APKs map seamlessly to active fast (Inkling 64K) / large (Qwen 4).
   if (selection === 'e4b') return fast;
   if (selection === '26b') return large;
-  if (typeof selection === 'string' && Object.hasOwn(QWEN_MODELS, selection)) return QWEN_MODELS[selection];
+  if (benchModelsEnabled() && Object.prototype.hasOwnProperty.call(BENCH_MODELS, selection)) {
+    return BENCH_MODELS[selection];
+  }
+  if (selection === 'qwen4' || selection === 'inkling') {
+    const entry = findEntryById(selection);
+    if (!entry || entry.retired) throw new RangeError('Выбранная модель недоступна на ПК.');
+    return pickInstalledModelName(entry, installed) || entry.modelName;
+  }
   throw new RangeError('Выбранная модель недоступна на ПК.');
 }
 
-module.exports = { QWEN_MODELS, PHONE_MODEL_KEYS, isAuxiliaryModel, mobileAutoOverride, resolveRequestedModel };
+module.exports = {
+  QWEN_MODELS,
+  INKLING_MODELS,
+  BENCH_MODELS,
+  PHONE_MODEL_KEYS,
+  isBenchModel,
+  isValidPhoneModelKey,
+  isAuxiliaryModel,
+  mobileAutoOverride,
+  resolveRequestedModel,
+};

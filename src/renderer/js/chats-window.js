@@ -7,6 +7,8 @@
 import { appendHubText } from './hub-links.js';
 import { renderArtifacts, guessKindFromName, splitMediaSegments } from './artifact-cards.js';
 import { openStylesLibrary } from './styles-library.js';
+import { brandSvg } from './brand-logos.js';
+import { speechParts } from './listen.js';
 import {
   attachSlashMenu,
   openCatalogModal,
@@ -28,7 +30,7 @@ const T = {
     title: 'Чаты', search: 'Поиск по чатам…', empty: 'Пока пусто: напиши ей внизу.', none: 'Ничего не нашлось.',
     you: 'Ты', her: 'Capri', messages: (n) => `${n} сообщ.`, today: 'Сегодня', yesterday: 'Вчера',
     newChat: 'Новый чат', live: 'Сейчас', placeholder: 'Напиши ей…', send: 'Отправить', stop: 'Стоп', mic: 'Голос',
-    copy: 'Копировать', copied: 'Скопировано', del: 'Удалить', delSure: 'Удалить навсегда?',
+    copy: 'Копировать', copied: 'Скопировано', speak: 'Озвучить', del: 'Удалить', delSure: 'Удалить навсегда?',
     resumeNote: 'Это старый чат: она его не помнит.', resume: 'Продолжить этот чат',
     newNote: 'Новый чат: она начнёт с чистого листа.', yes: 'Да', hour: 'На час', no: 'Нет', typing: 'печатает…',
     busy: 'Она ещё отвечает: подожди или нажми «Стоп».', closed: 'Не получилось открыть её чат: она занята чем-то важным. Попробуй ещё раз.',
@@ -42,7 +44,7 @@ const T = {
     title: 'Chats', search: 'Search chats…', empty: 'Nothing yet: write to her below.', none: 'Nothing found.',
     you: 'You', her: 'Capri', messages: (n) => `${n} msg`, today: 'Today', yesterday: 'Yesterday',
     newChat: 'New chat', live: 'Now', placeholder: 'Write to her…', send: 'Send', stop: 'Stop', mic: 'Voice',
-    copy: 'Copy', copied: 'Copied', del: 'Delete', delSure: 'Delete for good?',
+    copy: 'Copy', copied: 'Copied', speak: 'Speak', del: 'Delete', delSure: 'Delete for good?',
     resumeNote: 'An old chat: she doesn’t remember it.', resume: 'Continue this chat',
     newNote: 'A new chat: she starts with a clean slate.', yes: 'Yes', hour: 'For an hour', no: 'No', typing: 'typing…',
     busy: 'She’s still answering: wait, or press Stop.', closed: 'Couldn’t open her chat: she’s busy with something important. Try again.',
@@ -125,6 +127,9 @@ const modeLabels = {
 const modeLabel = () => modeLabels[chatMode];
 const attachActivity = connectAgentActivity(host, linesEl, () => usesTool() ? `tool:${toolKey()}` : current, host.onChatActivity);
 let streamed = '';    // her answer as it comes
+let streamedThinking = '';
+let localCatalog = null;
+let localMenuFamily = null; // null = top level (Auto + families), else family id ('gemma'|'qwen'|'inkling')
 let asking = null;    // her question before an action on your PC: { line, grantable }
 let sure = false;     // delete clicked once
 let slashState = {};
@@ -404,6 +409,58 @@ async function openCloudChat(id) {
   renderLog();
 }
 
+let hubSpeakRun = 0;
+let hubSpeakAudio = null;
+let hubSpeakBtn = null;
+
+function stopHubSpeech() {
+  hubSpeakRun++;
+  try { hubSpeakAudio?.pause(); } catch {}
+  hubSpeakAudio = null;
+  if (hubSpeakBtn) {
+    hubSpeakBtn.textContent = t.speak;
+    hubSpeakBtn = null;
+  }
+}
+
+async function speakHubText(text, btn) {
+  if (hubSpeakBtn === btn) {
+    stopHubSpeech();
+    return;
+  }
+  stopHubSpeech();
+  const clean = String(text || '').replace(PHOTO_MARK, '').replace(FILE_MARK, '').trim();
+  const parts = speechParts(clean);
+  if (!parts.length || typeof host.speak !== 'function') return;
+  const run = ++hubSpeakRun;
+  hubSpeakBtn = btn;
+  btn.textContent = t.stop;
+  let next = host.speak(parts[0]).catch(() => null);
+  try {
+    for (let i = 0; i < parts.length; i += 1) {
+      const mp3 = await next;
+      if (run !== hubSpeakRun) return;
+      next = i + 1 < parts.length ? host.speak(parts[i + 1]).catch(() => null) : null;
+      if (!mp3) continue;
+      await new Promise((resolve) => {
+        const url = URL.createObjectURL(new Blob([mp3], { type: 'audio/mpeg' }));
+        const audio = new Audio(url);
+        const done = () => {
+          URL.revokeObjectURL(url);
+          if (hubSpeakAudio === audio) hubSpeakAudio = null;
+          resolve();
+        };
+        audio.onended = audio.onerror = audio.onpause = done;
+        hubSpeakAudio = audio;
+        audio.play().catch(done);
+      });
+      if (run !== hubSpeakRun) return;
+    }
+  } finally {
+    if (run === hubSpeakRun) stopHubSpeech();
+  }
+}
+
 function line(role, content, at, q, isolated = false, meta = null) {
   const item = el('li', `line ${role === 'user' ? 'is-you' : 'is-her'}`);
   const who = el('div', 'line__who');
@@ -415,6 +472,10 @@ function line(role, content, at, q, isolated = false, meta = null) {
       setTimeout(() => { copy.textContent = t.copy; }, 1200);
     });
     who.append(copy);
+    if (role !== 'user' && String(content || '').replace(PHOTO_MARK, '').replace(FILE_MARK, '').trim()) {
+      const speak = button(t.speak, 'line__speak', () => speakHubText(content, speak));
+      who.append(speak);
+    }
   }
   // a picture she sent ("скинь фото"): its mark becomes the picture under her words
   const photos = [...content.matchAll(PHOTO_MARK)].map((m) => m[1]);
@@ -425,6 +486,12 @@ function line(role, content, at, q, isolated = false, meta = null) {
     : splitMediaSegments(contentWithoutPhotoMarks, metaArtifacts);
   const hasInlineMedia = !isolated && segments.some((s) => s.type === 'media');
   item.append(who);
+  const thinkText = typeof meta?.thinking === 'string' ? meta.thinking.trim() : '';
+  if (role === 'assistant' && thinkText) {
+    const label = at ? `Размышления · ${thinkText.length} зн.` : `Размышляет… · ${thinkText.length} зн.`;
+    const pill = button(label, 'line__think-pill', () => openThinkModal(thinkText, meta));
+    item.append(pill);
+  }
   if (isolated) {
     const text = el('p', 'line__text');
     text.append(marked(content, q));
@@ -537,7 +604,9 @@ function renderLog({ keepScroll = false } = {}) {
   const plainText = separate && !['research', 'search'].includes(chatMode);
   const lines = messages.map((m) => line(m.role, m.content, m.at, q, plainText, m));
   // her answer coming, under the live chat (or the new one)
-  if (!separate && busy && streamed && (current === live || (!current && !live))) lines.push(line('assistant', streamed, null, ''));
+  if (!separate && busy && (streamed || streamedThinking) && (current === live || (!current && !live))) {
+    lines.push(line('assistant', streamed || '', null, '', false, streamedThinking ? { thinking: streamedThinking } : null));
+  }
   const isEmpty = lines.length === 0;
   const logMain = linesEl.closest('.log');
   if (logMain) logMain.classList.toggle('is-empty', isEmpty);
@@ -794,6 +863,7 @@ async function sendPlainMessage(text) {
         turn.answer = {
           role: 'assistant',
           content: result.reply,
+          ...(typeof result.thinking === 'string' && result.thinking.trim() && { thinking: result.thinking.trim() }),
           ...(Array.isArray(result.artifacts) && { artifacts: result.artifacts }),
           ...(Array.isArray(result.links) && { links: result.links }),
           at: Date.now(),
@@ -815,6 +885,7 @@ async function sendPlainMessage(text) {
   current = live;
   following = true;
   streamed = '';
+  streamedThinking = '';
   host.chatsSend(text);
 }
 
@@ -1399,12 +1470,21 @@ host.onChatsDelta((piece) => {
   streamed += piece;
   if (current === live || current === null) renderLog({ keepScroll: true });
 });
+if (typeof host?.onChatsThinking === 'function') {
+  host.onChatsThinking((piece) => {
+    streamedThinking += piece;
+    if (current === live || current === null) renderLog({ keepScroll: true });
+  });
+}
 host.onChatsState((state) => {
   const was = busy;
   busy = Boolean(state?.busy);
   asking = state?.asking || null;
   if (!usesTool() && state?.refused) hint(state.refused === 'busy' ? t.busy : t.closed);
-  if (was && !busy) streamed = '';
+  if (was && !busy) {
+    streamed = '';
+    streamedThinking = '';
+  }
   renderControls();
   renderLog({ keepScroll: true });
 });
@@ -1462,6 +1542,229 @@ function applyShowNsfw(cfg) {
 }
 if (typeof host?.getConfig === 'function') host.getConfig().then(applyShowNsfw).catch(() => {});
 if (typeof host?.onConfig === 'function') host.onConfig(applyShowNsfw);
+
+const thinkBackdropEl = $('.gem-think-backdrop');
+const thinkBodyEl = $('.gem-think-modal__body');
+const thinkMetaEl = $('.gem-think-modal__meta');
+const thinkCloseEl = $('.gem-think-modal__close');
+
+function closeThinkModal() {
+  if (thinkBackdropEl) thinkBackdropEl.hidden = true;
+}
+
+function openThinkModal(text, meta = null) {
+  if (!thinkBackdropEl || !thinkBodyEl) return;
+  thinkBodyEl.textContent = text || '';
+  const parts = [];
+  if (meta?.model) parts.push(meta.model);
+  if (meta?.effort) parts.push(`Усилие: ${meta.effort}`);
+  parts.push(`${String(text || '').length} зн.`);
+  if (thinkMetaEl) thinkMetaEl.textContent = parts.join(' · ');
+  thinkBackdropEl.hidden = false;
+}
+
+thinkCloseEl?.addEventListener('click', closeThinkModal);
+thinkBackdropEl?.addEventListener('click', (e) => {
+  if (e.target === thinkBackdropEl) closeThinkModal();
+});
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && thinkBackdropEl && !thinkBackdropEl.hidden) {
+    e.stopImmediatePropagation();
+    closeThinkModal();
+  }
+}, true);
+
+const localModelBtn = $('[data-menu="local-models"]');
+const localModelPop = $('[data-popover="local-models"]');
+
+function iconNode(key, fallback = '◆') {
+  const span = el('span', 'gem-popover__icon');
+  span.setAttribute('aria-hidden', 'true');
+  const svg = brandSvg(key);
+  if (svg) span.innerHTML = svg;
+  else span.textContent = fallback;
+  return span;
+}
+
+function closeLocalPopover() {
+  if (localModelPop) localModelPop.hidden = true;
+  if (localModelBtn) localModelBtn.setAttribute('aria-expanded', 'false');
+}
+
+function renderLocalButton(cat) {
+  if (!localModelBtn || !cat) return;
+  const brandSpan = localModelBtn.querySelector('.gem-model-btn__brand');
+  const labelSpan = localModelBtn.querySelector('.gem-model-btn__label');
+  const selectedId = cat.selectedId || 'auto';
+  const active = cat.models?.find((m) => m.id === selectedId);
+  if (brandSpan) {
+    const svg = active ? brandSvg(active.icon) : '';
+    brandSpan.innerHTML = svg || '';
+  }
+  if (labelSpan) {
+    if (!active || selectedId === 'auto') {
+      labelSpan.textContent = 'Авто';
+    } else {
+      const effortId = cat.efforts?.[active.id] ?? active.defaultEffort;
+      const effSpec = active.efforts?.find((e) => e.id === effortId);
+      const suffix = active.thinkingMode !== 'none' && effSpec && !['false', 'none'].includes(effSpec.id)
+        ? ` · ${effSpec.shortLabel || effSpec.label}`
+        : '';
+      labelSpan.textContent = `${active.title.replace(' (MoE) A4B', '').replace(' (26.1B)', '')}${suffix}`;
+    }
+  }
+}
+
+function buildEffortBox(modelItem, currentEffort) {
+  if (!modelItem || modelItem.thinkingMode === 'none' || !Array.isArray(modelItem.efforts) || !modelItem.efforts.length) return null;
+  const box = el('div', 'gem-effort-box');
+  const curIdx = Math.max(0, modelItem.efforts.findIndex((e) => e.id === currentEffort));
+  const activeSpec = modelItem.efforts[curIdx] || modelItem.efforts[0];
+  const head = el('div', 'gem-effort-box__head');
+  head.append(el('span', '', 'Размышления'), el('span', 'gem-effort-box__sub', activeSpec.label));
+  const track = el('div', 'gem-effort-track');
+  modelItem.efforts.forEach((eff, idx) => {
+    const dot = el('button', `gem-effort-dot${idx < curIdx ? ' is-filled' : ''}${idx === curIdx ? ' is-active' : ''}`);
+    dot.type = 'button';
+    dot.title = eff.label;
+    dot.setAttribute('aria-label', eff.label);
+    dot.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (typeof host?.chatsSetLocalEffort !== 'function') return;
+      const next = await host.chatsSetLocalEffort(modelItem.id, eff.id).catch(() => null);
+      if (next?.ok) applyLocalCatalog(next);
+    });
+    track.append(dot);
+  });
+  const labels = el('div', 'gem-effort-labels');
+  labels.append(
+    el('span', '', modelItem.efforts[0].shortLabel || modelItem.efforts[0].label),
+    el('span', '', modelItem.efforts.at(-1).shortLabel || modelItem.efforts.at(-1).label),
+  );
+  box.append(head, track, labels);
+  return box;
+}
+
+function renderLocalPopover() {
+  if (!localModelPop || !localCatalog) return;
+  const nodes = [];
+  const selectedId = localCatalog.selectedId || 'auto';
+  const activeModel = localCatalog.models?.find((m) => m.id === selectedId);
+  const families = Array.isArray(localCatalog.families) ? localCatalog.families : [];
+
+  if (localMenuFamily) {
+    const fam = families.find((f) => f.id === localMenuFamily);
+    if (!fam) {
+      localMenuFamily = null;
+    } else {
+      const backBtn = button(`← ${fam.label}`, 'gem-popover__back', (e) => {
+        e.stopPropagation();
+        localMenuFamily = null;
+        renderLocalPopover();
+      });
+      nodes.push(backBtn, el('div', 'gem-popover__divider'));
+      for (const m of fam.models) {
+        const isSelected = m.id === selectedId && m.selectable;
+        const row = el('button', `gem-popover__item${isSelected ? ' is-selected' : ''}${m.selectable ? '' : ' is-disabled'}`);
+        row.type = 'button';
+        row.setAttribute('role', 'menuitemradio');
+        row.setAttribute('aria-checked', String(isSelected));
+        if (!m.selectable) row.disabled = true;
+        const body = el('span', 'gem-popover__body');
+        body.append(el('strong', '', m.title), el('small', '', m.subtitle));
+        const check = el('span', 'gem-popover__check', '✓');
+        check.setAttribute('aria-hidden', 'true');
+        row.append(iconNode(m.icon), body, check);
+        if (m.selectable) {
+          row.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            if (typeof host?.chatsSetLocalModel === 'function') {
+              const next = await host.chatsSetLocalModel(m.id).catch(() => null);
+              if (next?.ok) applyLocalCatalog(next);
+            }
+          });
+        }
+        nodes.push(row);
+      }
+      if (activeModel && activeModel.family === fam.id && activeModel.selectable) {
+        const curEffort = localCatalog.efforts?.[activeModel.id] ?? activeModel.defaultEffort;
+        const effortBox = buildEffortBox(activeModel, curEffort);
+        if (effortBox) nodes.push(el('div', 'gem-popover__divider'), effortBox);
+      }
+      localModelPop.replaceChildren(...nodes);
+      return;
+    }
+  }
+
+  nodes.push(el('div', 'gem-popover__title', 'Локальные модели'));
+  const isAuto = selectedId === 'auto';
+  const autoRow = el('button', `gem-popover__item${isAuto ? ' is-selected' : ''}`);
+  autoRow.type = 'button';
+  autoRow.setAttribute('role', 'menuitemradio');
+  autoRow.setAttribute('aria-checked', String(isAuto));
+  const autoBody = el('span', 'gem-popover__body');
+  autoBody.append(
+    el('strong', '', localCatalog.auto?.title || 'Авто · мозг Альтаир'),
+    el('small', '', localCatalog.auto?.subtitle || 'База: Inkling 64K Turbo + воркер Qwen 4'),
+  );
+  const autoCheck = el('span', 'gem-popover__check', '✓');
+  autoCheck.setAttribute('aria-hidden', 'true');
+  autoRow.append(iconNode('ollama'), autoBody, autoCheck);
+  autoRow.addEventListener('click', async () => {
+    if (typeof host?.chatsSetLocalModel === 'function') {
+      const next = await host.chatsSetLocalModel('auto').catch(() => null);
+      if (next?.ok) applyLocalCatalog(next);
+    }
+    closeLocalPopover();
+  });
+  nodes.push(autoRow, el('div', 'gem-popover__divider'), el('div', 'gem-popover__title', 'Семейства моделей'));
+
+  for (const fam of families) {
+    const isFamSelected = activeModel?.family === fam.id;
+    const famSub = isFamSelected
+      ? `Выбрано: ${activeModel.title}`
+      : (fam.selectableCount > 0 ? fam.subtitle : 'Нет доступных моделей на ПК');
+    const row = el('button', `gem-popover__item${isFamSelected ? ' is-selected' : ''}`);
+    row.type = 'button';
+    const body = el('span', 'gem-popover__body');
+    body.append(el('strong', '', fam.label), el('small', '', famSub));
+    const chev = el('span', 'gem-popover__chev', '›');
+    chev.setAttribute('aria-hidden', 'true');
+    row.append(iconNode(fam.icon), body, chev);
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
+      localMenuFamily = fam.id;
+      renderLocalPopover();
+    });
+    nodes.push(row);
+  }
+
+  if (activeModel && activeModel.selectable) {
+    const curEffort = localCatalog.efforts?.[activeModel.id] ?? activeModel.defaultEffort;
+    const effortBox = buildEffortBox(activeModel, curEffort);
+    if (effortBox) nodes.push(el('div', 'gem-popover__divider'), effortBox);
+  }
+  localModelPop.replaceChildren(...nodes);
+}
+
+function applyLocalCatalog(cat) {
+  if (!cat || !Array.isArray(cat.families)) return;
+  localCatalog = cat;
+  renderLocalButton(cat);
+  renderLocalPopover();
+}
+
+if (localModelBtn) {
+  localModelBtn.addEventListener('click', () => {
+    localMenuFamily = null;
+    if (localCatalog) renderLocalPopover();
+    else if (typeof host?.chatsLocalCatalog === 'function') {
+      host.chatsLocalCatalog().then(applyLocalCatalog).catch(() => {});
+    }
+  });
+}
+if (typeof host?.chatsLocalCatalog === 'function') host.chatsLocalCatalog().then(applyLocalCatalog).catch(() => {});
+if (typeof host?.onLocalCatalogChanged === 'function') host.onLocalCatalogChanged(applyLocalCatalog);
 
 renderControls();
 load();

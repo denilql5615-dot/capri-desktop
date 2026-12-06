@@ -156,6 +156,7 @@ export class Listen {
     this.audio = null; // what she's saying now
     this.said = 0;     // which of her answers is being said (a newer one cuts it off)
     this.quietUntil = 0; // her own voice, and a moment after it: not you
+    this.inCall = false; // active PC voice call (auto-reopens mic after her spoken reply)
     this.voice = { stt: true, tts: true, wake: false };
     this.wake = null;  // { stream, ctx, node } while she listens for her name
     this.hearing = false; // a segment of it is with Whisper
@@ -225,7 +226,7 @@ export class Listen {
       const wake = parseWake(res.text);
       if (wake && parseControl(wake.rest) === 'stop') {
         this.host.wakeTrace?.('stop');
-        this.hush();
+        this.endCall();
         this.chat.stopTurn();
         return;
       }
@@ -240,7 +241,10 @@ export class Listen {
         this.host.wakeTrace?.(wake ? 'chat-busy' : 'no-name');
         return;
       }
-      if (!wake.rest) return this.toggle(); // her name alone: she listens
+      if (!wake.rest) {
+        this.inCall = true;
+        return this.toggle(); // her name alone: she listens and starts voice call
+      }
       const wantedModel = parseModelCommand(wake.rest);
       if (wantedModel) {
         const changed = await this.host.switchModel(wantedModel);
@@ -249,12 +253,14 @@ export class Listen {
           ? `Переключила модель на ${changed.model}.`
           : changed.error || `Не нашла установленную модель «${wantedModel}».`;
         if (this.chat.open) this.chat.interject(line, [], null);
-        this.say(line);
+        this.inCall = true;
+        await this.say(line, { force: true });
         return;
       }
       if (!this.chat.open) await this.chat.start();
       if (this.chat.open && !this.chat.turn) {
         this.host.wakeTrace?.('accepted');
+        this.inCall = true;
         this.chat.send(wake.rest, { voice: true });
       }
     } finally {
@@ -315,24 +321,34 @@ export class Listen {
     if (!this.active) return;
     const wav = await this.close();
     this.hint(null);
-    if (!wav || !this.chat.open) return;
+    if (!wav || !this.chat.open) {
+      this.endCall();
+      return;
+    }
     this.hint('Расшифровываю…');
     const res = await this.host.transcribe(wav);
     this.hint(null);
-    if (!res.ok) return this.hint(res.error);
-    if (!res.text) return this.hint('Не расслышала. Ещё раз: Ctrl+Alt+V.');
+    if (!res.ok) {
+      this.endCall();
+      return this.hint(res.error);
+    }
+    if (!res.text) {
+      this.endCall();
+      return this.hint('Не расслышала. Ещё раз: Ctrl+Alt+V.');
+    }
     if (this.chat.pending) {
       const answer = parseAnswer(res.text);
       return answer ? this.chat.answerPending(answer) : this.hint('Скажи «да», «на час» или «нет».');
     }
+    this.inCall = true;
     this.chat.send(res.text, { voice: true });
   }
 
-  // her answer, out loud (only the latest: a new one, or you talking, cuts it off)
+  // her answer, out loud (only when explicitly triggered: voice call, voice turn, or speak button)
   // Sentence by sentence (her own voice, 2026-12-02): the first one sounds while the next is being made,
   // so a long answer starts in seconds instead of after the whole of it.
-  async say(text) {
-    if (!this.voice.tts) return;
+  async say(text, { force = false } = {}) {
+    if (!force) return;
     const turn = ++this.said;
     const parts = speechParts(text);
     let next = parts.length ? this.host.speak(parts[0]) : null;
@@ -368,6 +384,11 @@ export class Listen {
     this.audio?.pause();
     if (this.audio) this.quietUntil = performance.now() + 500;
     this.audio = null;
+  }
+
+  endCall() {
+    this.inCall = false;
+    this.hush();
   }
 
   // what the mic is doing, in her chat's input

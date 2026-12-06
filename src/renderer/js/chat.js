@@ -433,11 +433,15 @@ export class Chat {
     this.host.focusOverlay(false);
     this.capri.nextMove = performance.now() + 30000;
     this.capri.nextGaze = performance.now() + 60000;
-    if (abort) this.panel?.hide?.({ force: true });
+    if (abort) {
+      this.onClose?.();
+      this.panel?.hide?.({ force: true });
+    }
   }
 
   // Ctrl+Alt+X: the answer under way stops (Claude or Codex at work: killed, with what it started)
   stopTurn() {
+    this.onStop?.();
     if (this.turn) this.host.chatStop(this.turn);
     this.pending?.('no');
     if (this.turn && this.routing === this.turn) {
@@ -660,7 +664,7 @@ export class Chat {
     this.by = this.agent ? 'claude' : worker === 'gemini' ? 'agy' : worker || 'capri'; // who's thinking (skin.js)
     if (!worker && !this.agent && this.shortModel && this.panel.tag) this.panel.tag.textContent = this.shortModel;
     const asked = agent ? null : this.asked(text);
-    if (asked?.kind === 'look') return this.sendLook(text, id, { noLog });
+    if (asked?.kind === 'look') return this.sendLook(text, id, { noLog, voice });
     const early = asked && asked.kind !== 'close' ? this.doNow(asked) : null;
     this.bond?.heard(text); // "sorry": she lets it go
     // what she greeted you with (angry, sulking…), in the conversation before your message, so her
@@ -718,8 +722,13 @@ export class Chat {
     this.warm = true;
     // a picture or clip she sent (main.js photoTask / videoTask): kept in the chat as its mark, shown under her line
     const photos = ['photo', 'video'].includes(worker) ? photoNames(res.text) : [];
+    const cleanThinking = typeof res.thinking === 'string' ? res.thinking.trim() : '';
     if (!noLog) {
-      this.remember({ role: 'assistant', content: [answer, ...photos.map((p) => `[[photo:${p}]]`)].join('\n') });
+      this.remember({
+        role: 'assistant',
+        content: [answer, ...photos.map((p) => `[[photo:${p}]]`)].join('\n'),
+        ...(cleanThinking && { thinking: cleanThinking }),
+      });
     }
     this.panel.stream(answer, { done: true });
     if (res.nomadSource) {
@@ -727,9 +736,11 @@ export class Chat {
         try { await this.host.chatsOpenLink(res.nomadSource); }
         catch { this.addLine(answer, 'Не удалось открыть источник NOMAD.'); }
       });
+    } else if (!this.pending && answer && typeof this.onSpeakRequest === 'function') {
+      this.panel.setActions([{ id: 'speak', label: 'Озвучить' }], () => this.onSpeakRequest(answer));
     }
     if (photos.length) this.panel.showPhoto(`capri://gallery/${photos[0]}`);
-    this.onAnswer?.(answer);
+    this.onAnswer?.(answer, { voice: Boolean(voice) });
     this.panel.setFace(mood(answer));
     this.panel.setChatBusy(false);
     if (!agent) {
@@ -748,15 +759,18 @@ export class Chat {
 
   // "Look at my screen" in her chat: she looks (asking you first, the first time) and answers here,
   // the conversation so far in mind.
-  async sendLook(text, id, { noLog = false } = {}) {
+  async sendLook(text, id, { noLog = false, voice = false } = {}) {
     const tl = this.brain.t.look;
-    const say = (line, face = 'aside') => {
+    const say = (line, face = 'aside', speakable = true) => {
       if (this.turn !== id) return;
       this.turn = 0;
       this.verdictPending = false;
       if (!noLog) this.remember({ role: 'assistant', content: line });
       this.panel.stream(line, { done: true });
-      this.onAnswer?.(line); // out loud, like her other answers
+      if (speakable && !this.pending && line && typeof this.onSpeakRequest === 'function') {
+        this.panel.setActions([{ id: 'speak', label: 'Озвучить' }], () => this.onSpeakRequest(line));
+      }
+      this.onAnswer?.(line, { voice: Boolean(voice) }); // out loud only when triggered by voice/call
       this.panel.setFace(face);
       this.panel.setChatBusy(false);
       this.syncVerdict();
@@ -764,7 +778,7 @@ export class Chat {
     if (!this.look.asked) {
       const where = await this.host.lookWhere().catch(() => ({}));
       this.history.pop(); // your message comes back once you've said yes
-      say(`${tl.ask} ${fmt(where.local ? tl.local : tl.online, { model: where.model || '…', service: where.provider || '' })}`, 'look');
+      say(`${tl.ask} ${fmt(where.local ? tl.local : tl.online, { model: where.model || '…', service: where.provider || '' })}`, 'look', false);
       this.panel.setActions([{ id: 'yes', label: tl.yes, primary: true }, { id: 'no', label: tl.no }], async (choice) => {
         this.panel.setActions([]);
         if (choice !== 'yes') {
@@ -795,9 +809,10 @@ export class Chat {
     return say(answer, mood(answer));
   }
 
-  // an answer of hers, kept with your message before it
+  // an answer of hers, kept with your message before it (thinking stays UI-only, never resent in prompt history)
   remember(message) {
-    this.history.push(message);
+    const cleanMsg = message?.role ? { role: message.role, content: message.content } : message;
+    this.history.push(cleanMsg);
     this.host.chatLog?.(message);
     this.history = this.history.slice(-KEEP);
     this.host.chatRemember(this.history);

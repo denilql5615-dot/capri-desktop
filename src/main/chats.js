@@ -41,7 +41,17 @@ function add(store, message, now = Date.now()) {
     store.chats.push(last);
     if (!via) delete store.fresh;
   }
-  last.messages.push({ role: message.role, content, at: now });
+  const thinking = typeof message?.thinking === 'string' ? message.thinking.trim().slice(0, 24000) : '';
+  const model = typeof message?.model === 'string' && message.model.trim() ? message.model.trim().slice(0, 120) : '';
+  const effort = typeof message?.effort === 'string' && message.effort.trim() ? message.effort.trim().slice(0, 32) : '';
+  last.messages.push({
+    role: message.role,
+    content,
+    at: now,
+    ...(thinking && { thinking }),
+    ...(model && { model }),
+    ...(effort && { effort }),
+  });
   last.updated = now;
   if (store.chats.at(-1) !== last) store.chats.push(...store.chats.splice(store.chats.indexOf(last), 1)); // newest last
   store.chats = store.chats.slice(-MAX_CHATS);

@@ -168,7 +168,7 @@ test('mobile chat carries model and isolated context, and retries one PC turn', 
     assert.strictEqual(firstReply.reply, 'готово');
     assert.strictEqual(firstReply.brain, '26b');
     assert.strictEqual(firstReply.pose, '');
-    assert.strictEqual(firstReply.context.maxTokens, 32768);
+    assert.strictEqual(firstReply.context.maxTokens, 16384);
     assert.strictEqual(firstReply.context.source, 'estimated');
     assert.strictEqual(calls.length, 1);
     assert.strictEqual(calls[0].messages.at(-2).content, 'контекст');
@@ -229,7 +229,7 @@ test('mobile chat recovers private and temporary replies after an HTTP disconnec
       assert.strictEqual(recovered.reply, 'синтетический ответ');
       assert.strictEqual(recovered.brain, 'e4b');
       assert.strictEqual(recovered.pose, '');
-      assert.strictEqual(recovered.context.maxTokens, 32768);
+      assert.strictEqual(recovered.context.maxTokens, 65536);
       assert.deepStrictEqual(await (await api(statusPath)).json(), { state: 'complete' });
       token = 'new-token';
       assert.strictEqual((await api(statusPath)).status, 404);
@@ -323,8 +323,10 @@ test('bridge: token, chat with the phone note, voice, events, control', async ()
     assert.strictEqual(ping.modelSelection, true);
     assert.strictEqual(ping.chatRecovery, true);
     assert.strictEqual(ping.privateVaultSave, false);
-    assert.strictEqual(ping.contextLimits.e4b, 32768);
-    assert.strictEqual(ping.contextLimits['26b'], 32768);
+    assert.strictEqual(ping.contextLimits.inkling, 65536);
+    assert.strictEqual(ping.contextLimits.qwen4, 16384);
+    assert.strictEqual(ping.contextLimits.e4b, 65536);
+    assert.strictEqual(ping.contextLimits['26b'], 16384);
     assert.strictEqual(ping.contextLimits.qwen36, 32768);
     assert.strictEqual(ping.contextLimits['gpt-6.2-sol'], 500000);
     assert.strictEqual(ping.contextLimits['gpt-6.2-astra'], 272000);
@@ -1206,6 +1208,97 @@ test('an old private chat with a bad id still gets its answer, private and unsav
     assert.strictEqual(r.vaultSaved, false);
     assert.match(r.vaultError, /старый идентификатор/);
     assert.deepStrictEqual(seen, ['private']);
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('bridge: POST /chat keeps full long history beyond 24 messages and trims only at model token budget', async () => {
+  const seen = [];
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    chat: async (messages) => {
+      seen.push(messages.filter((m) => m.role !== 'system'));
+      return { text: 'ок', brain: 'qwen4:35b-a3b' };
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const shortLongHistory = Array.from({ length: 36 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `msg-${i} короткий текст`,
+    }));
+    const r1 = await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'k' },
+      body: JSON.stringify({ text: 'финал', model: 'qwen4', history: shortLongHistory }),
+    });
+    assert.strictEqual(r1.status, 200);
+    assert.strictEqual(seen[0].length, 37);
+    assert.strictEqual(seen[0][0].content, 'msg-0 короткий текст');
+
+    // Very large history (~30K tokens) trims oldest messages cleanly to fit Qwen4 16K budget without throwing 400
+    const hugeChunk = 'слово '.repeat(350);
+    const overflowingHistory = Array.from({ length: 40 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `turn-${i} ${hugeChunk}`,
+    }));
+    const r2 = await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'k' },
+      body: JSON.stringify({ text: 'финал2', model: 'qwen4', history: overflowingHistory }),
+    });
+    assert.strictEqual(r2.status, 200);
+    assert.ok(seen[1].length < overflowingHistory.length + 1);
+    assert.strictEqual(seen[1].at(-1).content, 'финал2');
+    assert.ok(seen[1][0].content.startsWith('turn-'));
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('bridge: POST /chat trims earlier history tighter when heavy tools reserve schema budget on 16K Qwen4', async () => {
+  const seen = [];
+  const fakeTools = Array.from({ length: 18 }, (_, i) => ({
+    type: 'function',
+    function: {
+      name: `tool_${i}`,
+      description: 'Описание инструмента '.repeat(12),
+      parameters: { type: 'object', properties: { query: { type: 'string', description: 'Параметр '.repeat(10) } } },
+    },
+  }));
+  const bridge = new PhoneBridge({
+    token: () => 'k',
+    persona: () => 'Персона.',
+    toolHarness: {
+      getOllamaSchemas: (ctx) => (ctx?.compactTools ? fakeTools.slice(0, 3) : fakeTools),
+      runLoop: async ({ messages }) => {
+        seen.push(messages.filter((m) => m.role !== 'system'));
+        return { text: 'ок', brain: 'qwen4:35b-a3b', toolCalls: [], usage: null };
+      },
+    },
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  try {
+    const history = Array.from({ length: 24 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `h-${i} ${'длинный русский текст '.repeat(28)}`,
+    }));
+    const rPlain = await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'k' },
+      body: JSON.stringify({ text: 'привет', model: 'qwen4', history }),
+    });
+    assert.strictEqual(rPlain.status, 200);
+    const rHeavy = await fetch(`http://127.0.0.1:${port}/chat`, {
+      method: 'POST',
+      headers: { 'x-capri-token': 'k' },
+      body: JSON.stringify({ text: 'открой браузер и проверь сайт https://example.com', model: 'qwen4', history }),
+    });
+    assert.strictEqual(rHeavy.status, 200);
+    assert.ok(seen[0].length > seen[1].length, `expected heavy-tools turn (${seen[1].length}) to reserve schema+web budget vs plain (${seen[0].length})`);
+    assert.strictEqual(seen[1].at(-1).content, 'открой браузер и проверь сайт https://example.com');
   } finally {
     bridge.stop();
   }

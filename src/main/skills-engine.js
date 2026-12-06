@@ -1113,6 +1113,7 @@ function compactIndexDesc(desc) {
     const indexLines = [];
     const activeSkillIds = new Set();
 
+    const userStems = !isCloud && userText ? matchStems(userText) : null;
     for (const item of decorated) {
       if (!item.enabled) continue;
       if (item.pausedInMode) {
@@ -1124,12 +1125,19 @@ function compactIndexDesc(desc) {
         alwaysOnBlocks.push(raw.alwaysOnPrompt);
         activeSkillIds.add(item.id);
       } else {
+        const localKeep = isCloud
+          || raw?.isCustom
+          || QUICK_TOGGLES.includes(item.id)
+          || ['russian-editor', 'humanizer', 'save', 'morning', 'wiki-query', 'obsidian-cli'].includes(item.id)
+          || (userStems && userStems.size > 0 && autoPickScore(raw, userStems) > 0);
+        if (!localKeep) continue;
         const shortDesc = String(item.description || '').replace(/\s+/g, ' ').trim();
         const first = shortDesc.split(/(?<=[.!?])\s+/)[0] || shortDesc;
         const clipped = first.length <= 68 ? first : `${first.slice(0, 65).trimEnd()}…`;
         indexLines.push(`/${item.id}: ${clipped}`);
       }
     }
+    if (!isCloud && indexLines.length > 10) indexLines.length = 10;
 
     const explicitCap = isCloud ? MAX_CLOUD_SKILL_CHARS : MAX_LOCAL_SKILL_CHARS;
     const seenExplicit = new Set();

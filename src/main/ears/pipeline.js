@@ -125,6 +125,57 @@ const rms = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a
 const norm = (v) => { let s = 0; for (const x of v) s += x * x; s = Math.sqrt(s) || 1; return Float32Array.from(v, (x) => x / s); };
 const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 
+/**
+ * Lightweight acoustic voice timbre estimator (F0 pitch + register + delivery) on 16 kHz mono Float32Array.
+ * Gives models real pitch/register facts alongside CAM++ speaker clustering (which only tracks identity).
+ */
+function analyzeVoiceTimbre(samples, { duration = 0, speechSec = 0 } = {}) {
+  if (!samples || samples.length < SR * 0.4) return null;
+  const step = Math.floor(SR * 0.02); // 20 ms hop
+  const win = Math.floor(SR * 0.04);  // 40 ms window
+  const minLag = Math.floor(SR / 350); // 350 Hz upper bound
+  const maxLag = Math.floor(SR / 70);  // 70 Hz lower bound
+  // Cap work to first 45 s of speaker audio so long podcasts stay instant (<15 ms)
+  const limit = Math.min(samples.length, SR * 45);
+  const f0s = [];
+  for (let i = 0; i <= limit - win; i += step) {
+    let mean = 0;
+    for (let j = 0; j < win; j++) mean += samples[i + j];
+    mean /= win;
+    let sum2 = 0;
+    for (let j = 0; j < win; j++) { const v = samples[i + j] - mean; sum2 += v * v; }
+    if (Math.sqrt(sum2 / win) < 0.02) continue;
+    let bestK = -1; let bestR = 0;
+    for (let lag = minLag; lag < maxLag; lag++) {
+      let c = 0;
+      for (let j = 0; j < win - lag; j++) c += (samples[i + j] - mean) * (samples[i + j + lag] - mean);
+      const r = c / sum2;
+      if (r > bestR) { bestR = r; bestK = lag; }
+    }
+    if (bestR > 0.45 && bestK > 0) f0s.push(SR / bestK);
+  }
+  if (f0s.length < 5) return null;
+  f0s.sort((a, b) => a - b);
+  const med = f0s[Math.floor(f0s.length / 2)];
+  const p10 = f0s[Math.floor(f0s.length * 0.1)];
+  const p90 = f0s[Math.floor(f0s.length * 0.9)];
+  const mean = f0s.reduce((a, b) => a + b, 0) / f0s.length;
+  const std = Math.sqrt(f0s.reduce((a, b) => a + (b - mean) ** 2, 0) / f0s.length);
+  const register = med < 145 ? 'низкий (мужской)' : med <= 175 ? 'средний (мужской/низкий женский)' : 'высокий (женский)';
+  const ratio = duration > 0 && speechSec > 0 ? speechSec / duration : 0;
+  const delivery = ratio >= 0.88 && duration >= 10 && std < 45
+    ? 'ровная плотная подача (возможно диктор/TTS)'
+    : std > 55 ? 'выразительная интонация' : 'ровная подача';
+  return {
+    f0MedianHz: +med.toFixed(1),
+    f0RangeHz: [+p10.toFixed(1), +p90.toFixed(1)],
+    f0StdHz: +std.toFixed(1),
+    register,
+    delivery,
+    voicedFrames: f0s.length,
+  };
+}
+
 /** Who is who: enrolled voices by name, the rest numbered in order of appearance ("Голос 1", …). */
 function createSpeakerBook(enrolled = {}) {
   const named = Object.entries(enrolled).map(([name, v]) => ({ name, v: norm(v) }));
@@ -249,14 +300,17 @@ const clock = (t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).
 const secs = (t) => (t >= 60 ? `${Math.floor(t / 60)} мин ${String(Math.round(t % 60)).padStart(2, '0')} с` : `${Math.round(t)} с`);
 
 /** Segments + events -> summary numbers and the tagged text every model reads. Counting is done here, not by a model. */
-function describe({ duration, segments, events, music = null }) {
+function describe({ duration, segments, events, music = null, speakerTimbre = null }) {
   const bySpeaker = new Map();
   for (const s of segments) {
     if (!s.speaker) continue;
     const x = bySpeaker.get(s.speaker) || { id: s.speaker, named: Boolean(s.speaker_name), seconds: 0, lines: 0 };
     x.seconds += s.end - s.start; x.lines += 1; bySpeaker.set(s.speaker, x);
   }
-  const speakers = [...bySpeaker.values()].sort((a, b) => b.seconds - a.seconds).map((x) => ({ ...x, seconds: +x.seconds.toFixed(1) }));
+  const speakers = [...bySpeaker.values()].sort((a, b) => b.seconds - a.seconds).map((x) => {
+    const timbre = speakerTimbre?.[x.id] || null;
+    return { ...x, seconds: +x.seconds.toFixed(1), ...(timbre && { timbre }) };
+  });
   const counts = {};
   for (const e of events) counts[e.label] = (counts[e.label] || 0) + 1;
   const emotions = segments.filter((s) => s.emotion).map((s) => ({ at: s.start, speaker: s.speaker, emotion: s.emotion, score: s.emotion_score }));
@@ -264,7 +318,15 @@ function describe({ duration, segments, events, music = null }) {
   const summary = { duration: +duration.toFixed(1), speech: +speech.toFixed(1), speakers, events: counts, emotions, music };
 
   const head = [`Сводка: ${secs(duration)}, речь ${secs(speech)}.`];
-  if (speakers.length) head.push(`Голоса (${speakers.length}): ${speakers.map((s) => `${s.id} ${secs(s.seconds)}, реплик ${s.lines}`).join('; ')}.`);
+  if (speakers.length) {
+    const fmtSpk = (s) => {
+      const base = `${s.id} ${secs(s.seconds)}, реплик ${s.lines}`;
+      if (!s.timbre) return base;
+      const t = s.timbre;
+      return `${base} [${t.register}, F0 ~${Math.round(t.f0MedianHz)} Гц (${Math.round(t.f0RangeHz[0])}–${Math.round(t.f0RangeHz[1])}), ${t.delivery}]`;
+    };
+    head.push(`Голоса (${speakers.length}): ${speakers.map(fmtSpk).join('; ')}.`);
+  }
   if (Object.keys(counts).length) head.push(`Звуки: ${Object.entries(counts).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(', ')}.`);
   if (music) {
     const where = music.spans.slice(0, 4).map((x) => `${clock(x.start)}–${clock(x.end)}`).join(', ') + (music.spans.length > 4 ? ', …' : '');
@@ -288,4 +350,4 @@ function tagsOf(s) {
   return t.length ? ` (${t.join('; ')})` : '';
 }
 
-module.exports = { SR, QUIET_RMS, readWav, resample, rms, createSpeakerBook, joinPieces, keepEvents, describeMusic, mergeEvents, readEmotion, describe, clock, EVENT_RU, EMOTION_RU };
+module.exports = { SR, QUIET_RMS, readWav, resample, rms, analyzeVoiceTimbre, createSpeakerBook, joinPieces, keepEvents, describeMusic, mergeEvents, readEmotion, describe, clock, EVENT_RU, EMOTION_RU };
