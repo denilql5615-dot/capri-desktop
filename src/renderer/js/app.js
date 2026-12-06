@@ -232,8 +232,17 @@ async function boot() {
   const chat = new Chat({ capri, panel, voice, host, brain });
   const listen = new Listen({ host, chat, panel }); // talking to her out loud
   listen.configure(config);
-  chat.onAnswer = (answer) => listen.say(answer);
-  chat.onAsk = (line) => listen.say(line);
+  chat.onAnswer = async (answer, meta = {}) => {
+    if (!meta.voice && !listen.inCall) return;
+    await listen.say(answer, { force: true });
+    if (listen.inCall && chat.open && !chat.turn && !chat.pending && !listen.active) {
+      await listen.toggle();
+    }
+  };
+  chat.onAsk = (line) => { if (listen.inCall) listen.say(line, { force: true }); };
+  chat.onSpeakRequest = (answer) => listen.say(answer, { force: true });
+  chat.onClose = () => listen.endCall();
+  chat.onStop = () => listen.endCall();
   // her skins: her pink in Claude's orange or Codex's violet while that one is thinking (skin.js); the
   // one answering her chat first, else the one at work under her hooks
   const skin = new Skin({
@@ -765,7 +774,7 @@ async function boot() {
         listen.toggle();
         break;
       case 'stop': // Ctrl+Alt+X: her answer under way stops, and she stops talking
-        listen.hush();
+        listen.endCall();
         chat.stopTurn();
         break;
       case 'remoteSend': // typed in her Chats window: said in her chat here, she answers here too

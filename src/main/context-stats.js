@@ -1,14 +1,17 @@
 'use strict';
 
 const { FAST, MAIN, VISION } = require('./brains');
-const { QWEN_MODELS, isAuxiliaryModel } = require('./phone-model');
+const { isAuxiliaryModel } = require('./phone-model');
+const { findEntryById, findEntryByModelName } = require('./local-catalog');
 const ollama = require('./ollama');
 
 // Local Ollama context defaults (Вариант Б). Single source of truth for main.js and phone telemetry,
 // easy to adjust after live RAM/VRAM measurements.
 const LOCAL_CONTEXT_DEFAULTS = Object.freeze({
-  fast: 32768,
-  main: 32768,
+  fast: ollama.INKLING_DEFAULT_CTX || 65536,
+  main: ollama.QWEN4_DEFAULT_CTX || 16384,
+  qwen4: ollama.QWEN4_DEFAULT_CTX || 16384,
+  inkling: ollama.INKLING_DEFAULT_CTX || 65536,
   qwen36: ollama.QWEN36_DEFAULT_CTX || 32768,
   aux: ollama.AUX_DEFAULT_CTX || 16384,
   vision: 2048,
@@ -23,15 +26,27 @@ const LOCAL_CONTEXT_DEFAULTS = Object.freeze({
 const CONTEXT_LIMITS = Object.freeze({
   // Local aliases & full Ollama model names
   auto: LOCAL_CONTEXT_DEFAULTS.fast,
-  e4b: LOCAL_CONTEXT_DEFAULTS.fast,
-  '26b': LOCAL_CONTEXT_DEFAULTS.main,
+  e4b: 32768,
+  '26b': 32768,
+  qwen4: LOCAL_CONTEXT_DEFAULTS.qwen4,
+  inkling: LOCAL_CONTEXT_DEFAULTS.inkling,
   qwen36: LOCAL_CONTEXT_DEFAULTS.qwen36,
   qwen38: LOCAL_CONTEXT_DEFAULTS.aux,
   [FAST]: LOCAL_CONTEXT_DEFAULTS.fast,
+  'capri-e4b-stage9-v2:latest': 32768,
+  'capri-e4b-stage9-v2:noproj': 32768,
   [MAIN]: LOCAL_CONTEXT_DEFAULTS.main,
+  'capri-gemma26b-heretic:noproj': 32768,
+  'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0': 32768,
   [VISION]: LOCAL_CONTEXT_DEFAULTS.vision,
-  [QWEN_MODELS.qwen36]: LOCAL_CONTEXT_DEFAULTS.qwen36,
-  [QWEN_MODELS.qwen38]: LOCAL_CONTEXT_DEFAULTS.aux,
+  'capri-qwen4-35b-a3b:noproj': LOCAL_CONTEXT_DEFAULTS.qwen4,
+  'qwen4:35b-a3b': LOCAL_CONTEXT_DEFAULTS.qwen4,
+  'capri-inkling-gsq-uncensored:noproj': LOCAL_CONTEXT_DEFAULTS.inkling,
+  'capri-inkling-gsq-uncensored:turbo': LOCAL_CONTEXT_DEFAULTS.inkling,
+  'capri-inkling-heretic:noproj': 10240,
+  'capri-inkling-heretic:eff02': 10240,
+  'capri-qwen36-heretic:latest': LOCAL_CONTEXT_DEFAULTS.qwen36,
+  'capri-qwen38-heretic:latest': LOCAL_CONTEXT_DEFAULTS.aux,
 
   // Codex (~/.codex/models_cache.json)
   codex: 500000,
@@ -88,8 +103,10 @@ const LOCAL_ALIAS_TO_MODEL = Object.freeze({
   auto: FAST,
   e4b: FAST,
   '26b': MAIN,
-  qwen36: QWEN_MODELS.qwen36,
-  qwen38: QWEN_MODELS.qwen38,
+  qwen4: 'capri-qwen4-35b-a3b:noproj',
+  inkling: 'capri-inkling-gsq-uncensored:noproj',
+  qwen36: 'capri-qwen36-heretic:latest',
+  qwen38: 'capri-qwen38-heretic:latest',
 });
 
 const CYRILLIC_RE = /[а-яёА-ЯЁ]/g;
@@ -150,24 +167,48 @@ function getContextLimits({ ctxFor = ollama.ctxFor } = {}) {
   if (typeof ctxFor === 'function') {
     const fastLive = toPosInt(ctxFor(FAST));
     const mainLive = toPosInt(ctxFor(MAIN));
-    const qwen36Live = toPosInt(ctxFor(QWEN_MODELS.qwen36));
-    const qwen38Live = toPosInt(ctxFor(QWEN_MODELS.qwen38));
+    const e4bLive = toPosInt(ctxFor('capri-e4b-stage9-v2:noproj')) || toPosInt(ctxFor('capri-e4b-stage9-v2:latest'));
+    const g26Live = toPosInt(ctxFor('capri-gemma26b-heretic:noproj')) || toPosInt(ctxFor('hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0'));
+    const qwen4Live = toPosInt(ctxFor('capri-qwen4-35b-a3b:noproj')) || toPosInt(ctxFor('qwen4:35b-a3b'));
+    const inklingLive = toPosInt(ctxFor('capri-inkling-gsq-uncensored:noproj')) || toPosInt(ctxFor('capri-inkling-gsq-uncensored:turbo'));
+    const qwen36Live = toPosInt(ctxFor('capri-qwen36-heretic:latest'));
+    const qwen38Live = toPosInt(ctxFor('capri-qwen38-heretic:latest'));
     if (fastLive) {
       limits.auto = fastLive;
       limits.e4b = fastLive;
+      limits.inkling = fastLive;
       limits[FAST] = fastLive;
     }
     if (mainLive) {
       limits['26b'] = mainLive;
+      limits.qwen4 = mainLive;
       limits[MAIN] = mainLive;
+    }
+    if (e4bLive) {
+      limits['capri-e4b-stage9-v2:latest'] = e4bLive;
+      limits['capri-e4b-stage9-v2:noproj'] = e4bLive;
+    }
+    if (g26Live) {
+      limits['capri-gemma26b-heretic:noproj'] = g26Live;
+      limits['hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0'] = g26Live;
+    }
+    if (qwen4Live) {
+      limits.qwen4 = qwen4Live;
+      limits['capri-qwen4-35b-a3b:noproj'] = qwen4Live;
+      limits['qwen4:35b-a3b'] = qwen4Live;
+    }
+    if (inklingLive) {
+      limits.inkling = inklingLive;
+      limits['capri-inkling-gsq-uncensored:noproj'] = inklingLive;
+      limits['capri-inkling-gsq-uncensored:turbo'] = inklingLive;
     }
     if (qwen36Live) {
       limits.qwen36 = qwen36Live;
-      limits[QWEN_MODELS.qwen36] = qwen36Live;
+      limits['capri-qwen36-heretic:latest'] = qwen36Live;
     }
     if (qwen38Live) {
       limits.qwen38 = qwen38Live;
-      limits[QWEN_MODELS.qwen38] = qwen38Live;
+      limits['capri-qwen38-heretic:latest'] = qwen38Live;
     }
   }
   return limits;

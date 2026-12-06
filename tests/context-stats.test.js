@@ -14,15 +14,17 @@ const { FAST, MAIN } = require('../src/main/brains');
 const ollama = require('../src/main/ollama');
 
 test('CONTEXT_LIMITS exposes exact verified limits for local and cloud models', () => {
-  assert.equal(LOCAL_CONTEXT_DEFAULTS.fast, 32768);
-  assert.equal(LOCAL_CONTEXT_DEFAULTS.main, 32768);
+  assert.equal(LOCAL_CONTEXT_DEFAULTS.fast, 65536);
+  assert.equal(LOCAL_CONTEXT_DEFAULTS.main, 16384);
   assert.equal(LOCAL_CONTEXT_DEFAULTS.qwen36, 32768);
   assert.equal(LOCAL_CONTEXT_DEFAULTS.aux, 16384);
 
   assert.equal(CONTEXT_LIMITS.e4b, 32768);
   assert.equal(CONTEXT_LIMITS['26b'], 32768);
-  assert.equal(CONTEXT_LIMITS[FAST], 32768);
-  assert.equal(CONTEXT_LIMITS[MAIN], 32768);
+  assert.equal(CONTEXT_LIMITS[FAST], 65536);
+  assert.equal(CONTEXT_LIMITS[MAIN], 16384);
+  assert.equal(CONTEXT_LIMITS.inkling, 65536);
+  assert.equal(CONTEXT_LIMITS.qwen4, 16384);
   assert.equal(CONTEXT_LIMITS.qwen36, 32768);
   assert.equal(CONTEXT_LIMITS.qwen38, 16384);
   assert.equal(CONTEXT_LIMITS['capri-qwen36-heretic:latest'], 32768);

@@ -45,9 +45,9 @@ const MODELS = {
     ['gemini-web-neon', 'Gemini Web · Gemini 4 Neon · Задачи'],
     ['gemini-web-hydrogen', 'Gemini Web · Gemini 4 Hydrogen · Задачи'],
   ],
-  gemma: [[MAIN, 'Heretic 26B (основная)'], [FAST, 'Heretic E4B (быстрая)']],
+  gemma: [[FAST, 'Inkling 64K (база)'], [MAIN, 'Qwen 4 35B (воркер)']],
   // roleplay is a prompt, not a model (brains.js): the key stays 'faun' so older sessions still open
-  faun: [[MAIN, 'RP · Heretic 26B']],
+  faun: [[FAST, 'RP · Inkling 64K']],
 };
 
 const LEGACY_MODELS = {

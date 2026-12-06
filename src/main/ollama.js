@@ -1,6 +1,9 @@
 'use strict';
 
+const { execFile } = require('node:child_process');
 const { isAuxiliaryModel } = require('./phone-model');
+const { findEntryByModelName, resolveThinkValue } = require('./local-catalog');
+const inklingTurbo = require('./inkling-turbo');
 
 // Talking to her: a local model through Ollama (https://ollama.com). Done from here, not from
 // the overlay's page, which can't reach other local ports. Everything stays on this machine
@@ -38,11 +41,15 @@ const pinned = new Set();
 const pin = (model) => model && pinned.add(model);
 const keepFor = (model, usual) => (pinned.has(model) || isAuxiliaryModel(model) ? -1 : usual);
 
-// Per-model context window rule (FAST/MAIN/Qwen3.6 MoE = 32768, dense auxiliary Qwen3.8 = 16384): applied uniformly
+// Per-model context window rule (FAST/MAIN/Qwen3.6 = 32768, Qwen4 = 16384, Inkling = 10240): applied uniformly
 // across chat, jsonChat, pick, and warm so Ollama never reloads the model in VRAM due to mismatched num_ctx.
 const AUX_DEFAULT_CTX = 16384;
 const QWEN36_DEFAULT_CTX = 32768;
+const QWEN4_DEFAULT_CTX = 16384;
+const INKLING_DEFAULT_CTX = 65536;
 const isQwen36Model = (model) => /(?:^|\/)capri-qwen36-heretic(?::|$)|(?:^|\/)qwen3\.6[^:/]*heretic/i.test(model || '');
+const isQwen4Model = (model) => /(?:^|\/)(?:capri-)?qwen4(?:[-:]|$)/i.test(model || '');
+const isInklingModel = (model) => /inkling/i.test(model || '');
 const contexts = new Map();
 let lastUsage = null;
 function setContextFor(model, numCtx) {
@@ -56,6 +63,8 @@ function ctxFor(model, explicitCtx = null) {
   const n = Number(explicitCtx);
   if (Number.isFinite(n) && n > 0) return Math.trunc(n);
   if (isQwen36Model(model)) return QWEN36_DEFAULT_CTX;
+  if (isInklingModel(model)) return INKLING_DEFAULT_CTX;
+  if (isQwen4Model(model)) return QWEN4_DEFAULT_CTX;
   return isAuxiliaryModel(model) ? AUX_DEFAULT_CTX : null;
 }
 function getLastUsage() {
@@ -75,8 +84,72 @@ async function models() {
 const isCloud = (model) => known.get(model)?.cloud ?? /[:-]cloud$/.test(model || '');
 // Gemma 4 / Qwen 3 by name too: a GGUF from Hugging Face ("hf.co/…/gemma-4-…-heretic") isn't marked
 // "thinking" by Ollama, yet thinks by default and spends the whole answer on it unless told not to.
-const THINKS_RE = /(^|\/)(gemma-?4|qwen3)/i;
+const THINKS_RE = /(^|\/)(gemma-?4|capri-gemma26b|capri-e4b|qwen3|(?:capri-)?qwen4)/i;
 const canThink = (model) => Boolean(known.get(model)?.thinking) || THINKS_RE.test(model || '') || isAuxiliaryModel(model);
+
+function withSystemPrefix(messages, prefix) {
+  const list = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
+  if (!prefix) return list;
+  const sysIdx = list.findIndex((m) => m?.role === 'system');
+  if (sysIdx >= 0) {
+    const cur = String(list[sysIdx].content || '');
+    if (!cur.includes(prefix)) list[sysIdx].content = cur ? `${prefix}\n${cur}` : prefix;
+  } else {
+    list.unshift({ role: 'system', content: prefix });
+  }
+  return list;
+}
+
+function buildThinkingDispatch(model, messages, thinkParam) {
+  const thinking = canThink(model);
+  const cloud = isCloud(model);
+  if (cloud) {
+    const active = thinking && thinkParam !== false && thinkParam !== 'false';
+    return {
+      messages,
+      apiThink: active ? (typeof thinkParam === 'string' ? thinkParam : 'low') : (thinking ? false : undefined),
+      thinkingActive: active,
+    };
+  }
+  if (thinkParam === undefined) {
+    return {
+      messages,
+      apiThink: thinking ? false : undefined,
+      thinkingActive: false,
+    };
+  }
+  const spec = resolveThinkValue(model, thinkParam);
+  if (spec) {
+    if (spec.trigger === 'gemma-token') {
+      return {
+        messages: spec.enabled ? withSystemPrefix(messages, '<|think|>') : messages,
+        apiThink: spec.enabled ? undefined : false,
+        thinkingActive: spec.enabled,
+      };
+    }
+    if (spec.trigger === 'inkling-effort') {
+      const tag = `Thinking effort level: ${spec.value === 0 ? '0' : spec.value}`;
+      return {
+        messages: withSystemPrefix(messages, tag),
+        apiThink: undefined,
+        thinkingActive: spec.enabled,
+        effortId: spec.effortId,
+      };
+    }
+    return {
+      messages,
+      apiThink: spec.value,
+      thinkingActive: spec.enabled,
+      effortId: spec.effortId,
+    };
+  }
+  const explicitBool = thinkParam === true || thinkParam === 'true' || thinkParam === 'on' || (typeof thinkParam === 'string' && !['false', 'off', 'none', '0'].includes(thinkParam));
+  return {
+    messages,
+    apiThink: thinking ? (explicitBool ? (typeof thinkParam === 'string' && thinkParam !== 'true' && thinkParam !== 'on' ? thinkParam : true) : false) : undefined,
+    thinkingActive: Boolean(thinking && explicitBool),
+  };
+}
 
 // Your Ollama account, when you're signed in to it on this PC: { name, plan }. Signed out: { signin },
 // the page that links this PC to an account. null when Ollama can't tell (asleep, cloud turned off).
@@ -109,23 +182,66 @@ async function freeModels() {
 // Loads the model into memory ahead of the first message (the first answer after a fresh start
 // otherwise waits for it to load, which can take a while). Nothing to load for a cloud model.
 // A 26B one is never loaded ahead: it comes only when asked for (brains.js).
-function warm(model, keepAlive = '5m') {
-  if (!model || isCloud(model) || /26b/i.test(model) || isAuxiliaryModel(model)) return;
+function warm(model, keepAlive = '5m', { explicit = false } = {}) {
+  if (!model || isCloud(model) || (!explicit && (/26b/i.test(model) || isAuxiliaryModel(model)))) return;
+  if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
+    return inklingTurbo.ensure({
+      onBeforeStart: async () => {
+        const names = (await loadedModels()) || [];
+        await Promise.all(names.map(unload));
+      },
+    }).catch(() => {});
+  }
   const numCtx = ctxFor(model);
+  const entry = findEntryByModelName(model);
   return fetch(`${base()}/api/generate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model,
       keep_alive: keepFor(model, keepAlive),
-      ...(numCtx && { options: { num_ctx: numCtx } }),
+      options: {
+        ...(numCtx && { num_ctx: numCtx }),
+        ...(entry?.useMmap && { use_mmap: true }),
+      },
     }),
+  }).then((res) => {
+    if (res?.ok && (entry?.useMmap || isInklingModel(model))) {
+      setTimeout(() => trimHeavyWorkingSet(), 1500).unref?.();
+    }
+    return res;
   }).catch(() => {});
+}
+
+let lastTrimAt = 0;
+let trimInFlight = false;
+function trimHeavyWorkingSet({ minBytes = 2 * 1024 * 1024 * 1024, force = false } = {}) {
+  if (process.platform !== 'win32' || process.env.NODE_TEST_CONTEXT || process.env.CAPRI_DISABLE_TRIM === '1') {
+    return Promise.resolve(false);
+  }
+  const now = Date.now();
+  if (trimInFlight || (!force && now - lastTrimAt < 15000)) return Promise.resolve(false);
+  trimInFlight = true;
+  lastTrimAt = now;
+  const ps = [
+    "$sig='[DllImport(\"psapi.dll\")] public static extern bool EmptyWorkingSet(IntPtr hProcess);';",
+    "$t=Add-Type -MemberDefinition $sig -Name CapriMemTrim -Namespace Win32 -PassThru;",
+    `Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(llama-server|ollama)' -and $_.WorkingSet64 -gt ${Math.trunc(minBytes)} } | ForEach-Object { [void]$t::EmptyWorkingSet($_.Handle) }`,
+  ].join(' ');
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 8000 }, (err) => {
+      trimInFlight = false;
+      resolve(!err);
+    });
+  });
 }
 
 // Free its VRAM before loading another large local model.
 async function unload(model) {
   if (!model || isCloud(model)) return true;
+  if (inklingTurbo.isTargetModel(model)) {
+    await inklingTurbo.sleep('unload').catch(() => {});
+  }
   const res = await fetch(`${base()}/api/generate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -145,6 +261,7 @@ async function loadedModels(signal) {
 // Every model Ollama has in memory out of it (her chat model, a roleplay one, a vision one): the GPU free
 // for something else (comfy.js). They load again by themselves on the next message.
 async function unloadAll() {
+  await inklingTurbo.sleep('unload-all').catch(() => {});
   const names = (await loadedModels()) || [];
   await Promise.all(names.map(unload));
   return names;
@@ -182,12 +299,34 @@ async function withRunnerRetry(model, signal, work, { maxRetries = 2, retryDelay
   }
 }
 
-// One turn against `/api/chat`, streamed: supports optional native `tools` JSON Schemas and returns `{ text, toolCalls, usage }`.
-async function chatTurn({ model, messages, tools = null, numPredict = 240, keepAlive = '5m', numCtx = null, onUsage = null, retryDelayMs = 1200 }, onDelta = () => {}, signal) {
-  // cloud models think before they answer, and that counts in num_predict: kept short, with room for it
-  const thinking = canThink(model);
-  const thinks = isCloud(model) && thinking;
+// One turn against `/api/chat`, streamed: supports optional native `tools` JSON Schemas and returns `{ text, thinking, toolCalls, usage }`.
+async function chatTurn({ model, messages, tools = null, numPredict = 240, keepAlive = '5m', numCtx = null, think, onUsage = null, onThinking = null, retryDelayMs = 1200 }, onDelta = () => {}, signal) {
+  const dispatch = buildThinkingDispatch(model, messages, think);
+  const catalogEntry = findEntryByModelName(model);
   const effectiveCtx = ctxFor(model, numCtx);
+  const effectivePredict = dispatch.thinkingActive
+    ? (numPredict > 0 && numPredict < 4096 ? 4096 : (isCloud(model) && numPredict === 240 ? 1200 : numPredict))
+    : numPredict;
+  if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
+    const turboThink = dispatch.effortId !== undefined ? dispatch.effortId : think;
+    const res = await inklingTurbo.chatTurn({
+      model,
+      messages,
+      tools,
+      numPredict: effectivePredict,
+      think: turboThink,
+      onUsage: (u) => { lastUsage = u; try { onUsage?.(u); } catch {} },
+      onThinking,
+      onBeforeStart: async () => {
+        const names = (await loadedModels()) || [];
+        await Promise.all(names.map(unload));
+      },
+    }, onDelta, signal);
+    return res;
+  }
+  if (!isCloud(model) && inklingTurbo.isRunning()) {
+    await inklingTurbo.sleep(`ollama-model:${model}`).catch(() => {});
+  }
   let emittedBeforeCrash = false;
   return withRunnerRetry(model, signal, async () => {
     emittedBeforeCrash = false;
@@ -196,13 +335,17 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         model,
-        messages,
+        messages: dispatch.messages,
         stream: true,
         keep_alive: keepFor(model, keepAlive),
         ...(Array.isArray(tools) && tools.length && { tools }),
-        // a local thinking model (gemma4, qwen3, qwen3.5) thinks by default and spends all 240 tokens on it: she'd answer "…"
-        ...(thinking && { think: thinks ? 'low' : false }),
-        options: { temperature: Array.isArray(tools) && tools.length ? 0.35 : 0.85, num_predict: thinks ? 1200 : numPredict, ...(effectiveCtx && { num_ctx: effectiveCtx }) },
+        ...(dispatch.apiThink !== undefined && { think: dispatch.apiThink }),
+        options: {
+          temperature: Array.isArray(tools) && tools.length ? 0.35 : 0.85,
+          num_predict: effectivePredict,
+          ...(effectiveCtx && { num_ctx: effectiveCtx }),
+          ...(catalogEntry?.useMmap && { use_mmap: true }),
+        },
       }),
       signal,
     });
@@ -210,18 +353,25 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let thinkingText = '';
     let thinkingChars = 0;
     let usage = null;
     const toolCalls = [];
     const consume = (msg) => {
       if (msg.error) throw new Error(msg.error);
-      thinkingChars += String(msg.message?.thinking || '').length;
+      const thinkPiece = String(msg.message?.thinking || '');
+      if (thinkPiece) {
+        emittedBeforeCrash = true;
+        thinkingChars += thinkPiece.length;
+        thinkingText += thinkPiece;
+        try { onThinking?.(thinkPiece); } catch {}
+      }
       if (Array.isArray(msg.message?.tool_calls) && msg.message.tool_calls.length) {
         for (const tc of msg.message.tool_calls) {
           if (tc && tc.function) toolCalls.push(tc);
         }
       }
-      const piece = msg.message?.content || ''; // a thinking model's reasoning comes apart, and is left out
+      const piece = msg.message?.content || '';
       if (piece) {
         emittedBeforeCrash = true;
         text += piece;
@@ -236,9 +386,18 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
           promptTokens: hasPrompt ? Math.trunc(msg.prompt_eval_count) : null,
           evalTokens: hasEval ? Math.trunc(msg.eval_count) : null,
           numCtx: effectiveCtx,
+          ...(Number.isFinite(msg.load_duration) && { loadDurationNs: msg.load_duration }),
+          ...(Number.isFinite(msg.prompt_eval_duration) && { promptEvalDurationNs: msg.prompt_eval_duration }),
+          ...(Number.isFinite(msg.eval_duration) && { evalDurationNs: msg.eval_duration }),
+          ...(Number.isFinite(msg.total_duration) && { totalDurationNs: msg.total_duration }),
+          ...(msg.done_reason && { doneReason: msg.done_reason }),
+          ...(thinkingChars > 0 && { thinkingChars }),
         };
         lastUsage = usage;
         try { onUsage?.(usage); } catch {}
+      }
+      if (catalogEntry?.useMmap || isInklingModel(model)) {
+        setTimeout(() => trimHeavyWorkingSet(), 800).unref?.();
       }
       if (!text.trim() && toolCalls.length === 0) {
         console.warn('[capri] empty Ollama answer', model, {
@@ -253,7 +412,7 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
       while ((nl = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, nl).trim();
         buffer = buffer.slice(nl + 1);
-        if (line && consume(JSON.parse(line))) return { text, toolCalls, usage };
+        if (line && consume(JSON.parse(line))) return { text, thinking: thinkingText, toolCalls, usage };
       }
     }
     signal?.throwIfAborted();
@@ -261,13 +420,13 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
     if (tail) {
       let finalFrame;
       try { finalFrame = JSON.parse(tail); } catch { /* the socket may have closed inside a frame */ }
-      if (finalFrame && consume(finalFrame)) return { text, toolCalls, usage };
+      if (finalFrame && consume(finalFrame)) return { text, thinking: thinkingText, toolCalls, usage };
     }
     throw Object.assign(new Error('Ollama прервал ответ до подтверждения завершения.'), { code: 'incomplete' });
   }, { retryDelayMs, canRetry: () => !emittedBeforeCrash });
 }
 
-// Her answer, streamed: onDelta(piece) as it comes, resolves with all of it.
+// Her answer, streamed: onDelta(piece) as it comes, resolves with all of it (and notifies onThinking if provided).
 async function chat(opts, onDelta = () => {}, signal) {
   const res = await chatTurn(opts, onDelta, signal);
   return res.text;
@@ -276,6 +435,15 @@ async function chat(opts, onDelta = () => {}, signal) {
 // One step of a task (agent.js): her answer as JSON held to `schema`. Not streamed, no thinking aloud
 // (it would eat the turn); a long context, as the snapshots pile up.
 async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict = 400, think, numCtx = null, retryDelayMs = 1200 }, signal) {
+  if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
+    return inklingTurbo.jsonChat({
+      model, messages, schema, temperature, numPredict,
+      onBeforeStart: async () => {
+        const names = (await loadedModels()) || [];
+        await Promise.all(names.map(unload));
+      },
+    }, signal);
+  }
   const useThink = think !== undefined ? think : (canThink(model) ? false : undefined);
   const effectiveCtx = ctxFor(model, numCtx);
   return withRunnerRetry(model, signal, async () => {
@@ -299,6 +467,15 @@ async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict
 // A few tokens with how sure the model was of each (her router, router.js): { content, logprobs }.
 // No thinking; her usual context, so she isn't loaded again between chat turns.
 async function pick({ model, messages, numPredict = 8, topLogprobs = 10, numCtx = null, retryDelayMs = 1200 }, signal) {
+  if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
+    return inklingTurbo.pick({
+      model, messages, numPredict, topLogprobs,
+      onBeforeStart: async () => {
+        const names = (await loadedModels()) || [];
+        await Promise.all(names.map(unload));
+      },
+    }, signal);
+  }
   const effectiveCtx = ctxFor(model, numCtx);
   return withRunnerRetry(model, signal, async () => {
     const res = await fetch(`${base()}/api/chat`, {
@@ -341,33 +518,43 @@ function spokenModelKey(name) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-const HERETIC_26B = 'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0';
-const HERETIC_E4B = 'capri-e4b-stage9-v2:latest';
+const PRIMARY_MAIN_LIST = ['capri-qwen4-35b-a3b:noproj', 'qwen4:35b-a3b', 'capri-gemma26b-heretic:noproj', 'hf.co/llmfan46/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-GGUF:Q4_0'];
+const PRIMARY_FAST_LIST = ['capri-inkling-gsq-uncensored:noproj', 'capri-inkling-gsq-uncensored:turbo', 'capri-e4b-stage9-v2:noproj', 'capri-e4b-stage9-v2:latest'];
 const SPOKEN_MODELS = {
-  основная: HERETIC_26B,
-  основную: HERETIC_26B,
-  большая: HERETIC_26B,
-  большую: HERETIC_26B,
-  быстрая: HERETIC_E4B,
-  быструю: HERETIC_E4B,
-  зрение: HERETIC_E4B,
-  зрения: HERETIC_E4B,
-  зрительную: HERETIC_E4B,
+  основная: PRIMARY_MAIN_LIST,
+  основную: PRIMARY_MAIN_LIST,
+  большая: PRIMARY_MAIN_LIST,
+  большую: PRIMARY_MAIN_LIST,
+  воркер: PRIMARY_MAIN_LIST,
+  быстрая: PRIMARY_FAST_LIST,
+  быструю: PRIMARY_FAST_LIST,
+  база: PRIMARY_FAST_LIST,
+  базу: PRIMARY_FAST_LIST,
+  инклинг: PRIMARY_FAST_LIST,
+  зрение: PRIMARY_FAST_LIST,
+  зрения: PRIMARY_FAST_LIST,
+  зрительную: PRIMARY_FAST_LIST,
 };
 
 function findSpokenModel(list, wanted) {
   const key = spokenModelKey(wanted);
   const said = String(wanted || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const named = SPOKEN_MODELS[said] || SPOKEN_MODELS[key];
-  return key || named ? list.find((model) => model.toLowerCase() === named?.toLowerCase() || spokenModelKey(model) === key) || null : null;
+  if (Array.isArray(named)) {
+    for (const candidate of named) {
+      const hit = list.find((model) => model.toLowerCase() === candidate.toLowerCase());
+      if (hit) return hit;
+    }
+  }
+  return key ? list.find((model) => spokenModelKey(model) === key) || null : null;
 }
 
 // Her eyes when the roles (brains.js) aren't on: a model of the family that can look, or null.
 function screenModel(list = []) {
-  return [HERETIC_E4B, HERETIC_26B, 'gemma4:26b-a4b-it-qat'].find((name) => list.includes(name)) || null;
+  return [...PRIMARY_FAST_LIST, ...PRIMARY_MAIN_LIST, 'gemma4:26b-a4b-it-qat'].find((name) => list.includes(name)) || null;
 }
 
 const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '').trim();
 const visionPrompt = (text) => String(text || '');
 
-module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, base, models, loadedModels, isCloud, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };
+module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };

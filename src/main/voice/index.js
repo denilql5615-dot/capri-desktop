@@ -10,8 +10,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 
+const OLLAMA_LIB_DIR = path.join(process.env.LOCALAPPDATA || 'C:\\Users\\user\\AppData\\Local', 'Programs', 'Ollama', 'lib', 'ollama');
+const OLLAMA_VULKAN_DIR = path.join(OLLAMA_LIB_DIR, 'vulkan');
+const OLLAMA_LLAMA_SERVER = path.join(OLLAMA_LIB_DIR, 'llama-server.exe');
+const CUDA_LLAMA_SERVER = 'D:\\Capri\\tools\\llama.cpp\\llama-server.exe';
+
+// Prefer Radeon 780M iGPU (Vulkan1, 0 MiB RTX 4060 VRAM) so Inkling 64K stays hot on RTX 4060 without eviction.
+const hasVulkanTtsServer = () => fs.existsSync(OLLAMA_LLAMA_SERVER) && fs.existsSync(OLLAMA_VULKAN_DIR);
+
 const DEFAULTS = {
-  ttsServer: 'D:\\Capri\\tools\\llama.cpp\\llama-server.exe',
+  ttsServer: hasVulkanTtsServer() ? OLLAMA_LLAMA_SERVER : CUDA_LLAMA_SERVER,
+  ttsCwd: hasVulkanTtsServer() ? OLLAMA_VULKAN_DIR : path.dirname(CUDA_LLAMA_SERVER),
+  ttsDevice: hasVulkanTtsServer() ? 'Vulkan1' : 'CUDA0',
   ttsDir: 'D:\\Capri\\models\\tts\\gguf',
   ttsModelFile: 'Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf',
   // our own codec conversion WITH the reference encoder (ggml-org's lacks it): the voice continues the
@@ -20,7 +30,7 @@ const DEFAULTS = {
   ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
   ttsSeed: 3, // the take Danyal liked best; a fixed seed keeps her delivery the same from line to line
   ttsPort: 8767,
-  ttsIdleMin: 20,
+  ttsIdleMin: 3,
   ttsCtx: 2048, // a line of text + up to 512 audio frames; the server default reserved ~3 GB of VRAM
 };
 const START_TIMEOUT_MS = 90000;
@@ -37,6 +47,7 @@ let stopping = false;
 
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
 const url = (voice) => `http://127.0.0.1:${opt(voice, 'ttsPort')}`;
+const usesIgpu = (voice) => /^vulkan1$/i.test(String(opt(voice, 'ttsDevice') || '').trim());
 
 function missing(voice) {
   const need = [opt(voice, 'ttsServer'), path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')),
@@ -55,11 +66,21 @@ function ensure(voice) {
   const gone = missing(voice);
   if (gone.length) { last = { ok: false, error: `нет файлов голоса: ${gone.join(', ')}` }; return Promise.resolve(false); }
   stopping = false;
-  const args = ['-m', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')), '-mm', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')),
+  const serverBin = opt(voice, 'ttsServer');
+  const device = String(opt(voice, 'ttsDevice') || '').trim();
+  const serverCwd = voice?.ttsCwd || (serverBin === OLLAMA_LLAMA_SERVER && /^vulkan/i.test(device) ? OLLAMA_VULKAN_DIR : path.dirname(serverBin));
+  const args = [
+    '-m', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')),
+    '-mm', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')),
+    ...(device ? ['--device', device, '--fit', 'off'] : []),
     '-ngl', '99', '--host', '127.0.0.1', '--port', String(opt(voice, 'ttsPort')), '--no-webui', '--tts-lang', 'ru', '-np', '1', '-c', String(opt(voice, 'ttsCtx')),
-    '-b', '256', '-ub', '128', // small batches: 2.7 GB of VRAM instead of 3.1, same speed (0.27x real time warm)
-    '-lm', 'none']; // no memory-mapped copy of the model in RAM: 2.3 GB instead of 3.1 (2026-12-02)
-  const proc = spawn(opt(voice, 'ttsServer'), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    '-b', '256', '-ub', '128', // small batches: ~2.7 GB instead of 3.1, fast warm synth (~1.04x RT on Radeon 780M)
+    '-lm', 'none', // no memory-mapped copy of the model in RAM
+  ];
+  const procEnv = serverBin === OLLAMA_LLAMA_SERVER
+    ? { ...process.env, PATH: `${serverCwd};${OLLAMA_LIB_DIR};${process.env.PATH || ''}` }
+    : process.env;
+  const proc = spawn(serverBin, args, { cwd: serverCwd, env: procEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   child = proc;
   let tail = '';
   proc.stderr.on('data', (d) => { tail = (tail + d).slice(-2000); });
@@ -67,7 +88,7 @@ function ensure(voice) {
     const t0 = Date.now();
     const poll = async () => {
       if (child !== proc) return resolve(false);
-      if (await healthy(voice)) { last = { ok: true, port: opt(voice, 'ttsPort'), loadMs: Date.now() - t0 }; return resolve(true); }
+      if (await healthy(voice)) { last = { ok: true, port: opt(voice, 'ttsPort'), device: device || 'auto', loadMs: Date.now() - t0 }; return resolve(true); }
       if (Date.now() - t0 > START_TIMEOUT_MS) { last = { ok: false, error: 'голос не поднялся за 90 с' }; return resolve(false); }
       setTimeout(poll, 400);
     };
@@ -138,4 +159,4 @@ function toMp3(wav, ffmpegBin = 'ffmpeg') {
 
 const status = () => ({ ...last, running: Boolean(child) });
 
-module.exports = { DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url };
+module.exports = { DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu };

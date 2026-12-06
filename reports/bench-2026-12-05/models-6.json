@@ -1,0 +1,62 @@
+[
+  {
+    "key": "e4b",
+    "label": "Gemma 4 E4B (noproj)",
+    "ollamaName": "capri-e4b-stage9-v2:noproj",
+    "effort": "false",
+    "numCtx": 32768,
+    "quant": "Q4_K_M",
+    "sizeGB": 5.3,
+    "role": "router"
+  },
+  {
+    "key": "inkling_gsq_base",
+    "label": "Inkling 2 Mini GSQ-RCO Base (IQ2_S, noproj)",
+    "ollamaName": "capri-inkling-gsq-base:noproj",
+    "effort": "low",
+    "numCtx": 16384,
+    "quant": "GSQ-RCO IQ2_S",
+    "sizeGB": 9.0,
+    "role": "candidate_gsq_base"
+  },
+  {
+    "key": "inkling_gsq_uncensored",
+    "label": "Inkling 2 Mini GSQ-RCO Uncensored v3.1 (IQ2_S, noproj)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "low",
+    "numCtx": 16384,
+    "quant": "GSQ-RCO IQ2_S Uncensored",
+    "sizeGB": 9.3,
+    "role": "candidate_gsq_uncensored"
+  },
+  {
+    "key": "26b",
+    "label": "Gemma 4 26B A4B Heretic (noproj)",
+    "ollamaName": "capri-gemma26b-heretic:noproj",
+    "effort": "false",
+    "numCtx": 32768,
+    "quant": "Q4_0",
+    "sizeGB": 16.0,
+    "role": "main_gemma"
+  },
+  {
+    "key": "qwen4",
+    "label": "Qwen 4 35B-A3B (noproj)",
+    "ollamaName": "capri-qwen4-35b-a3b:noproj",
+    "effort": "low",
+    "numCtx": 16384,
+    "quant": "Q4_K_M",
+    "sizeGB": 36.0,
+    "role": "candidate_qwen4"
+  },
+  {
+    "key": "inkling_heretic",
+    "label": "Inkling 2 Mini Heretic (IQ4_XS, noproj)",
+    "ollamaName": "capri-inkling-heretic:noproj",
+    "effort": "low",
+    "numCtx": 10240,
+    "quant": "IQ4_XS",
+    "sizeGB": 14.4,
+    "role": "baseline_inkling_heretic"
+  }
+]

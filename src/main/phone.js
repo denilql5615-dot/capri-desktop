@@ -51,14 +51,15 @@ const MAX_RESEARCH_REPORT_BYTES = 256 * 1024;
 const AUDIO_TTL_MS = 10 * 60 * 1000;
 const AUDIO_MAX = 20;
 const TURNS = 12;
+const MAX_CHAT_HISTORY_ROWS = 1000;
 const CHAT_REQUEST_LIMIT = 64;
 const CHAT_REQUEST_TTL_MS = 20 * 60 * 1000;
 const PHONE_ASK_TIMEOUT_MS = 2 * 60 * 1000; // her question on the phone: no answer in two minutes = no
 const ISOLATED_CHAT_REQUEST_TTL_MS = 2 * 60 * 1000;
 const CHAT_STOPPED = { reply: 'Запрос остановлен.', brain: 'stopped', pose: '' };
 const CHAT_ABORTED = { ...CHAT_STOPPED, brain: 'error' };
-const { PHONE_MODEL_KEYS } = require('./phone-model');
-const { getContextLimits, buildContextStats } = require('./context-stats');
+const { isValidPhoneModelKey } = require('./phone-model');
+const { getContextLimits, buildContextStats, resolveContextLimit, estimateTokens } = require('./context-stats');
 const {
   SlashCommandEngine,
   parseSlashInput,
@@ -375,10 +376,14 @@ const DEFAULT_SUGGESTIONS = {
   ],
 };
 
-const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean' };
+const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean', chatModel: 'string', localThinkingEffort: 'object' };
 function controlPatch(body) {
-  if (!body || typeof body !== 'object') return null;
-  for (const [k, v] of Object.entries(body)) if (typeof v !== CONTROL_KEYS[k]) return null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  for (const [k, v] of Object.entries(body)) {
+    if (!Object.hasOwn(CONTROL_KEYS, k)) return null;
+    if (typeof v !== CONTROL_KEYS[k]) return null;
+    if (CONTROL_KEYS[k] === 'object' && (!v || Array.isArray(v))) return null;
+  }
   return body;
 }
 
@@ -1475,7 +1480,7 @@ class PhoneBridge {
       if (req.method === 'POST' && url.pathname === '/chat/compact') {
         const body = await this.readJson(req, MAX_BODY * 8);
         if (body.history !== undefined) {
-          if (!Array.isArray(body.history) || body.history.length > 120 || body.history.some((row) =>
+          if (!Array.isArray(body.history) || body.history.length > MAX_CHAT_HISTORY_ROWS || body.history.some((row) =>
             !row || !['user', 'assistant', 'system'].includes(row.role) || typeof row.content !== 'string' || row.content.length > 24000)) {
             return this.send(res, 400, { ok: false, error: 'Некорректная история разговора.' });
           }
@@ -1618,6 +1623,21 @@ class PhoneBridge {
         if (!a) return this.send(res, 404, { error: 'no audio' });
         res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': a.data.byteLength });
         return res.end(Buffer.from(a.data));
+      }
+      if (req.method === 'POST' && url.pathname === '/speak') {
+        const body = await this.readJson(req);
+        const text = String(body.text || '').trim();
+        if (!text) return this.send(res, 400, { ok: false, error: 'Нужен текст для озвучки.' });
+        if (typeof this.d.speak !== 'function') return this.send(res, 503, { ok: false, error: 'Озвучка на ПК недоступна.' });
+        const data = await this.d.speak(text).catch((err) => {
+          console.warn('[altair] /speak error:', err?.message || err);
+          return null;
+        });
+        if (!data) return this.send(res, 503, { ok: false, error: 'Не удалось озвучить ответ на ПК.' });
+        const id = `${crypto.randomUUID().replace(/-/g, '')}.mp3`;
+        this.audio.set(id, { data, at: Date.now() });
+        this.pruneAudio();
+        return this.send(res, 200, { ok: true, audio: `/audio/${id}` });
       }
       if (req.method === 'GET' && url.pathname === '/status') {
         const s = await this.d.status?.();
@@ -1915,10 +1935,19 @@ class PhoneBridge {
           }
         }
         const flags = parsePromptFlags(rawText, body);
-        if (body.model !== undefined && !PHONE_MODEL_KEYS.includes(body.model)) {
+        if (body.model !== undefined && !isValidPhoneModelKey(body.model)) {
           return this.send(res, 400, { error: 'Выбранная модель недоступна на ПК.' });
         }
         flags.requestedModel = body.model;
+        if (process.argv.includes('--dev') && process.env.CAPRI_BENCH_MODELS === '1' && body.benchPolicy && typeof body.benchPolicy === 'object') {
+          flags.benchPolicy = body.benchPolicy;
+        }
+        if (body.effort !== undefined) {
+          if (typeof body.effort !== 'string' || body.effort.length > 24) {
+            return this.send(res, 400, { error: 'Некорректное усилие размышлений.' });
+          }
+          flags.effort = body.effort.trim();
+        }
         if (flags.text.startsWith('/')) {
           const parsedSlash = parseSlashInput(flags.text, this.slashEngine().registry());
           if (parsedSlash.chain.length > 0) {
@@ -1946,8 +1975,8 @@ class PhoneBridge {
         }
         if (body.btw === true) flags.btw = true;
         if (body.history !== undefined) {
-          if (!Array.isArray(body.history) || body.history.length > TURNS * 2 || body.history.some((row) =>
-            !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string' || row.content.length > 4000)) {
+          if (!Array.isArray(body.history) || body.history.length > MAX_CHAT_HISTORY_ROWS || body.history.some((row) =>
+            !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string' || row.content.length > 24000)) {
             return this.send(res, 400, { error: 'Некорректная история разговора.' });
           }
           flags.history = body.history.map(({ role, content }) => ({ role, content }));
@@ -2032,6 +2061,10 @@ class PhoneBridge {
             }
             sendSse({ type: 'delta', text: streamHold });
             streamHold = '';
+          };
+          flags.onThinking = (piece) => {
+            if (!piece) return;
+            sendSse({ type: 'thinking', text: String(piece) });
           };
           flags.onStreamReset = () => {
             streamHold = '';
@@ -2183,7 +2216,7 @@ class PhoneBridge {
           return this.send(res, 403, { ok: false, error: 'Облачные модели недоступны в этом режиме.' });
         }
         if (body.history !== undefined) {
-          if (!Array.isArray(body.history) || body.history.length > 60 || body.history.some((row) =>
+          if (!Array.isArray(body.history) || body.history.length > MAX_CHAT_HISTORY_ROWS || body.history.some((row) =>
             !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string'
             || !row.content.trim() || row.content.length > 24000
             || row.ephemeral === true || row.private === true || row.privateMode === true || row.localOnly === true
@@ -2375,6 +2408,14 @@ class PhoneBridge {
       }
     }
 
+    const skillMode = flags.localMode || (privateMode ? 'private' : 'chat');
+    const needsHeavyTools = Boolean(
+      flags.images?.length
+      || skillMode === 'task'
+      || /(?:penpot|пенпот|presenton|презентон|docker|докер|контейнер|комфи|comfy|lora|лора|нарисуй|сгенерируй|картинк|скрин|экран|вкладк|браузер|скачай|видео|файл|каталог|папк|kensaku|документ|docx|xlsx|pptx|pdf|powershell|терминал|скрипт|телефон|shizuku|буфер|почт|письм|календар|http:\/\/|https:\/\/|[a-z]:\\|\/[a-z])/i.test(text)
+    );
+    const compactChat = skillMode === 'chat' && !needsHeavyTools;
+
     const baseSysParts = [this.d.persona({
       isolated,
       ephemeral,
@@ -2382,11 +2423,11 @@ class PhoneBridge {
       localMode: flags.localMode,
       useVault: flags.useVault !== false,
       requestedModel: flags.requestedModel,
+      compact: compactChat,
     }), PHONE_NOTE];
     baseSysParts.push('Поддерживай тему текущего диалога. Не упоминай личные факты, числа, расписание и технические детали из памяти без прямой связи с вопросом. Если данных не хватает, скажи об этом.');
     if (ephemeral) baseSysParts.push('Временный чат: не ссылайся на долговременную память и не сохраняй факты.');
     if (privateMode) baseSysParts.push('Режим Приват (Vault): строго локальная обработка, данные и контекст только из Vault, выход в облако запрещён.');
-    const skillMode = flags.localMode || (privateMode ? 'private' : 'chat');
     // the mode's own rules (Obsidian GENESIS/Правила режимов): chat, task, 18+ (and 18+ RP), private
     const modeRulesBlock = typeof this.d.modeRules === 'function' ? this.d.modeRules(skillMode) : '';
     if (modeRulesBlock) baseSysParts.push(modeRulesBlock);
@@ -2428,26 +2469,82 @@ class PhoneBridge {
       .map((sk) => SKILL_NOTES[sk]);
     const baseSystemPrompt = baseSysParts.filter(Boolean).join('\n');
     const toolActionHint = flags.btw !== true
-      ? 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова. '
-        + 'Для браузера, открытых вкладок, сайтов и скачивания медиа ВСЕГДА используй web_tabs, web_read, web_act, web_download и web_search (никогда не лезь в agent-desktop, pc_tool_run или терминал ради вкладок браузера!). '
-        + 'При обсуждении сайта, треда или ленты с фото и видео скачивание разрешено на автомате: сразу вызывай web_download (можно по коротким кодам mediaRefs: ["M1", "M2", ...] из web_read) для нужных картинок и видео и вставляй маркеры [[file:ID|имя]] прямо в нужные места ответа (пачкой подряд или рядом с каждой записью). Не выдумывай скачку словами и не вставляй ![...](http...).'
+      ? (compactChat
+        ? 'Если нужны внешние факты, заметки или память — сразу вызывай инструмент; на обычную реплику отвечай живо и по делу.'
+        : 'Если просят сделать действие в инструменте (Penpot, Presenton, Docker, веб-поиск, Obsidian) — сразу вызови tool call. Не переспрашивай мелкие детали (подставь сам: русский, 5 слайдов) и не выводи код/JSON вместо вызова. '
+          + 'Для браузера, открытых вкладок, сайтов и скачивания медиа ВСЕГДА используй web_tabs, web_read, web_act, web_download и web_search (никогда не лезь в agent-desktop, pc_tool_run или терминал ради вкладок браузера!). '
+          + 'При обсуждении сайта, треда или ленты с фото и видео скачивание разрешено на автомате: сразу вызывай web_download (можно по коротким кодам mediaRefs: ["M1", "M2", ...] из web_read) для нужных картинок и видео и вставляй маркеры [[file:ID|имя]] прямо в нужные места ответа (пачкой подряд или рядом с каждой записью). Не выдумывай скачку словами и не вставляй ![...](http...).')
       : '';
     const skillsText = [
       styleTurn?.block,
       skillCtx.text,
       pluginCtx.text,
       connCtx.contextBlock,
-      connCtx.hintsBlock,
+      (!compactChat || connCtx.usedConnectorIds.length) ? connCtx.hintsBlock : '',
       toolActionHint,
       ...missingFallback,
       flags.slashSystemHint,
     ].filter(Boolean).join('\n\n');
     const sysContent = [baseSystemPrompt, skillsText].filter(Boolean).join('\n');
 
-    const rawHistory = flags.history ?? (isolated ? [] : this.turns.slice(-TURNS * 2));
-    const historySlice = rawHistory.map((row) => (row?.role === 'assistant' && typeof row.content === 'string' && row.content.includes('[[file:')
+    const rawHistory = flags.history ?? (isolated ? [] : this.turns);
+    const mappedHistory = rawHistory.map((row) => (row?.role === 'assistant' && typeof row.content === 'string' && row.content.includes('[[file:')
       ? { ...row, content: row.content.replace(/\[\[file:[A-Za-z0-9_-]{2,80}\|([^\]\n|]{1,180})\]\]/g, '[вложено: $1]') }
       : row));
+    const scope = scopeOf({ localMode: flags.localMode, privateMode, ephemeral: ephemeral || flags.btw === true });
+    const useTools = flags.btw !== true && typeof this.toolHarness === 'function';
+    const harnessCtx = {
+      origin: flags.origin || 'phone',
+      mode: skillMode,
+      scope,
+      ephemeral: Boolean(ephemeral),
+      // Private and 18+ get every tool (Danyal 2026-11-25); the model stays local (localOnly above).
+      // The network: private and Tor mode only through the Tor isolator, 18+ the open web, a temporary
+      // chat or a message with a secret / Tor context none.
+      isolated: Boolean(ephemeral),
+      webNode: ephemeral ? null
+        : (privateMode || flags.localMode === 'tor') ? 'tor'
+          : (this.d.externalBlocked?.(text) ? null : 'main'),
+      // the general search log (Obsidian) only from ordinary chat
+      journal: !(ephemeral || privateMode || flags.localMode === 'nsfw' || flags.localMode === 'tor'),
+      compactTools: compactChat,
+      // pictures attached to this message (base64): a pose / composition reference for ComfyUI
+      attachedImages: Array.isArray(flags.images) ? flags.images : [],
+      userText: text,
+      initialConnectors: connCtx.usedConnectorIds,
+      ...(flags.benchPolicy && { benchPolicy: flags.benchPolicy }),
+      ...(typeof flags.askUser === 'function' && { askUser: flags.askUser }),
+    };
+    const estimateBpeTokens = (s) => {
+      const str = String(s || '');
+      if (!str) return 0;
+      const base = estimateTokens(str);
+      // Qwen4/Gemma4 BPE splits Cyrillic roughly 1.45x denser than the ASCII-weighted char heuristic.
+      return /[а-яё]/i.test(str) ? Math.ceil(base * 1.45) : base;
+    };
+    let toolSchemaTokens = 0;
+    if (useTools) {
+      if (typeof this.toolHarness().getOllamaSchemas === 'function') {
+        const schemas = this.toolHarness().getOllamaSchemas(harnessCtx);
+        toolSchemaTokens = schemas.length ? estimateTokens(JSON.stringify(schemas)) : 0;
+      } else {
+        toolSchemaTokens = needsHeavyTools ? 6200 : 650;
+      }
+    }
+    const toolWorkTokens = useTools ? (needsHeavyTools ? 3200 : 1200) : 250;
+    const activeCtxLimit = resolveContextLimit(flags.requestedModel || 'auto', 'ollama');
+    const fixedTokens = estimateBpeTokens(sysContent) + estimateBpeTokens(effectiveText) + toolSchemaTokens + toolWorkTokens;
+    const reserveTokens = Math.max(1024, Math.floor(activeCtxLimit * 0.2));
+    const historyBudget = Math.max(0, activeCtxLimit - fixedTokens - reserveTokens);
+    let keptTokens = 0;
+    let firstKeepIdx = mappedHistory.length;
+    while (firstKeepIdx > 0) {
+      const msgTok = estimateBpeTokens(mappedHistory[firstKeepIdx - 1]?.content || '') + 8;
+      if (keptTokens + msgTok > historyBudget) break;
+      keptTokens += msgTok;
+      firstKeepIdx -= 1;
+    }
+    const historySlice = mappedHistory.slice(firstKeepIdx);
     const userMsg = { role: 'user', content: effectiveText, ...(flags.images?.length ? { images: flags.images } : {}) };
     const messages = [
       { role: 'system', content: sysContent },
@@ -2459,8 +2556,6 @@ class PhoneBridge {
     const brainTurn = flags.btw === true ? null : {};
     const endBrainTurn = (outcome) => { try { return this.d.brainTurnEnd?.(brainTurn, outcome) || null; } catch { return null; } };
     try {
-      // the turn's passport (turn-scope.js): its memory branch and Tor provenance, from the mode only
-      const scope = scopeOf({ localMode: flags.localMode, privateMode, ephemeral: ephemeral || flags.btw === true });
       const opts = {
         ...(brainTurn && { brainTurn }),
         scope,
@@ -2469,46 +2564,30 @@ class PhoneBridge {
         source: privateMode ? 'vault' : undefined,
         skills,
         requestedModel: flags.requestedModel,
+        ...(flags.effort !== undefined && { effort: flags.effort }),
         useVault: flags.btw === true ? false : flags.useVault !== false,
         mobile: true,
-        numPredict: -1,
+        numPredict: (flags.benchPolicy?.maxPredict > 0) ? flags.benchPolicy.maxPredict : -1,
         contextParts: { systemPrompt: baseSystemPrompt, skillsText },
         ...(flags.requireVision && { requireVision: true }),
         ...(flags.localMode && { localMode: flags.localMode }),
       };
       opts.onActivity = flags.onActivity;
       if (typeof flags.onDelta === 'function') opts.onDelta = flags.onDelta;
+      if (typeof flags.onThinking === 'function') opts.onThinking = flags.onThinking;
       const requestSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      const useTools = flags.btw !== true && typeof this.toolHarness === 'function';
+      const eyesCache = {};
       let turnIndex = 0;
       const harnessRes = useTools
         ? await this.toolHarness().runLoop({
           messages,
-          ctx: {
-            origin: flags.origin || 'phone',
-            mode: skillMode,
-            scope,
-            ephemeral: Boolean(ephemeral),
-            // Private and 18+ get every tool (Danyal 2026-11-25); the model stays local (localOnly above).
-            // The network: private and Tor mode only through the Tor isolator, 18+ the open web, a temporary
-            // chat or a message with a secret / Tor context none.
-            isolated: Boolean(ephemeral),
-            webNode: ephemeral ? null
-              : (privateMode || flags.localMode === 'tor') ? 'tor'
-                : (this.d.externalBlocked?.(text) ? null : 'main'),
-            // the general search log (Obsidian) only from ordinary chat
-            journal: !(ephemeral || privateMode || flags.localMode === 'nsfw' || flags.localMode === 'tor'),
-            // pictures attached to this message (base64): a pose / composition reference for ComfyUI
-            attachedImages: Array.isArray(flags.images) ? flags.images : [],
-            userText: text,
-            initialConnectors: connCtx.usedConnectorIds,
-            ...(typeof flags.askUser === 'function' && { askUser: flags.askUser }),
-          },
+          ctx: harnessCtx,
           runTurn: ({ messages: turnMsgs, tools, onDelta: turnDelta, signal: turnSignal }) => {
             const isContinuation = turnIndex > 0;
             turnIndex += 1;
             return this.d.chat(turnMsgs, turnSignal, {
               ...opts,
+              _eyesCache: eyesCache,
               skipPrep: isContinuation,
               tools,
               onDelta: turnDelta,
@@ -2526,6 +2605,7 @@ class PhoneBridge {
       requestSignal.throwIfAborted();
       const brain = harnessRes?.brain;
       const context = harnessRes?.context;
+      const thinking = typeof harnessRes?.thinking === 'string' ? harnessRes.thinking.trim() : '';
       const reply = stripModelUseTags(String(harnessRes?.text || '').trim());
       const usedConnectors = Array.isArray(harnessRes?.connectors) ? harnessRes.connectors : [...connCtx.usedConnectorIds];
       const toolImage = harnessRes?.image || null;
@@ -2553,6 +2633,7 @@ class PhoneBridge {
       return {
         reply: finalReplyText,
         brain,
+        ...(thinking && { thinking }),
         context: contextStats,
         ...(toolImage && { image: toolImage }),
         ...(artifacts.length && { artifacts }),
@@ -2561,6 +2642,9 @@ class PhoneBridge {
         ...(pluginCtx.warnings?.length && { warnings: pluginCtx.warnings }),
         ...(flags.btw === true && { btw: true }),
         ...(verdictId && { verdictId }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.usage && { usage: harnessRes.usage }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTurns && { benchTurns: harnessRes.benchTurns }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTools && { benchTools: harnessRes.benchTools }),
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
@@ -2589,14 +2673,18 @@ class PhoneBridge {
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
     const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply, brain, image, artifacts, links, context, connectors, warnings, verdictId } = media ? await this.media(text, media, flags)
+    const { reply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply(flags, signal);
     if (signal?.aborted) return CHAT_ABORTED;
 
     // Временные чаты (ephemeral), приватный Vault (privateMode), 18+ (localOnly), btw и useVault: false не утекают в общий лог чатов
     if (brain !== 'error' && brain !== 'guard' && !isolated && !isBtw && flags.useVault !== false && !/^новый разговор/i.test(text)) {
-      this.d.log?.({ said: text, answer: image ? `${reply}\n[[photo:${image}]]` : reply });
+      this.d.log?.({
+        said: text,
+        answer: image ? `${reply}\n[[photo:${image}]]` : reply,
+        ...(thinking && { thinking }),
+      });
       this.d.indexTurnMemory?.({ said: text, answer: reply });
     } else if (brain !== 'error' && brain !== 'guard' && isolated && !isBtw && flags.ephemeral !== true) {
       // useVault:false (the phone's 18+) is about the common notes; the branch keeps its own memory regardless
@@ -2611,6 +2699,7 @@ class PhoneBridge {
       reply,
       brain,
       pose: '',
+      ...(thinking && { thinking }),
       ...(isBtw && { btw: true }),
       ...(image && { image: `/gallery/${image}` }),
       ...(artifacts?.length && { artifacts }),
@@ -2619,6 +2708,9 @@ class PhoneBridge {
       ...(connectors?.length && { connectors }),
       ...(warnings?.length && { warnings }),
       ...(verdictId && { verdictId }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && usage && { usage }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTurns && { benchTurns }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTools && { benchTools }),
     };
     if (voice && brain !== 'error') {
       const data = await this.d.speak(reply).catch(() => null);

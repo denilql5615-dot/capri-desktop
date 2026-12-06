@@ -17,6 +17,7 @@ const DEFAULTS = {
   assistant: 'auto', // the coding assistant she watches: 'claude' or 'codex' ('auto': whichever has her hooks)
   linked: false,     // a Claude Code event has reached her at least once
   chatModel: 'auto', // 'auto': her two brains (brains.js), the fast E4B and the main 26B; else one model by name
+  localThinkingEffort: {}, // per-model thinking effort overrides, e.g. { e4b: 'false', '26b': 'false', qwen4: 'high', inkling: 'low' }
   rp: false,         // roleplay mode: an explicit-style prompt added to her own chat (brains.js), never to work or emergencies
   brainShadow: false, // passive brain shadow observer for local chat only; off by default
   brainVerdictJudge: 'off', // 'off' | 'shadow' (E4B verdict only counted) | 'active' (E4B PLUS/MINUS verifies the held turn)

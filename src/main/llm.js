@@ -235,24 +235,24 @@ function restoreClaude(saved) {
 
 const isChatSession = (id) => Boolean(id) && id === claudeSession;
 
-async function chatTurn(id, cfg, { model, messages, tools, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal) {
+async function chatTurn(id, cfg, { model, messages, tools, numPredict, numCtx, think, onUsage, onThinking, claudeWebFallback }, onDelta, signal) {
   const p = endpoint(id, cfg);
   // Stop hints apply strictly to local Ollama turns; filter them out for Ollama cloud/remote or other providers.
   const cleaned = p.kind === 'ollama' && isLocal(id, cfg, model)
     ? (Array.isArray(messages) ? messages : [])
     : stripBrainHints(messages);
-  if (p.kind === 'ollama') return ollama.chatTurn({ model, messages: cleaned, tools, numPredict, numCtx, onUsage }, onDelta, signal);
-  const text = await chat(id, cfg, { model, messages, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal);
-  return { text, toolCalls: [], usage: null };
+  if (p.kind === 'ollama') return ollama.chatTurn({ model, messages: cleaned, tools, numPredict, numCtx, think, onUsage, onThinking }, onDelta, signal);
+  const text = await chat(id, cfg, { model, messages, numPredict, numCtx, think, onUsage, onThinking, claudeWebFallback }, onDelta, signal);
+  return { text, thinking: '', toolCalls: [], usage: null };
 }
 
-async function chat(id, cfg, { model, messages, numPredict, numCtx, onUsage, claudeWebFallback }, onDelta, signal) {
+async function chat(id, cfg, { model, messages, numPredict, numCtx, think, onUsage, onThinking, claudeWebFallback }, onDelta, signal) {
   const p = endpoint(id, cfg);
   // Stop hints apply strictly to local Ollama turns; filter them out for Ollama cloud/remote or other providers.
   const cleaned = p.kind === 'ollama' && isLocal(id, cfg, model)
     ? (Array.isArray(messages) ? messages : [])
     : stripBrainHints(messages);
-  if (p.kind === 'ollama') return ollama.chat({ model, messages: cleaned, numPredict, numCtx, onUsage }, onDelta, signal);
+  if (p.kind === 'ollama') return ollama.chat({ model, messages: cleaned, numPredict, numCtx, think, onUsage, onThinking }, onDelta, signal);
   // Claude Code keeps its own memory of the conversation: only her persona and your last message go
   if (p.kind === 'claude') {
     try {

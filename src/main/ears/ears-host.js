@@ -152,6 +152,7 @@ async function analyze(samples, mode) {
     return { start: g[0].start, end: b / P.SR, samples: s, emb: voiceprint(s) };
   });
   const segments = [];
+  const segSamples = [];
   for (const p of joined) {
     const len = p.samples.length / P.SR;
     const emotion = len >= 1 ? emotionOf(p.samples) : Promise.resolve(null); // runs in the other process meanwhile
@@ -165,10 +166,29 @@ async function analyze(samples, mode) {
       emotion: e?.clear ? e.label : null, emotion_score: e?.clear ? e.score : null, emotion_raw: e ? { label: e.label, score: e.score } : null,
       events: events.filter((x) => x.start < end && x.end > p.start).map(({ label, score }) => ({ label, score })),
     });
+    segSamples.push(p.samples);
   }
   const remap = book.settle(); // second pass: alike voices are one person, a voice heard a moment joins its neighbour
   for (const s of segments) if (s.speaker && !s.speaker_name && remap[s.speaker]) s.speaker = remap[s.speaker];
-  const { summary, tagged } = P.describe({ duration, segments: segments.filter((s) => s.text), events, music });
+  // Compute acoustic F0/register timbre per speaker so models get real pitch/gender/delivery signals alongside CAM++
+  const bySpkChunks = new Map();
+  for (let i = 0; i < segments.length; i++) {
+    const id = segments[i].speaker;
+    if (!id || !segSamples[i]) continue;
+    const arr = bySpkChunks.get(id) || { chunks: [], len: 0, speechSec: 0 };
+    if (arr.len < P.SR * 45) { arr.chunks.push(segSamples[i]); arr.len += segSamples[i].length; }
+    arr.speechSec += segments[i].end - segments[i].start;
+    bySpkChunks.set(id, arr);
+  }
+  const speakerTimbre = {};
+  for (const [id, info] of bySpkChunks) {
+    const merged = new Float32Array(info.len);
+    let off = 0;
+    for (const c of info.chunks) { merged.set(c, off); off += c.length; }
+    const tb = P.analyzeVoiceTimbre(merged, { duration, speechSec: info.speechSec });
+    if (tb) speakerTimbre[id] = tb;
+  }
+  const { summary, tagged } = P.describe({ duration, segments: segments.filter((s) => s.text), events, music, speakerTimbre });
   return { text: segments.map((s) => s.text).filter(Boolean).join(' '), duration, segments, events, summary, tagged };
 }
 

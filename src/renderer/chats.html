@@ -157,6 +157,14 @@
             </div>
             <div class="gem-composer__right">
               <div class="gem-menu-wrap">
+                <button class="panel__action gem-model-btn" type="button" data-menu="local-models" aria-haspopup="menu" aria-expanded="false" title="Выбрать локальную модель и усилие размышлений">
+                  <span class="gem-model-btn__brand" aria-hidden="true"></span>
+                  <span class="gem-model-btn__label">Авто</span>
+                  <span class="gem-model-btn__caret" aria-hidden="true">▾</span>
+                </button>
+                <div class="gem-popover gem-popover--models gem-popover--local" data-popover="local-models" role="menu" hidden></div>
+              </div>
+              <div class="gem-menu-wrap">
                 <button class="panel__action gem-model-btn" type="button" data-menu="chats-models" aria-haspopup="menu" aria-expanded="false">
                   <span class="gem-model-btn__label">Чат</span>
                   <span class="gem-model-btn__caret" aria-hidden="true">▾</span>
@@ -346,6 +354,18 @@
     <div class="hud__plate hud__plate--one" data-tab="settings" hidden>
       <section class="settings"></section>
     </div>
+    </div>
+  </div>
+  <div class="gem-think-backdrop" hidden role="dialog" aria-modal="true" aria-label="Ход размышлений">
+    <div class="gem-think-modal">
+      <header class="gem-think-modal__head">
+        <div>
+          <strong class="gem-think-modal__title">Ход размышлений</strong>
+          <small class="gem-think-modal__meta"></small>
+        </div>
+        <button class="panel__action gem-icon-btn gem-think-modal__close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="gem-think-modal__body"></div>
     </div>
   </div>
   <script type="module" src="js/chats-window.js"></script>

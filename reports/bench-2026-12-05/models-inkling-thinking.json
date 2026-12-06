@@ -1,0 +1,52 @@
+[
+  {
+    "key": "inkling_none",
+    "requestKey": "inkling_gsq_uncensored",
+    "label": "Inkling 64K — NONE (0.0)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "none",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO 64K (none)",
+    "sizeGB": 9.3
+  },
+  {
+    "key": "inkling_low",
+    "requestKey": "inkling_gsq_uncensored",
+    "label": "Inkling 64K — LOW (0.2)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "low",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO 64K (low)",
+    "sizeGB": 9.3
+  },
+  {
+    "key": "inkling_medium",
+    "requestKey": "inkling_gsq_uncensored",
+    "label": "Inkling 64K — MEDIUM (0.7)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "medium",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO 64K (medium)",
+    "sizeGB": 9.3
+  },
+  {
+    "key": "inkling_high",
+    "requestKey": "inkling_gsq_uncensored",
+    "label": "Inkling 64K — HIGH (0.9)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "high",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO 64K (high)",
+    "sizeGB": 9.3
+  },
+  {
+    "key": "inkling_xhigh",
+    "requestKey": "inkling_gsq_uncensored",
+    "label": "Inkling 64K — XHIGH (0.99)",
+    "ollamaName": "capri-inkling-gsq-uncensored:noproj",
+    "effort": "xhigh",
+    "numCtx": 65536,
+    "quant": "GSQ-RCO 64K (xhigh)",
+    "sizeGB": 9.3
+  }
+]

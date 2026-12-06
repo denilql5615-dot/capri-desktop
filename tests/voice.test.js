@@ -18,6 +18,11 @@ test('missing names every absent file; status before start', () => {
   assert.strictEqual(voice.status().running, false);
 });
 
+test('usesIgpu detects Radeon 780M Vulkan1 vs CUDA0 override', () => {
+  assert.strictEqual(voice.usesIgpu({ ttsDevice: 'Vulkan1' }), true);
+  assert.strictEqual(voice.usesIgpu({ ttsDevice: 'CUDA0' }), false);
+});
+
 test('speech.usesOwnVoice: her own voice unless VoiceStudio is picked', () => {
   const speech = require('../src/main/speech');
   assert.strictEqual(speech.usesOwnVoice({}), true);

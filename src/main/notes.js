@@ -496,16 +496,25 @@ function savePrivateNote(dir, commonNotesDir, title, content, { key, branch = ''
   return cleanBranch ? path.join('Ветки', cleanBranch, name) : name;
 }
 
-function vaultPrompt(matches) {
+function vaultPrompt(matches, { maxChars = 0 } = {}) {
   if (!matches.length) return '';
-  return [
-    'Relevant excerpts from the user\'s C.A.P.R.I knowledge base. Use only when they answer the request; do not claim they are facts about the user. Fresh user corrections in the current chat and newer dated notes take priority over older archive descriptions; cite source and date when answering from memory:',
-    ...matches.map((n) => {
-      const src = n.file || n.source || 'Vault';
-      const date = n.updated || n.created || 'н/д';
-      return `- ${n.title}: ${n.text.replace(/\s+/g, ' ')} [источник: ${src}, дата: ${date}]`;
-    }),
-  ].join('\n');
+  const header = 'Relevant excerpts from the user\'s C.A.P.R.I knowledge base. Use only when they answer the request; do not claim they are facts about the user. Fresh user corrections in the current chat and newer dated notes take priority over older archive descriptions; cite source and date when answering from memory:';
+  const lines = [header];
+  let total = header.length;
+  for (const n of matches) {
+    const src = n.file || n.source || 'Vault';
+    const date = n.updated || n.created || 'н/д';
+    const line = `- ${n.title}: ${n.text.replace(/\s+/g, ' ')} [источник: ${src}, дата: ${date}]`;
+    if (maxChars > 0 && lines.length > 1 && total + line.length + 1 > maxChars) break;
+    if (maxChars > 0 && lines.length === 1 && total + line.length + 1 > maxChars) {
+      const avail = Math.max(120, maxChars - total - 1);
+      lines.push(line.slice(0, avail));
+      break;
+    }
+    lines.push(line);
+    total += line.length + 1;
+  }
+  return lines.join('\n');
 }
 
 // _Память.md: every note, by kind, as links Obsidian follows
