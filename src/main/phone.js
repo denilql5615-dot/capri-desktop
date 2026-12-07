@@ -106,7 +106,7 @@ function addresses(port) {
     .filter((i) => i && i.family === 'IPv4' && !i.internal)
     .map((i) => i.address);
   return [...new Set(ips)]
-    .sort((a, b) => Number(!a.startsWith('100.')) - Number(!b.startsWith('100.')) || a.localeCompare(b))
+    .sort((a, b) => a.localeCompare(b))
     .map((ip) => `http://${ip}:${port}`);
 }
 
@@ -1117,9 +1117,16 @@ class PhoneBridge {
           pcToolsEngine: true,
           phoneControlEngine: true,
           privateVaultSave: Boolean(this.d.savePrivateChat),
+          altaiLink: typeof this.d.linkPairing === 'function',
           showNsfw: Boolean(this.d.control?.().showNsfw),
           contextLimits,
         });
+      }
+      // ALTAI:RE link: the phone takes the onion address and its client key once (behind the bridge token)
+      if (req.method === 'GET' && url.pathname === '/link/pair') {
+        const pair = typeof this.d.linkPairing === 'function' ? this.d.linkPairing() : null;
+        if (!pair) return this.send(res, 503, { error: 'link is not up yet' });
+        return this.send(res, 200, pair);
       }
       if (req.method === 'GET' && url.pathname === '/skills') {
         const mode = url.searchParams.get('mode') || 'chat';
