@@ -3761,6 +3761,7 @@ async function applyPhone() {
       },
       slashEngine: ensureSlashEngine(),
       contextLimits: () => getContextLimits({ ctxFor: ollama.ctxFor }),
+      linkPairing: () => (config.load().altaiLink !== false ? require('./altai-link').pairing({ root: ALTAI_LINK_ROOT }) : null),
       savePrivateChat: (id, messages, options) => {
         const privateDir = config.load().privateVaultDir;
         return notes.savePrivateChat(privateDir, notesDir(), id, messages, {
@@ -4432,7 +4433,7 @@ async function applyPhone() {
     fs.writeFileSync(phoneLinkFile(), [
       `token=${phoneToken()}`, '',
       'Впиши на телефоне в Капри → «Мозг на ноутбуке» один из адресов:', ...urls.map((u) => `  ${u}`), '',
-      'Адрес 100.x.x.x — это Tailscale (работает откуда угодно), остальные — только в домашней сети.', '',
+      'Эти адреса работают в домашней сети; вне дома телефон ходит через свой канал ALTAI:RE link.', '',
     ].join('\n'));
     console.log(`[capri] phone bridge on port ${port}`);
     // 2.95c: the same bridge as an onion service with client auth, a transport only (tor-bridge.js)
@@ -4440,6 +4441,13 @@ async function applyPhone() {
       const tb = require('./tor-bridge').start({ exe: TOR_BRIDGE_EXE, root: TOR_BRIDGE_ROOT, port });
       console.log(`[capri] tor bridge: ${tb.ok ? (tb.started ? 'started' : 'running') : tb.error}`);
       if (tb.started) writeBridgeLog(`[startup] started tor-bridge on port ${port}`);
+    }
+    // ALTAI:RE link: the same bridge app to app over Arti (altai-link.js); the phone moves to it from Termux
+    if (config.load().altaiLink !== false) {
+      const al = require('./altai-link').start({
+        exe: ALTAI_LINK_EXE, root: ALTAI_LINK_ROOT, port, log: (line) => writeBridgeLog(`[altai-link] ${line}`),
+      });
+      console.log(`[capri] altai-link: ${al.ok ? (al.started ? 'started' : 'running') : al.error}`);
     }
   } catch (err) {
     writeBridgeLog(`[applyPhone] failed on port ${p.port}: ${err.message}`);
@@ -4449,6 +4457,8 @@ async function applyPhone() {
 
 const TOR_BRIDGE_EXE = 'D:\\Capri\\tools\\tor\\tor\\tor.exe';
 const TOR_BRIDGE_ROOT = 'D:\\Capri\\tools\\tor-bridge';
+const ALTAI_LINK_EXE = 'D:\\Capri\\tools\\altai-link\\altai-link.exe';
+const ALTAI_LINK_ROOT = 'D:\\Capri\\tools\\altai-link';
 
 function writeBridgeLog(msg) {
   try {
@@ -4507,6 +4517,7 @@ async function checkAndHealPhoneBridge({ reason = 'periodic', forceRestartTor = 
       actions,
       phone: phoneBridge?.stats?.() || null,
       torBridge: torBridge.status({ root: TOR_BRIDGE_ROOT }),
+      altaiLink: require('./altai-link').status({ root: ALTAI_LINK_ROOT }),
     };
   } finally {
     bridgeHealBusy = false;
@@ -8548,6 +8559,7 @@ function main() {
     speech.stopWhisper();
     earsHost.stop();
     eyesHost.stop('quit'); // her eyes free Radeon 780M RAM
+    try { require('./altai-link').stop(); } catch {}
     inklingTurbo.stop('quit'); // turbo Inkling frees RTX 4060 VRAM
     voiceHost.stop(); // her voice frees the GPU
     comfy.stop(); // ComfyUI goes with her
