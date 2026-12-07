@@ -80,9 +80,26 @@ async function whisperText(wav, voice, { wake = false } = {}) {
 
 const usesOwnVoice = (voice) => (voice?.ttsEngine || 'altair') === 'altair';
 
-/** Her line, as mp3 bytes. Markdown and emoji are dropped: they'd be read out. */
-async function speak(text, voice) {
-  const input = String(text || '')
+/** Her line, as mp3 bytes. Markdown, emoji and [voice:...]/[react:...] tags are handled cleanly. */
+async function speak(text, voice, opts = {}) {
+  const dir = herVoice.presets.extractVoiceDirectives(text);
+  const clean = dir.text;
+  const speakOpts = {
+    timeoutMs: TTS_TIMEOUT_MS,
+    ...(opts?.seed !== undefined && { seed: opts.seed }),
+    ...((opts?.preset || dir.preset) && { preset: opts?.preset || dir.preset }),
+    ...(opts?.emotion && { emotion: opts.emotion }),
+    ...(opts?.branch && { branch: opts.branch }),
+    ...(opts?.mode && { mode: opts.mode }),
+    ...((opts?.reaction || dir.reaction) && { reaction: opts?.reaction || dir.reaction }),
+  };
+  if (usesOwnVoice(voice)) {
+    // numbers, dates, code and names as she should say them (voice/normalize.js); from tag-stripped raw text so it sees backticks
+    const spoken = speakable(clean).slice(0, MAX_SPOKEN * 2);
+    if (!spoken && !speakOpts.reaction) return null;
+    return new Uint8Array(await herVoice.toMp3(await herVoice.synth(spoken, voice, speakOpts)));
+  }
+  const input = clean
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/[*_`#>~|]/g, '')
     .replace(/\p{Extended_Pictographic}/gu, '')
@@ -90,12 +107,6 @@ async function speak(text, voice) {
     .trim()
     .slice(0, MAX_SPOKEN);
   if (!input) return null;
-  if (usesOwnVoice(voice)) {
-    // numbers, dates, code and names as she should say them (voice/normalize.js); from the raw text: it sees the backticks
-    const spoken = speakable(String(text || '')).slice(0, MAX_SPOKEN * 2);
-    if (!spoken) return null;
-    return new Uint8Array(await herVoice.toMp3(await herVoice.synth(spoken, voice, { timeoutMs: TTS_TIMEOUT_MS })));
-  }
   const res = await post(`${base(voice.ttsUrl)}/audio/speech`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -177,5 +188,9 @@ function stopWhisper() {
 
 const stopVoice = () => herVoice.stop();
 const usesIgpuVoice = (voice) => herVoice.usesIgpu(voice);
+const stripVoiceTags = (text) => herVoice.presets.stripVoiceTags(text);
 
-module.exports = { transcribe, hear, speak, stopVoice, usesIgpuVoice, sttError, ensureWhisper, stopWhisper, sttBase, usesEars, usesOwnVoice };
+module.exports = {
+  transcribe, hear, speak, stopVoice, usesIgpuVoice, sttError, ensureWhisper, stopWhisper, sttBase, usesEars, usesOwnVoice,
+  stripVoiceTags, voicePresets: herVoice.presets,
+};

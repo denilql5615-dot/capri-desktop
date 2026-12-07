@@ -2807,6 +2807,7 @@ function phonePersona(opts = {}) {
     runtimeInventoryNote(opts),
     cfg.userName ? `Пользователя зовут ${cfg.userName}.` : '',
     cfg.persona ? `Особые пожелания по стилю: ${cfg.persona}` : '',
+    opts.voice ? speech.voicePresets.promptHint({ includeIntimate: /^(nsfw|18\+|18\+ rp)$/i.test(String(opts.localMode || '')) }) : '',
 
     'Отвечай по-русски.',
   ].filter(Boolean).join('\n');
@@ -4038,7 +4039,7 @@ async function applyPhone() {
         });
         return { ok: saved.length > 0, branch: cleanBranch, saved };
       },
-      speak: (text) => speech.speak(text, config.load().voice),
+      speak: (text, opts) => speech.speak(text, config.load().voice, opts),
       event: (kind) => PHONE_REACT[kind] && sendCommand('phone', { kind: PHONE_REACT[kind] }),
       status: async () => {
         const [ram, gpu] = await Promise.all([
@@ -6970,9 +6971,9 @@ function registerIpc() {
     }
   });
   ipcMain.handle('voice:model', (_e, wanted) => switchSpokenModel(wanted));
-  ipcMain.handle('voice:speak', async (_e, text) => {
+  ipcMain.handle('voice:speak', async (_e, text, opts) => {
     const { voice } = config.load();
-    return speech.speak(text, voice).catch((err) => {
+    return speech.speak(text, voice, opts).catch((err) => {
       console.warn('[capri] voice:', err.message);
       return null; // her answer is in the panel anyway
     });
