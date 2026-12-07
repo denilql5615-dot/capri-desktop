@@ -21,6 +21,7 @@ const { MAX_UPLOAD_TOTAL_BYTES, extractDocumentText } = require('./hub-artifacts
 const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks } = require('./artifacts');
 const { createDocument } = require('./document-create');
 const videoEngine = require('./video-engine');
+const voicePresets = require('./voice/presets');
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHAT_IMAGES = 10; // pictures in one phone message (references for ComfyUI, Danyal 2026-11-26)
@@ -1627,9 +1628,16 @@ class PhoneBridge {
       if (req.method === 'POST' && url.pathname === '/speak') {
         const body = await this.readJson(req);
         const text = String(body.text || '').trim();
-        if (!text) return this.send(res, 400, { ok: false, error: 'Нужен текст для озвучки.' });
+        const speakOpts = {
+          ...(body.preset && { preset: body.preset }),
+          ...(body.emotion && { emotion: body.emotion }),
+          ...(body.reaction && { reaction: body.reaction }),
+          ...(body.branch && { branch: body.branch }),
+          ...(body.mode && { mode: body.mode }),
+        };
+        if (!text && !speakOpts.reaction) return this.send(res, 400, { ok: false, error: 'Нужен текст для озвучки.' });
         if (typeof this.d.speak !== 'function') return this.send(res, 503, { ok: false, error: 'Озвучка на ПК недоступна.' });
-        const data = await this.d.speak(text).catch((err) => {
+        const data = await this.d.speak(text, speakOpts).catch((err) => {
           console.warn('[altair] /speak error:', err?.message || err);
           return null;
         });
@@ -2424,6 +2432,7 @@ class PhoneBridge {
       useVault: flags.useVault !== false,
       requestedModel: flags.requestedModel,
       compact: compactChat,
+      voice: Boolean(flags.voice),
     }), PHONE_NOTE];
     baseSysParts.push('Поддерживай тему текущего диалога. Не упоминай личные факты, числа, расписание и технические детали из памяти без прямой связи с вопросом. Если данных не хватает, скажи об этом.');
     if (ephemeral) baseSysParts.push('Временный чат: не ссылайся на долговременную память и не сохраняй факты.');
@@ -2573,7 +2582,9 @@ class PhoneBridge {
         ...(flags.localMode && { localMode: flags.localMode }),
       };
       opts.onActivity = flags.onActivity;
-      if (typeof flags.onDelta === 'function') opts.onDelta = flags.onDelta;
+      const tagFilter = flags.voice && typeof flags.onDelta === 'function' ? voicePresets.createStreamTagFilter(flags.onDelta) : null;
+      const filteredOnDelta = tagFilter ? (delta) => tagFilter.push(delta) : flags.onDelta;
+      if (typeof filteredOnDelta === 'function') opts.onDelta = filteredOnDelta;
       if (typeof flags.onThinking === 'function') opts.onThinking = flags.onThinking;
       const requestSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
       const eyesCache = {};
@@ -2594,7 +2605,7 @@ class PhoneBridge {
             });
           },
           onActivity: flags.onActivity,
-          onDelta: flags.onDelta,
+          onDelta: filteredOnDelta,
           onStreamReset: flags.onStreamReset,
           parseUseTag: parseModelUseTag,
           stripUseTags: stripModelUseTags,
@@ -2602,6 +2613,7 @@ class PhoneBridge {
           signal: requestSignal,
         })
         : await this.d.chat(messages, requestSignal, opts);
+      tagFilter?.end();
       requestSignal.throwIfAborted();
       const brain = harnessRes?.brain;
       const context = harnessRes?.context;
@@ -2619,7 +2631,8 @@ class PhoneBridge {
         return { reply: 'Модель промолчала. Спроси ещё раз, покороче.', brain };
       }
       const verdictId = endBrainTurn({ ok: true });
-      const finalReplyText = reply || 'Готово.';
+      const vDir = voicePresets.extractVoiceDirectives(reply);
+      const finalReplyText = vDir.text || (vDir.reaction ? '…' : (reply || 'Готово.'));
       if (!isolated && flags.btw !== true && flags.history === undefined) {
         this.turns.push({ role: 'user', content: text }, { role: 'assistant', content: finalReplyText });
       }
@@ -2633,6 +2646,8 @@ class PhoneBridge {
       return {
         reply: finalReplyText,
         brain,
+        ...(vDir.preset && { voicePreset: vDir.preset }),
+        ...(vDir.reaction && { voiceReaction: vDir.reaction }),
         ...(thinking && { thinking }),
         context: contextStats,
         ...(toolImage && { image: toolImage }),
@@ -2673,10 +2688,14 @@ class PhoneBridge {
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
     const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools } = media ? await this.media(text, media, flags)
+    const { reply: rawReply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools, voicePreset, voiceReaction } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
-        || await this.reply(flags, signal);
+        || await this.reply({ ...flags, voice: Boolean(voice) }, signal);
     if (signal?.aborted) return CHAT_ABORTED;
+    const turnVoiceDir = voicePresets.extractVoiceDirectives(rawReply);
+    const chosenPreset = voicePreset || turnVoiceDir.preset || null;
+    const chosenReaction = voiceReaction || turnVoiceDir.reaction || null;
+    const reply = turnVoiceDir.text || (chosenReaction ? '…' : rawReply);
 
     // Временные чаты (ephemeral), приватный Vault (privateMode), 18+ (localOnly), btw и useVault: false не утекают в общий лог чатов
     if (brain !== 'error' && brain !== 'guard' && !isolated && !isBtw && flags.useVault !== false && !/^новый разговор/i.test(text)) {
@@ -2713,7 +2732,13 @@ class PhoneBridge {
       ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTools && { benchTools }),
     };
     if (voice && brain !== 'error') {
-      const data = await this.d.speak(reply).catch(() => null);
+      const speakText = chosenReaction && reply === '…' ? '' : reply;
+      const speakOpts = {
+        ...(chosenPreset && { preset: chosenPreset }),
+        ...(chosenReaction && { reaction: chosenReaction }),
+        branch: flags.localMode || (flags.privateMode ? 'private' : 'general'),
+      };
+      const data = await this.d.speak(speakText, speakOpts).catch(() => null);
       if (signal?.aborted) return CHAT_ABORTED;
       if (data) {
         const id = `${crypto.randomUUID().replace(/-/g, '')}.mp3`;

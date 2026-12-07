@@ -50,3 +50,114 @@ test('forSpeech: numbers, dates, units, times and code are said, not spelled', (
   assert.strictEqual(forSpeech('Сервер .107 и ПК.'), 'Сервер точка сто семь и пэ-ка.');
   assert.strictEqual(forSpeech('Список: 1) голос; 2) уши.'), 'Список: голос; уши.');
 });
+
+test('voice presets catalog: all 30 Samantha presets resolve by ID, family number, and RU/EN alias', () => {
+  const { presets } = voice;
+  assert.strictEqual(Object.keys(presets.PRESETS).length, 30);
+  assert.strictEqual(presets.resolvePreset('warm').id, 'warm');
+  assert.strictEqual(presets.resolvePreset('тепло').id, 'warm');
+  assert.strictEqual(presets.resolvePreset('ухмылка').id, 'smirk');
+  assert.strictEqual(presets.resolvePreset('03').id, 'smirk');
+  assert.strictEqual(presets.resolvePreset('18').id, 'angry');
+  assert.strictEqual(presets.resolvePreset('18+').id, 'desire');
+  assert.strictEqual(presets.resolvePreset('колкое').id, 'annoyed_yenn');
+  assert.strictEqual(presets.resolvePreset('смущение_робкое').id, 'embarrassment_shy');
+  assert.strictEqual(presets.resolvePreset('nonexistent_xyz'), null);
+
+  // If deployed on this machine, verify every single preset has both .wav and .txt on disk
+  const fs = require('node:fs');
+  if (fs.existsSync(presets.DEFAULTS.presetsDir)) {
+    const listed = voice.listPresets();
+    assert.strictEqual(listed.length, 30);
+    assert.strictEqual(listed.filter((p) => p.available).length, 30);
+  }
+});
+
+test('extractVoiceDirectives & createStreamTagFilter strip tags cleanly without touching normal brackets', () => {
+  const { presets } = voice;
+  const d1 = presets.extractVoiceDirectives('[react:вздох] [voice:ухмылка] Ну ты даёшь, конечно.');
+  assert.strictEqual(d1.preset, 'smirk');
+  assert.strictEqual(d1.reaction, 'sigh_breath');
+  assert.strictEqual(d1.text, 'Ну ты даёшь, конечно.');
+
+  const d2 = presets.extractVoiceDirectives('Проверь пункт [1] и [todo] в списке.');
+  assert.strictEqual(d2.preset, null);
+  assert.strictEqual(d2.reaction, null);
+  assert.strictEqual(d2.text, 'Проверь пункт [1] и [todo] в списке.');
+
+  // Streaming filter must never leak leading [voice:...] / [react:...] tokens
+  const chunks = [];
+  const filter = presets.createStreamTagFilter((c) => chunks.push(c));
+  for (const part of ['[voi', 'ce:warm]', ' [react:sigh]', ' Привет, ', 'как дела?']) filter.push(part);
+  filter.end();
+  assert.strictEqual(chunks.join(''), 'Привет, как дела?');
+
+  // Normal text passes straight through immediately on first chunk
+  const plain = [];
+  const f2 = presets.createStreamTagFilter((c) => plain.push(c));
+  f2.push('Обычный ответ');
+  assert.deepStrictEqual(plain, ['Обычный ответ']);
+});
+
+test('inferPreset: explicit override > Russian heuristics > branch bias > neutral', () => {
+  const { presets } = voice;
+  assert.strictEqual(presets.inferPreset('Обычная фраза', { preset: 'pride' }), 'pride');
+  assert.strictEqual(presets.inferPreset('Обычная фраза', { emotion: 'ревность' }), 'jealousy');
+  assert.strictEqual(presets.inferPreset('Тише, тише, я рядом, всё наладится.'), 'empathy');
+  assert.strictEqual(presets.inferPreset('Прости, это моя ошибка.'), 'guilt');
+  assert.strictEqual(presets.inferPreset('Хватит уже, меня это бесит!'), 'angry');
+  assert.strictEqual(presets.inferPreset('Слушай, я не осуждаю. Почти.'), 'smirk');
+  assert.strictEqual(presets.inferPreset('Просто скажи слово.', { branch: 'nsfw' }), 'desire');
+  assert.strictEqual(presets.inferPreset('Сервер отвечает на порту 8767.'), 'neutral');
+});
+
+test('reactions library & concatWav join 24 kHz mono WAVs with clean silence gap', () => {
+  const fs = require('node:fs');
+  const { presets, concatWav, parseWavPcm } = voice;
+
+  if (fs.existsSync(presets.DEFAULTS.reactionsDir)) {
+    const inv = voice.listReactions();
+    assert.strictEqual(inv.total, 189);
+    const r1 = presets.pickReaction('вздох');
+    const r2 = presets.pickReaction('sigh_breath');
+    assert.ok(r1 && r2);
+    assert.strictEqual(r1.kind, 'nonverbal');
+    assert.notStrictEqual(r1.name, r2.name, 'multi-item slot avoids immediate repeat');
+
+    const v1 = presets.pickReaction('flirt_tease');
+    assert.ok(v1 && v1.kind === 'verbal');
+  }
+
+  const makeWav = (samples, rate = 24000) => {
+    const pcm = Buffer.alloc(samples * 2);
+    const hdr = Buffer.alloc(44);
+    hdr.write('RIFF', 0, 'ascii');
+    hdr.writeUInt32LE(36 + pcm.length, 4);
+    hdr.write('WAVE', 8, 'ascii');
+    hdr.write('fmt ', 12, 'ascii');
+    hdr.writeUInt32LE(16, 16);
+    hdr.writeUInt16LE(1, 20);
+    hdr.writeUInt16LE(1, 22);
+    hdr.writeUInt32LE(rate, 24);
+    hdr.writeUInt32LE(rate * 2, 28);
+    hdr.writeUInt16LE(2, 32);
+    hdr.writeUInt16LE(16, 34);
+    hdr.write('data', 36, 'ascii');
+    hdr.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([hdr, pcm]);
+  };
+
+  const joined = concatWav(makeWav(2400), makeWav(4800), { gapMs: 100 });
+  const parsed = parseWavPcm(joined);
+  assert.ok(parsed);
+  assert.strictEqual(parsed.sampleRate, 24000);
+  assert.strictEqual(parsed.data.length, (2400 + 2400 + 4800) * 2);
+
+  // Mismatched sample rate falls back cleanly to speech WAV (wavB)
+  const wavB = makeWav(1200, 24000);
+  assert.strictEqual(concatWav(makeWav(1200, 16000), wavB), wavB);
+
+  const hint = presets.promptHint({ includeIntimate: true });
+  assert.ok(hint.includes('[voice:ID]') && hint.includes('[react:SLOT]'));
+  assert.ok(hint.length < 1400, `promptHint stays compact (${hint.length} chars)`);
+});

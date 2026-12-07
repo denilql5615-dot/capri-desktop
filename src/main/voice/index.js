@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
+const presets = require('./presets');
 
 const OLLAMA_LIB_DIR = path.join(process.env.LOCALAPPDATA || 'C:\\Users\\user\\AppData\\Local', 'Programs', 'Ollama', 'lib', 'ollama');
 const OLLAMA_VULKAN_DIR = path.join(OLLAMA_LIB_DIR, 'vulkan');
@@ -28,6 +29,8 @@ const DEFAULTS = {
   // reference itself (ICL) — closer timbre, its breathing and intonation (Danyal's pick, 2026-12-02)
   ttsMmprojFile: 'mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0-icl.gguf',
   ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
+  ttsPresetsDir: presets.DEFAULTS.presetsDir,
+  ttsReactionsDir: presets.DEFAULTS.reactionsDir,
   ttsSeed: 3, // the take Danyal liked best; a fixed seed keeps her delivery the same from line to line
   ttsPort: 8767,
   ttsIdleMin: 3,
@@ -42,7 +45,7 @@ let ready = null;
 let last = { ok: false, error: 'не запускалась' };
 let restarts = [];
 let idleTimer = null;
-let refCache = null;
+const refCache = new Map();
 let stopping = false;
 
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
@@ -120,14 +123,94 @@ function stop() {
   child = null; ready = null;
 }
 
-function reference(voice) {
-  const file = opt(voice, 'ttsRef');
+function reference(voice, fileOverride = null) {
+  const file = fileOverride || opt(voice, 'ttsRef');
   const stat = fs.statSync(file);
-  if (!refCache || refCache.file !== file || refCache.mtime !== stat.mtimeMs) {
+  const cached = refCache.get(file);
+  if (!cached || cached.mtime !== stat.mtimeMs) {
     const txt = file.replace(/\.wav$/i, '.txt');
-    refCache = { file, mtime: stat.mtimeMs, b64: fs.readFileSync(file).toString('base64'), text: fs.existsSync(txt) ? fs.readFileSync(txt, 'utf8').trim() : '' };
+    const entry = {
+      file,
+      mtime: stat.mtimeMs,
+      b64: fs.readFileSync(file).toString('base64'),
+      text: fs.existsSync(txt) ? fs.readFileSync(txt, 'utf8').trim() : '',
+    };
+    refCache.set(file, entry);
+    return entry;
   }
-  return refCache;
+  return cached;
+}
+
+/** Extract PCM fmt + data slice from a standard RIFF/WAVE buffer (handles extra metadata chunks). */
+function parseWavPcm(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let fmt = null;
+  let data = null;
+  let off = 12;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    const bodyStart = off + 8;
+    const bodyEnd = Math.min(buf.length, bodyStart + size);
+    if (id === 'fmt ' && bodyEnd - bodyStart >= 16) {
+      fmt = {
+        audioFormat: buf.readUInt16LE(bodyStart),
+        channels: buf.readUInt16LE(bodyStart + 2),
+        sampleRate: buf.readUInt32LE(bodyStart + 4),
+        bitsPerSample: buf.readUInt16LE(bodyStart + 14),
+      };
+    } else if (id === 'data') {
+      data = buf.subarray(bodyStart, bodyEnd);
+    }
+    off = bodyStart + size + (size & 1);
+  }
+  if (!fmt || !data || fmt.audioFormat !== 1) return null;
+  return { ...fmt, data };
+}
+
+/** Concatenate two PCM WAV buffers with a short silence gap; falls back to wavB if formats differ. */
+function concatWav(wavA, wavB, { gapMs = 120 } = {}) {
+  const a = parseWavPcm(wavA);
+  const b = parseWavPcm(wavB);
+  if (!a) return wavB;
+  if (!b) return wavA;
+  if (a.sampleRate !== b.sampleRate || a.channels !== b.channels || a.bitsPerSample !== b.bitsPerSample) {
+    return wavB;
+  }
+  const blockAlign = (a.channels * a.bitsPerSample) / 8;
+  const gapFrames = Math.max(0, Math.round((a.sampleRate * gapMs) / 1000));
+  const gapBuf = Buffer.alloc(gapFrames * blockAlign);
+  const dataSize = a.data.length + gapBuf.length + b.data.length;
+  const out = Buffer.alloc(44 + dataSize);
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + dataSize, 4);
+  out.write('WAVE', 8, 'ascii');
+  out.write('fmt ', 12, 'ascii');
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(a.channels, 22);
+  out.writeUInt32LE(a.sampleRate, 24);
+  out.writeUInt32LE(a.sampleRate * blockAlign, 28);
+  out.writeUInt16LE(blockAlign, 32);
+  out.writeUInt16LE(a.bitsPerSample, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(dataSize, 40);
+  a.data.copy(out, 44);
+  gapBuf.copy(out, 44 + a.data.length);
+  b.data.copy(out, 44 + a.data.length + gapBuf.length);
+  return out;
+}
+
+/** Load one instant WAV clip from the approved nonverbal/verbal reactions library. */
+function reactionWav(slotOrAlias, voice) {
+  const picked = presets.pickReaction(slotOrAlias, { reactionsDir: opt(voice, 'ttsReactionsDir') });
+  if (!picked) return null;
+  try {
+    return { wav: fs.readFileSync(picked.file), reaction: picked };
+  } catch {
+    return null;
+  }
 }
 
 /** Frames enough for the text with room to breathe, so a sentence never runs on into babble. */
@@ -136,16 +219,46 @@ function framesFor(text) {
   return Math.min(MAX_FRAMES, Math.ceil(sec * 1.8 * FRAMES_PER_SEC));
 }
 
-/** One line in her voice: WAV bytes (24 kHz mono). */
-async function synth(text, voice, { timeoutMs = 60000, seed } = {}) {
+/** One line in her voice: WAV bytes (24 kHz mono), with automatic emotional preset & optional reaction clip. */
+async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, branch, mode, reaction } = {}) {
+  const dir = presets.extractVoiceDirectives(text);
+  const spoken = dir.text;
+  const wantedReaction = reaction || dir.reaction;
+  const reactHit = wantedReaction ? reactionWav(wantedReaction, voice) : null;
+
+  // Reaction-only utterance (e.g. "[react:laugh_full]"): instant 0 ms clip, no llama-server needed.
+  if (!spoken && reactHit) {
+    last = { ...last, preset: null, reaction: reactHit.reaction.slot };
+    return reactHit.wav;
+  }
+  if (!spoken) throw new Error('voice: пустой текст для озвучки');
+
   if (!(await ensure(voice))) throw new Error(`voice: ${last.error}`);
-  const ref = reference(voice);
-  const body = { input: text, lang: 'ru', speaker_ref_b64: ref.b64, ...(ref.text && { speaker_ref_text: ref.text }),
-    n_predict: framesFor(text), response_format: 'wav', seed: seed ?? opt(voice, 'ttsSeed') };
-  const res = await fetch(`${url(voice)}/tts`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+  const presetId = dir.preset || presets.inferPreset(spoken, { preset, emotion, branch, mode });
+  const presetHit = presets.resolvePreset(presetId, { presetsDir: opt(voice, 'ttsPresetsDir'), requireFile: true });
+  const ref = reference(voice, presetHit?.file || null);
+
+  const body = {
+    input: spoken,
+    lang: 'ru',
+    speaker_ref_b64: ref.b64,
+    ...(ref.text && { speaker_ref_text: ref.text }),
+    n_predict: framesFor(spoken),
+    response_format: 'wav',
+    seed: seed ?? opt(voice, 'ttsSeed'),
+  };
+  const res = await fetch(`${url(voice)}/tts`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   armIdle(voice);
   if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
-  return Buffer.from(await res.arrayBuffer());
+  let wav = Buffer.from(await res.arrayBuffer());
+  if (reactHit) wav = concatWav(reactHit.wav, wav, { gapMs: 120 });
+  last = { ...last, preset: presetHit ? presetHit.id : 'default', reaction: reactHit?.reaction?.slot || null };
+  return wav;
 }
 
 /** WAV -> MP3 (what the chat window and the phone already play). */
@@ -159,4 +272,10 @@ function toMp3(wav, ffmpegBin = 'ffmpeg') {
 
 const status = () => ({ ...last, running: Boolean(child) });
 
-module.exports = { DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu };
+const listPresets = (voice) => presets.listPresets({ presetsDir: opt(voice, 'ttsPresetsDir') });
+const listReactions = (voice) => presets.listReactions({ reactionsDir: opt(voice, 'ttsReactionsDir') });
+
+module.exports = {
+  DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu,
+  presets, concatWav, parseWavPcm, reactionWav, listPresets, listReactions,
+};
