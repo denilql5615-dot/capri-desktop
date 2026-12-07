@@ -101,6 +101,67 @@ const LOCAL_MODEL_CATALOG = Object.freeze([
     defaultEffort: 'low',
     efforts: QWEN4_EFFORTS,
   },
+  // The same Qwen 4 on PolyStrata (UD-IQ2_XS, polystrata.js): ~3x faster on documents, picked by hand.
+  {
+    id: 'qwen4_poly',
+    family: 'qwen',
+    familyLabel: 'Qwen',
+    icon: 'qwen',
+    title: 'Qwen 4 · быстрый',
+    subtitle: 'PolyStrata IQ2 · эксперимент · 16K',
+    modelName: 'capri-qwen4-iq2:poly',
+    aliases: ['capri-qwen4-iq2:poly'],
+    role: 'auxiliary',
+    engine: 'polystrata',
+    defaultCtx: 16384,
+    useMmap: false,
+    retired: false,
+    auxiliary: true,
+    thinkingMode: 'effort',
+    thinkTrigger: 'api',
+    defaultEffort: 'low',
+    efforts: QWEN4_EFFORTS,
+  },
+  {
+    id: 'qwen4_poly32',
+    family: 'qwen',
+    familyLabel: 'Qwen',
+    icon: 'qwen',
+    title: 'Qwen 4 · быстрый 32K',
+    subtitle: 'PolyStrata IQ2 · эксперимент · 32K',
+    modelName: 'capri-qwen4-iq2:poly-32k',
+    aliases: ['capri-qwen4-iq2:poly-32k'],
+    role: 'auxiliary',
+    engine: 'polystrata',
+    defaultCtx: 32768,
+    useMmap: false,
+    retired: false,
+    auxiliary: true,
+    thinkingMode: 'effort',
+    thinkTrigger: 'api',
+    defaultEffort: 'low',
+    efforts: QWEN4_EFFORTS,
+  },
+  {
+    id: 'qwen4_poly64',
+    family: 'qwen',
+    familyLabel: 'Qwen',
+    icon: 'qwen',
+    title: 'Qwen 4 · быстрый 64K',
+    subtitle: 'PolyStrata IQ2 · эксперимент · 64K',
+    modelName: 'capri-qwen4-iq2:poly-64k',
+    aliases: ['capri-qwen4-iq2:poly-64k'],
+    role: 'auxiliary',
+    engine: 'polystrata',
+    defaultCtx: 65536,
+    useMmap: false,
+    retired: false,
+    auxiliary: true,
+    thinkingMode: 'effort',
+    thinkTrigger: 'api',
+    defaultEffort: 'low',
+    efforts: QWEN4_EFFORTS,
+  },
   {
     id: 'qwen36',
     family: 'qwen',
@@ -203,6 +264,9 @@ function findEntryByModelName(modelName) {
     if (normalizeName(item.modelName) === norm) return item;
     if (item.aliases.some((alias) => normalizeName(alias) === norm)) return item;
   }
+  if (/qwen4-iq2:poly-64k/i.test(norm)) return findEntryById('qwen4_poly64');
+  if (/qwen4-iq2:poly-32k/i.test(norm)) return findEntryById('qwen4_poly32');
+  if (/qwen4-iq2:poly/i.test(norm)) return findEntryById('qwen4_poly');
   if (/qwen4/i.test(norm)) return findEntryById('qwen4');
   if (/inkling.*heretic|unsloth\/inkling/i.test(norm)) return findEntryById('inkling_heretic');
   if (/inkling/i.test(norm)) return findEntryById('inkling');
@@ -286,6 +350,8 @@ function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = 
   };
 }
 
+const isQwen4 = (entry) => /^qwen4(?:_poly(?:32|64)?)?$/.test(entry?.id || '');
+
 function normalizeEffortForEntry(entry, rawEffort) {
   if (!entry || entry.thinkingMode === 'none') return null;
   const val = String(rawEffort ?? '').trim().toLowerCase();
@@ -297,8 +363,8 @@ function normalizeEffortForEntry(entry, rawEffort) {
   }
   const match = entry.efforts.find((e) => e.id === val);
   if (match) return match.id;
-  if (entry.id === 'qwen4' && val === 'off') return 'false';
-  if (entry.id === 'qwen4' && val === 'none') return 'false';
+  if (isQwen4(entry) && val === 'off') return 'false';
+  if (isQwen4(entry) && val === 'none') return 'false';
   if ((entry.id === 'inkling' || entry.id === 'inkling_heretic') && (val === 'false' || val === 'off' || val === '0')) return 'none';
   if ((entry.id === 'inkling' || entry.id === 'inkling_heretic') && val === 'max') return 'xhigh';
   return null;
@@ -312,7 +378,7 @@ function resolveThinkValue(modelName, effort) {
   if (entry.id === 'e4b' || entry.id === '26b') {
     return { trigger: 'gemma-token', value: normalized === 'true', enabled: normalized === 'true', effortId: normalized };
   }
-  if (entry.id === 'qwen4') {
+  if (isQwen4(entry)) {
     return {
       trigger: 'api',
       value: normalized === 'false' ? false : normalized,

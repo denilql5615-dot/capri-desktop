@@ -147,6 +147,8 @@ const brains = new brainsLib.Brains({
 });
 ollama.pin(brains.fast);
 ollama.pin(brains.main);
+// fast Qwen 4 (PolyStrata) went to sleep after 5 idle minutes: Inkling back on the RTX before the next live turn
+require('./polystrata').setOnIdleStop(() => ollama.warm(brains.fast, -1));
 ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
 ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
 if (DEV && process.env.CAPRI_BENCH_MODELS === '1') {
@@ -8561,6 +8563,7 @@ function main() {
     eyesHost.stop('quit'); // her eyes free Radeon 780M RAM
     try { require('./altai-link').stop(); } catch {}
     inklingTurbo.stop('quit'); // turbo Inkling frees RTX 4060 VRAM
+    try { require('./polystrata').stop('quit'); } catch {} // fast Qwen 4 too (its server takes the engine down)
     voiceHost.stop(); // her voice frees the GPU
     comfy.stop(); // ComfyUI goes with her
     phoneBridge?.stop();
