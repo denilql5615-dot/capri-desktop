@@ -179,9 +179,39 @@ function concatWav(wavA, wavB, { gapMs = 120 } = {}) {
     return wavB;
   }
   const blockAlign = (a.channels * a.bitsPerSample) / 8;
+  let aData = a.data;
+  // Match reaction clip loudness ~1.8 dB below main TTS speech + smooth cosine tail fade so splice is seamless
+  if (a.bitsPerSample === 16 && a.channels === 1 && aData.length >= 4 && b.data.length >= 4) {
+    const rmsOf = (buf) => {
+      let sum = 0;
+      const n = Math.floor(buf.length / 2);
+      for (let i = 0; i < n; i++) {
+        const s = buf.readInt16LE(i * 2) / 32768;
+        sum += s * s;
+      }
+      return Math.sqrt(sum / Math.max(1, n));
+    };
+    const rmsA = rmsOf(aData);
+    const rmsB = rmsOf(b.data);
+    if (rmsA > 0.002 && rmsB > 0.002) {
+      const gain = Math.max(0.25, Math.min(2.2, (rmsB * 0.81) / rmsA));
+      const n = Math.floor(aData.length / 2);
+      const fadeOut = Math.min(Math.floor(n / 3), Math.floor((a.sampleRate * 35) / 1000));
+      const scaled = Buffer.alloc(aData.length);
+      for (let i = 0; i < n; i++) {
+        let s = aData.readInt16LE(i * 2) * gain;
+        if (fadeOut > 1 && i >= n - fadeOut) {
+          const t = (i - (n - fadeOut)) / (fadeOut - 1);
+          s *= 0.5 * (1 + Math.cos(t * Math.PI));
+        }
+        scaled.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s))), i * 2);
+      }
+      aData = scaled;
+    }
+  }
   const gapFrames = Math.max(0, Math.round((a.sampleRate * gapMs) / 1000));
   const gapBuf = Buffer.alloc(gapFrames * blockAlign);
-  const dataSize = a.data.length + gapBuf.length + b.data.length;
+  const dataSize = aData.length + gapBuf.length + b.data.length;
   const out = Buffer.alloc(44 + dataSize);
   out.write('RIFF', 0, 'ascii');
   out.writeUInt32LE(36 + dataSize, 4);
@@ -196,9 +226,9 @@ function concatWav(wavA, wavB, { gapMs = 120 } = {}) {
   out.writeUInt16LE(a.bitsPerSample, 34);
   out.write('data', 36, 'ascii');
   out.writeUInt32LE(dataSize, 40);
-  a.data.copy(out, 44);
-  gapBuf.copy(out, 44 + a.data.length);
-  b.data.copy(out, 44 + a.data.length + gapBuf.length);
+  aData.copy(out, 44);
+  gapBuf.copy(out, 44 + aData.length);
+  b.data.copy(out, 44 + aData.length + gapBuf.length);
   return out;
 }
 
@@ -220,22 +250,30 @@ function framesFor(text) {
 }
 
 /** One line in her voice: WAV bytes (24 kHz mono), with automatic emotional preset & optional reaction clip. */
-async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, branch, mode, reaction } = {}) {
+async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, branch, mode, reaction, signal } = {}) {
+  signal?.throwIfAborted();
   const dir = presets.extractVoiceDirectives(text);
   const spoken = dir.text;
   const wantedReaction = reaction || dir.reaction;
-  const reactHit = wantedReaction ? reactionWav(wantedReaction, voice) : null;
 
   // Reaction-only utterance (e.g. "[react:laugh_full]"): instant 0 ms clip, no llama-server needed.
-  if (!spoken && reactHit) {
-    last = { ...last, preset: null, reaction: reactHit.reaction.slot };
-    return reactHit.wav;
+  if (!spoken && wantedReaction) {
+    const reactOnly = reactionWav(wantedReaction, voice);
+    if (reactOnly) {
+      last = { ...last, preset: null, reaction: reactOnly.reaction.slot };
+      return reactOnly.wav;
+    }
   }
   if (!spoken) throw new Error('voice: пустой текст для озвучки');
 
   if (!(await ensure(voice))) throw new Error(`voice: ${last.error}`);
+  signal?.throwIfAborted();
   const presetId = dir.preset || presets.inferPreset(spoken, { preset, emotion, branch, mode });
   const presetHit = presets.resolvePreset(presetId, { presetsDir: opt(voice, 'ttsPresetsDir'), requireFile: true });
+  const compatibleReaction = wantedReaction
+    ? presets.matchReactionToPreset(wantedReaction, presetId, { reactionsDir: opt(voice, 'ttsReactionsDir') })
+    : null;
+  const reactHit = compatibleReaction ? reactionWav(compatibleReaction, voice) : null;
   const ref = reference(voice, presetHit?.file || null);
 
   const body = {
@@ -247,11 +285,14 @@ async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, br
     response_format: 'wav',
     seed: seed ?? opt(voice, 'ttsSeed'),
   };
+  const reqSignal = signal
+    ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+    : AbortSignal.timeout(timeoutMs);
   const res = await fetch(`${url(voice)}/tts`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: reqSignal,
   });
   armIdle(voice);
   if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);

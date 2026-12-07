@@ -44,6 +44,13 @@ function add(store, message, now = Date.now()) {
   const thinking = typeof message?.thinking === 'string' ? message.thinking.trim().slice(0, 24000) : '';
   const model = typeof message?.model === 'string' && message.model.trim() ? message.model.trim().slice(0, 120) : '';
   const effort = typeof message?.effort === 'string' && message.effort.trim() ? message.effort.trim().slice(0, 32) : '';
+  const toolSteps = Array.isArray(message?.toolSteps) && message.toolSteps.length
+    ? message.toolSteps.slice(0, 24).map((s) => ({
+      label: String(s?.label || '').slice(0, 120),
+      state: String(s?.state || 'done').slice(0, 24),
+      ...(s?.target ? { target: String(s.target).slice(0, 120) } : {}),
+    })).filter((s) => s.label)
+    : null;
   last.messages.push({
     role: message.role,
     content,
@@ -51,6 +58,7 @@ function add(store, message, now = Date.now()) {
     ...(thinking && { thinking }),
     ...(model && { model }),
     ...(effort && { effort }),
+    ...(toolSteps?.length && { toolSteps }),
   });
   last.updated = now;
   if (store.chats.at(-1) !== last) store.chats.push(...store.chats.splice(store.chats.indexOf(last), 1)); // newest last

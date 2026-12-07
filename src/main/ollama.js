@@ -556,5 +556,6 @@ function screenModel(list = []) {
 
 const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '').trim();
 const visionPrompt = (text) => String(text || '');
+const isSidecarModel = (model) => inklingTurbo.isTargetModel(model) && inklingTurbo.available();
 
-module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };
+module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, isSidecarModel, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };

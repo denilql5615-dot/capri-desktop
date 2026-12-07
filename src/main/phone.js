@@ -18,10 +18,15 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { MAX_UPLOAD_TOTAL_BYTES, extractDocumentText } = require('./hub-artifacts');
-const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks } = require('./artifacts');
+const { registerArtifact, getArtifact, removeArtifact, mimeFor, extractLinks, artifactsDir } = require('./artifacts');
 const { createDocument } = require('./document-create');
 const videoEngine = require('./video-engine');
 const voicePresets = require('./voice/presets');
+const voiceStream = require('./voice/stream');
+const { CallEngine } = require('./call-engine');
+
+const CLOUD_CALL_MODEL_RE = /^(?:claude|codex|agy|antigravity|gemini|opus|sonnet|haiku|gpt[-_]|sol|astra|terra|luna|neon|hydrogen|argon|flash)(?:[:/\s-].*)?$/i;
+const isCloudCallModel = (model) => Boolean(model && CLOUD_CALL_MODEL_RE.test(String(model).trim()));
 
 const MAX_BODY = 64 * 1024;
 const MAX_CHAT_IMAGES = 10; // pictures in one phone message (references for ComfyUI, Danyal 2026-11-26)
@@ -447,6 +452,13 @@ class PhoneBridge {
     // the feed in the reply (2.9 part 3): kept apart from the model's context, read by GET /activity
     this.journal = deps.activityJournal || new ActivityJournal();
     this.liveActivity = new ActivityJournal();
+    this.callEngine = deps.callEngine || new CallEngine({
+      artifactsDir: deps.artifactsDir || artifactsDir,
+      registerArtifact: deps.registerArtifact || registerArtifact,
+      notesDir: deps.notesDir || null,
+      savePrivateVault: deps.saveCallPrivateTranscript || null,
+      onGeneralCheckpoint: deps.onCallGeneralCheckpoint || null,
+    });
     this.recentEvents = [];
     this.lastPingAt = 0;
     this.queue = Promise.resolve();
@@ -1647,6 +1659,72 @@ class PhoneBridge {
         this.pruneAudio();
         return this.send(res, 200, { ok: true, audio: `/audio/${id}` });
       }
+      if (req.method === 'POST' && url.pathname === '/call/start') {
+        const body = await this.readJson(req, MAX_BODY * 4);
+        const started = this.callEngine.start({
+          chatId: body.chatId,
+          mode: body.mode || 'chat',
+          privateMode: body.privateMode === true,
+          ephemeral: body.ephemeral === true,
+          model: body.model || 'auto',
+          effort: body.effort ?? null,
+          speed: body.speed ?? 1.0,
+          source: body.source || 'phone',
+          history: body.history,
+        });
+        return this.send(res, 200, started);
+      }
+      if (req.method === 'GET' && url.pathname === '/call/status') {
+        const callId = url.searchParams.get('callId') || '';
+        const snap = this.callEngine.snapshot(this.callEngine.get(callId));
+        if (!snap) return this.send(res, 404, { ok: false, error: 'Звонок не найден.' });
+        return this.send(res, 200, { ok: true, ...snap });
+      }
+      if (req.method === 'POST' && url.pathname === '/call/controls') {
+        const body = await this.readJson(req);
+        const session = this.callEngine.get(body.callId);
+        if (!session || session.endedAt) return this.send(res, 404, { ok: false, error: 'Звонок не активен.' });
+        if (body.model !== undefined && isCloudCallModel(body.model) && session.isolated) {
+          return this.send(res, 403, { ok: false, error: 'Облачные модели недоступны в изолированном режиме.' });
+        }
+        const snap = this.callEngine.updateControls(body.callId, body);
+        return this.send(res, 200, { ok: true, ...snap });
+      }
+      if (req.method === 'POST' && url.pathname === '/call/frame') {
+        const body = await this.readJson(req, 3 * 1024 * 1024);
+        const r = this.callEngine.pushFrame(body.callId, {
+          dataBase64: body.dataBase64 || body.data,
+          mime: body.mime,
+          source: body.source,
+          label: body.label,
+        });
+        return this.send(res, r.ok ? 200 : 400, r);
+      }
+      if (req.method === 'POST' && url.pathname === '/call/interrupt') {
+        const body = await this.readJson(req);
+        const r = this.callEngine.interrupt(body.callId);
+        return this.send(res, r.ok ? 200 : 404, r);
+      }
+      if (req.method === 'POST' && url.pathname === '/call/turn') {
+        const body = await this.readJson(req, 24 * 1024 * 1024);
+        return await this.handleCallTurn(req, res, body);
+      }
+      if (req.method === 'POST' && url.pathname === '/call/end') {
+        const body = await this.readJson(req);
+        const session = this.callEngine.get(body.callId);
+        const ended = await this.callEngine.end(body.callId);
+        if (ended?.ok && !ended.isolated && ended.turnsCount > 0) {
+          const savedId = this.d.log?.({
+            said: `Голосовой звонок (${ended.turnsCount} реплик, ${ended.durationSec} с)`,
+            answer: `Транскрипт сохранён: ${ended.filename}${ended.obsidianPath ? `\nObsidian: ${ended.obsidianPath}` : ''}`,
+            model: ended.model || 'auto',
+            via: session?.source === 'desktop' ? 'desktop' : 'phone',
+            chatId: ended.chatId || '',
+          });
+          if (savedId) ended.savedChatId = savedId;
+        }
+        return this.send(res, ended.ok ? 200 : 404, ended);
+      }
       if (req.method === 'GET' && url.pathname === '/status') {
         const s = await this.d.status?.();
         return this.send(res, 200, s || {});
@@ -2379,6 +2457,637 @@ class PhoneBridge {
     }
   }
 
+  /** Extract images, video storyboards+transcripts, and document text from call turn attachments (`body.images` + `body.files`). */
+  async extractCallTurnMedia(body = {}, session = null) {
+    const explicitImages = Array.isArray(body.images)
+      ? body.images.slice(0, 6).map((im) => ({
+        dataBase64: String(im?.dataBase64 || im?.data || (typeof im === 'string' ? im : '')).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, ''),
+        mime: im?.mime || 'image/jpeg',
+      })).filter((im) => im.dataBase64)
+      : [];
+    const extractedBlocks = [];
+    const files = Array.isArray(body.files) ? body.files : [];
+    for (const f of files.slice(0, MAX_CHAT_FILES + MAX_CHAT_IMAGES)) {
+      if (!f || typeof f.data !== 'string' || !f.data) continue;
+      const mime = String(f.mime || '');
+      const cleanB64 = String(f.data).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+      if (mime.startsWith('image/')) {
+        if (cleanB64 && explicitImages.length < MAX_CHAT_IMAGES) {
+          explicitImages.push({ dataBase64: cleanB64, mime });
+        }
+        continue;
+      }
+      const safeName = path.basename(String(f.name || 'file')).replace(/[<>|"\x00-\x1f?*\\/]/g, '_');
+      if (!safeName) continue;
+      const bytes = Buffer.from(cleanB64, 'base64');
+      const sizeMb = (bytes.length / 1048576).toFixed(1);
+      if (!bytes.length || bytes.length > MAX_CHAT_FILE_BYTES) {
+        extractedBlocks.push(`[Вложение: ${safeName} (${mime || 'файл'}, ${sizeMb} МБ) — слишком большое, не разбирала]`);
+        continue;
+      }
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capri-call-att-'));
+      const tmpFile = path.join(tmpDir, safeName);
+      try {
+        fs.writeFileSync(tmpFile, bytes);
+        const isAudio = AUDIO_RE.test(mime) || AUDIO_RE.test(safeName);
+        const isVideo = !isAudio && (VIDEO_RE.test(mime) || VIDEO_RE.test(safeName));
+        if (isAudio || isVideo) {
+          const parts = [`[Вложение: ${safeName} (${isVideo ? 'видео' : 'аудио'}, ${sizeMb} МБ)]`];
+          const customTrans = typeof this.d.transcribeMedia === 'function';
+          const identifyAllowed = !session?.isolated && !['private', 'nsfw', 'tor'].includes(String(session?.mode || ''));
+          const mediaRes = typeof this.d.analyzeVideo === 'function'
+            ? await this.d.analyzeVideo(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans, identifyAllowed }).catch(() => null)
+            : await videoEngine.analyzeLocalMedia(tmpFile, { audioOnly: isAudio, skipWhisper: customTrans }).catch(() => null);
+          if (isVideo && explicitImages.length < MAX_CHAT_IMAGES) {
+            let sheets = Array.isArray(mediaRes?.sheetsBase64) && mediaRes.sheetsBase64.length
+              ? mediaRes.sheetsBase64.slice(0, MAX_CHAT_IMAGES - explicitImages.length)
+              : [];
+            if (!sheets.length) sheets = await videoStills(tmpFile, Math.min(3, MAX_CHAT_IMAGES - explicitImages.length));
+            for (const s of sheets) {
+              if (s) explicitImages.push({ dataBase64: String(s).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, ''), mime: 'image/jpeg' });
+            }
+            if (sheets.length) {
+              const labels = Array.isArray(mediaRes?.sheetLabels) && mediaRes.sheetLabels.length
+                ? mediaRes.sheetLabels.join('; ')
+                : 'начало, середина, конец';
+              parts.push(`Контакт-листы кадров видео (${labels}) приложены картинками.`);
+            }
+          }
+          const tr = customTrans ? await this.d.transcribeMedia(tmpFile).catch(() => null) : null;
+          const speechText = (tr?.ok && tr.text) ? String(tr.text) : (mediaRes?.transcript || '');
+          if (speechText) {
+            const fit = videoEngine.fitTranscript(speechText, 4000);
+            parts.push(`Расшифровка речи:\n${fit.text}`);
+          }
+          const eventsText = videoEngine.formatAudioEvents(mediaRes?.audioEvents);
+          if (eventsText) parts.push(`Звуковая обстановка:\n${eventsText}`);
+          extractedBlocks.push(parts.join('\n'));
+        } else {
+          const { text: docText } = await extractDocumentText(tmpFile, { maxChars: 6000 });
+          extractedBlocks.push(docText ? `[Вложение: ${safeName}]\n${docText}` : `[Вложение: ${safeName} (${mime || 'файл'})]`);
+        }
+      } catch {
+        extractedBlocks.push(`[Вложение: ${safeName} — не удалось прочитать]`);
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+    return { explicitImages, extractedBlocks };
+  }
+
+  /** In-process call turn runner for Desktop IPC (streams text/activity/audio bytes directly without HTTP). */
+  async runCallTurn(body = {}, { signal = null, onEvent = () => {} } = {}) {
+    const session = this.callEngine.get(body.callId);
+    if (!session || session.endedAt) return { ok: false, error: 'Звонок не активен.' };
+
+    const rawText = String(body.text || '').trim().slice(0, 12000);
+    const activeModel = body.model !== undefined ? String(body.model || 'auto') : session.model;
+    const activeEffort = body.effort !== undefined ? body.effort : session.effort;
+    const speakerMuted = body.speakerMuted !== undefined ? Boolean(body.speakerMuted) : session.speakerMuted;
+    const useCloud = isCloudCallModel(activeModel);
+
+    if (useCloud && (session.isolated || this.d.externalBlocked?.(rawText))) {
+      return { ok: false, error: 'Облачные модели недоступны в изолированном режиме.' };
+    }
+    this.callEngine.updateControls(session.id, { model: activeModel, effort: activeEffort, speakerMuted });
+
+    const { explicitImages, extractedBlocks } = await this.extractCallTurnMedia(body, session);
+    const text = extractedBlocks.length
+      ? `${rawText ? `${rawText}\n\n` : ''}${extractedBlocks.join('\n\n')}`.slice(0, 16000)
+      : rawText;
+    const ringFrames = body.skipFrames === true
+      ? []
+      : this.callEngine.selectFramesForTurn(session.id, {
+        userText: text,
+        includeHistory: body.includeHistoryFrames === true,
+      });
+    const allImages = [...ringFrames, ...explicitImages].slice(0, 6);
+    const imageB64List = allImages.map((im) => (typeof im === 'string' ? im : im?.dataBase64 || '')).filter(Boolean);
+    if (!text && !imageB64List.length) return { ok: false, error: 'Пустой запрос.' };
+
+    const abort = new AbortController();
+    if (signal) signal.addEventListener('abort', () => abort.abort(), { once: true });
+
+    const voiceCfg = typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {};
+    let fillerTimer = null;
+    let fillerSent = false;
+    let firstSpeechEmitted = false;
+    const toolsUsed = [];
+    const activitySteps = new Map();
+    const recordActivityStep = (entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const toolName = entry.detail?.tool || entry.tool
+        || (typeof entry.id === 'string' && entry.id.startsWith('tool-') ? (entry.label || entry.name) : null)
+        || (['tool', 'connector', 'web', 'terminal', 'docker', 'file', 'media'].includes(entry.kind) ? (entry.label || entry.name || entry.kind) : null);
+      if (!toolName) return false;
+      if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName);
+      const key = entry.id || `${toolName}-${activitySteps.size}`;
+      activitySteps.set(key, {
+        id: key,
+        tool: toolName,
+        label: entry.label || entry.name || toolName,
+        state: entry.state || 'running',
+        target: entry.detail?.target || entry.detail?.input || '',
+      });
+      return true;
+    };
+
+    const cancelFiller = () => {
+      if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; }
+    };
+
+    const triggerFiller = async (kind) => {
+      if (speakerMuted || fillerSent || firstSpeechEmitted || abort.signal.aborted) return;
+      fillerSent = true;
+      cancelFiller();
+      try {
+        const f = await voiceStream.pickFillerMp3(voiceCfg, { kind });
+        if (!f || abort.signal.aborted || firstSpeechEmitted) return;
+        onEvent({
+          callId: session.id,
+          type: 'audio',
+          data: { index: -1, text: f.text, slot: f.slot, isFiller: true },
+          bytes: f.mp3,
+        });
+      } catch {}
+    };
+
+    const armFillerTimer = (kind) => {
+      if (speakerMuted || fillerSent || firstSpeechEmitted || fillerTimer) return;
+      fillerTimer = setTimeout(() => { void triggerFiller(kind); }, voiceStream.FILLER_DELAY_MS);
+      fillerTimer.unref?.();
+    };
+
+    const synthSentence = typeof this.d.synthCallSentence === 'function' ? this.d.synthCallSentence : null;
+    const vStream = speakerMuted
+      ? null
+      : voiceStream.createVoiceStream({
+        voice: voiceCfg,
+        branch: session.branch,
+        mode: session.mode,
+        signal: abort.signal,
+        ...(synthSentence && { synthSentence }),
+        onTextDelta: (cleanPiece) => onEvent({ callId: session.id, type: 'delta', data: { delta: cleanPiece } }),
+        onChunk: async (chunk) => {
+          firstSpeechEmitted = true;
+          cancelFiller();
+          onEvent({
+            callId: session.id,
+            type: 'audio',
+            data: {
+              index: chunk.index,
+              text: chunk.text,
+              preset: chunk.preset,
+              reaction: chunk.reaction,
+              isFiller: false,
+            },
+            bytes: chunk.mp3,
+          });
+        },
+      });
+
+    this.callEngine.attachActiveTurn(session.id, abort, vStream);
+
+    const onDelta = (delta) => {
+      if (abort.signal.aborted) return;
+      if (vStream) vStream.pushDelta(delta);
+      else onEvent({ callId: session.id, type: 'delta', data: { delta } });
+    };
+    const onThinking = (delta) => {
+      if (abort.signal.aborted) return;
+      onEvent({ callId: session.id, type: 'thinking', data: { delta } });
+      armFillerTimer('thinking');
+    };
+    const onActivity = (entry) => {
+      if (abort.signal.aborted) return;
+      if (recordActivityStep(entry)) {
+        onEvent({ callId: session.id, type: 'activity', data: entry });
+        armFillerTimer('tool');
+      }
+    };
+
+    try {
+      let result = null;
+      let isAgentTurn = false;
+      if (useCloud && typeof this.d.agentSend === 'function') {
+        isAgentTurn = true;
+        armFillerTimer('tool');
+        const agentProvider = activeModel.split(/[:/\s-]/)[0].toLowerCase();
+        const agentRes = await this.d.agentSend({
+          id: body.agentSessionId || session.agentSessionId || session.id,
+          agent: agentProvider,
+          model: activeModel,
+          effort: activeEffort,
+          text: text || 'Посмотри на прикреплённые кадры и объясни, что происходит.',
+          images: allImages,
+          history: session.history,
+          signal: abort.signal,
+          notifyActivity: onActivity,
+          onDelta,
+        });
+        const replyText = String(agentRes?.text || agentRes?.reply || '').trim();
+        if (replyText && !firstSpeechEmitted) vStream?.pushDelta(replyText);
+        result = {
+          reply: replyText || 'Готово.',
+          brain: activeModel,
+          artifacts: agentRes?.artifacts || [],
+          links: agentRes?.links || [],
+        };
+      } else {
+        const flags = parsePromptFlags(text || 'Посмотри на кадры и скажи, что видишь.', {
+          mode: session.mode,
+          privateMode: session.privateMode,
+          ephemeral: session.ephemeral,
+        });
+        if (activeModel && activeModel !== 'auto') flags.requestedModel = activeModel;
+        if (activeEffort !== undefined && activeEffort !== null) flags.effort = activeEffort;
+        flags.images = imageB64List;
+        flags.history = session.history;
+        flags.voice = true;
+        flags.liveCall = true;
+        flags._rawVoiceStream = Boolean(vStream);
+        flags.onDelta = onDelta;
+        flags.onThinking = onThinking;
+        flags.onActivity = onActivity;
+        result = await this.reply(flags, abort.signal);
+      }
+
+      cancelFiller();
+      const streamSummary = vStream ? await vStream.finish() : { chunksCount: 0, preset: null, reaction: null, aborted: abort.signal.aborted };
+      const interrupted = abort.signal.aborted || streamSummary.aborted;
+      const cleanReply = voicePresets.stripVoiceTags(result?.reply || '');
+      const recorded = this.callEngine.recordTurn(session.id, {
+        userText: text,
+        assistantText: cleanReply,
+        model: result?.brain || activeModel,
+        effort: activeEffort,
+        preset: result?.voicePreset || streamSummary.preset,
+        reaction: result?.voiceReaction || streamSummary.reaction,
+        tools: toolsUsed,
+        artifacts: result?.artifacts || [],
+        image: result?.image || null,
+        connectors: result?.connectors || [],
+        links: result?.links || [],
+        isAgent: isAgentTurn,
+        interrupted,
+        hadFrames: allImages.length,
+      });
+
+      // Persist harness/tool turns into chats.json immediately so the chat exists & shows tool work
+      let persistedInChat = false;
+      const stepsList = [...activitySteps.values()];
+      if (recorded?.showInChat && !session.isolated && !interrupted) {
+        const savedId = this.d.log?.({
+          said: text,
+          answer: cleanReply,
+          ...(result?.thinking && { thinking: result.thinking }),
+          ...(stepsList.length && { toolSteps: stepsList }),
+          model: result?.brain || activeModel,
+          via: session.source === 'desktop' ? 'desktop' : 'phone',
+          chatId: session.chatId || '',
+        });
+        if (savedId) {
+          persistedInChat = true;
+          if (!session.chatId) session.chatId = savedId;
+        }
+      }
+
+      const payload = {
+        ok: true,
+        callId: session.id,
+        reply: cleanReply,
+        brain: result?.brain || activeModel,
+        ...(result?.thinking && { thinking: result.thinking }),
+        preset: recorded?.preset || null,
+        reaction: recorded?.reaction || null,
+        showInChat: Boolean(recorded?.showInChat),
+        persisted: persistedInChat,
+        tools: toolsUsed,
+        steps: stepsList,
+        ...(result?.artifacts?.length && { artifacts: result.artifacts }),
+        ...(result?.image && { image: `/gallery/${result.image}` }),
+        ...(result?.links?.length && { links: result.links }),
+        ...(result?.connectors?.length && { connectors: result.connectors }),
+        interrupted,
+      };
+      onEvent({ callId: session.id, type: 'done', data: payload });
+      return payload;
+    } catch (err) {
+      cancelFiller();
+      vStream?.abort();
+      const isAbort = abort.signal.aborted || err?.name === 'AbortError';
+      if (isAbort) {
+        this.callEngine.recordTurn(session.id, {
+          userText: text,
+          assistantText: '',
+          model: activeModel,
+          interrupted: true,
+          hadFrames: allImages.length,
+        });
+      }
+      return { ok: false, interrupted: isAbort, error: isAbort ? 'Прервано пользователем.' : (err?.message || 'Ошибка звонка.') };
+    } finally {
+      this.callEngine.clearActiveTurn(session.id, abort);
+    }
+  }
+
+  async handleCallTurn(req, res, body = {}) {
+    const session = this.callEngine.get(body.callId);
+    if (!session || session.endedAt) return this.send(res, 404, { ok: false, error: 'Звонок не активен.' });
+
+    const rawText = String(body.text || '').trim().slice(0, 12000);
+    const activeModel = body.model !== undefined ? String(body.model || 'auto') : session.model;
+    const activeEffort = body.effort !== undefined ? body.effort : session.effort;
+    const speakerMuted = body.speakerMuted !== undefined ? Boolean(body.speakerMuted) : session.speakerMuted;
+    const useCloud = isCloudCallModel(activeModel);
+
+    if (useCloud && (session.isolated || this.d.externalBlocked?.(rawText))) {
+      return this.send(res, 403, { ok: false, error: 'Облачные модели недоступны в изолированном режиме.' });
+    }
+    this.callEngine.updateControls(session.id, { model: activeModel, effort: activeEffort, speakerMuted });
+
+    const { explicitImages, extractedBlocks } = await this.extractCallTurnMedia(body, session);
+    const text = extractedBlocks.length
+      ? `${rawText ? `${rawText}\n\n` : ''}${extractedBlocks.join('\n\n')}`.slice(0, 16000)
+      : rawText;
+    const ringFrames = body.skipFrames === true
+      ? []
+      : this.callEngine.selectFramesForTurn(session.id, {
+        userText: text,
+        includeHistory: body.includeHistoryFrames === true,
+      });
+    const allImages = [...ringFrames, ...explicitImages].slice(0, 6);
+    const imageB64List = allImages.map((im) => (typeof im === 'string' ? im : im?.dataBase64 || '')).filter(Boolean);
+    if (!text && !imageB64List.length) return this.send(res, 400, { ok: false, error: 'Пустой запрос.' });
+
+    const wantsStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+    let keepAlive = null;
+    const emit = (event, payload) => {
+      if (!wantsStream || res.destroyed || res.writableEnded) return;
+      try { res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`); } catch {}
+    };
+    if (wantsStream) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      keepAlive = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          try { res.write(': ping\n\n'); } catch {}
+        }
+      }, 15000);
+    }
+
+    const abort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
+
+    const voiceCfg = typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {};
+    const audioChunks = [];
+    let fillerTimer = null;
+    let fillerSent = false;
+    let firstSpeechEmitted = false;
+    const toolsUsed = [];
+    const activitySteps = new Map();
+    const recordActivityStep = (entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const toolName = entry.detail?.tool || entry.tool
+        || (typeof entry.id === 'string' && entry.id.startsWith('tool-') ? (entry.label || entry.name) : null)
+        || (['tool', 'connector', 'web', 'terminal', 'docker', 'file', 'media'].includes(entry.kind) ? (entry.label || entry.name || entry.kind) : null);
+      if (!toolName) return false;
+      if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName);
+      const key = entry.id || `${toolName}-${activitySteps.size}`;
+      activitySteps.set(key, {
+        id: key,
+        tool: toolName,
+        label: entry.label || entry.name || toolName,
+        state: entry.state || 'running',
+        target: entry.detail?.target || entry.detail?.input || '',
+      });
+      return true;
+    };
+
+    const cancelFiller = () => {
+      if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; }
+    };
+
+    const storeAudio = (mp3) => {
+      const id = `${crypto.randomUUID().replace(/-/g, '')}.mp3`;
+      this.audio.set(id, { data: mp3, at: Date.now() });
+      this.pruneAudio();
+      return `/audio/${id}`;
+    };
+
+    const triggerFiller = async (kind) => {
+      if (speakerMuted || fillerSent || firstSpeechEmitted || abort.signal.aborted) return;
+      fillerSent = true;
+      cancelFiller();
+      try {
+        const f = await voiceStream.pickFillerMp3(voiceCfg, { kind });
+        if (!f || abort.signal.aborted || firstSpeechEmitted) return;
+        const audioUrl = storeAudio(f.mp3);
+        const chunkMeta = { index: -1, url: audioUrl, text: f.text, slot: f.slot, isFiller: true };
+        audioChunks.push(chunkMeta);
+        emit('audio', chunkMeta);
+      } catch {}
+    };
+
+    const armFillerTimer = (kind) => {
+      if (speakerMuted || fillerSent || firstSpeechEmitted || fillerTimer) return;
+      fillerTimer = setTimeout(() => { void triggerFiller(kind); }, voiceStream.FILLER_DELAY_MS);
+      fillerTimer.unref?.();
+    };
+
+    const synthSentence = typeof this.d.synthCallSentence === 'function'
+      ? this.d.synthCallSentence
+      : null;
+
+    const vStream = speakerMuted
+      ? null
+      : voiceStream.createVoiceStream({
+        voice: voiceCfg,
+        branch: session.branch,
+        mode: session.mode,
+        signal: abort.signal,
+        ...(synthSentence && { synthSentence }),
+        onTextDelta: (cleanPiece) => emit('delta', { delta: cleanPiece }),
+        onChunk: async (chunk) => {
+          firstSpeechEmitted = true;
+          cancelFiller();
+          const audioUrl = storeAudio(chunk.mp3);
+          const meta = {
+            index: chunk.index,
+            url: audioUrl,
+            text: chunk.text,
+            preset: chunk.preset,
+            reaction: chunk.reaction,
+            isFiller: false,
+          };
+          audioChunks.push(meta);
+          emit('audio', meta);
+        },
+      });
+
+    this.callEngine.attachActiveTurn(session.id, abort, vStream);
+
+    const onDelta = (delta) => {
+      if (abort.signal.aborted) return;
+      if (vStream) vStream.pushDelta(delta);
+      else emit('delta', { delta });
+    };
+    const onThinking = (delta) => {
+      if (abort.signal.aborted) return;
+      emit('thinking', { delta });
+      armFillerTimer('thinking');
+    };
+    const onActivity = (entry) => {
+      if (abort.signal.aborted) return;
+      if (recordActivityStep(entry)) {
+        emit('activity', entry);
+        armFillerTimer('tool');
+      }
+    };
+
+    try {
+      let result = null;
+      let isAgentTurn = false;
+      if (useCloud && typeof this.d.agentSend === 'function') {
+        isAgentTurn = true;
+        armFillerTimer('tool');
+        const agentProvider = activeModel.split(/[:/\s-]/)[0].toLowerCase();
+        const agentRes = await this.d.agentSend({
+          id: body.agentSessionId || session.agentSessionId || session.id,
+          agent: agentProvider,
+          model: activeModel,
+          effort: activeEffort,
+          text: text || 'Посмотри на прикреплённые кадры и объясни, что происходит.',
+          images: allImages,
+          history: session.history,
+          signal: abort.signal,
+          notifyActivity: onActivity,
+          onDelta,
+        });
+        const replyText = String(agentRes?.text || agentRes?.reply || '').trim();
+        if (replyText && !audioChunks.some((c) => !c.isFiller)) {
+          vStream?.pushDelta(replyText);
+        }
+        result = {
+          reply: replyText || 'Готово.',
+          brain: activeModel,
+          artifacts: agentRes?.artifacts || [],
+          links: agentRes?.links || [],
+        };
+      } else {
+        const flags = parsePromptFlags(text || 'Посмотри на кадры и скажи, что видишь.', {
+          mode: session.mode,
+          privateMode: session.privateMode,
+          ephemeral: session.ephemeral,
+        });
+        if (activeModel && activeModel !== 'auto') flags.requestedModel = activeModel;
+        if (activeEffort !== undefined && activeEffort !== null) flags.effort = activeEffort;
+        flags.images = imageB64List;
+        flags.history = session.history;
+        flags.voice = true;
+        flags.liveCall = true;
+        flags._rawVoiceStream = Boolean(vStream);
+        flags.onDelta = onDelta;
+        flags.onThinking = onThinking;
+        flags.onActivity = onActivity;
+        result = await this.reply(flags, abort.signal);
+      }
+
+      cancelFiller();
+      const streamSummary = vStream ? await vStream.finish() : { chunksCount: 0, preset: null, reaction: null, aborted: abort.signal.aborted };
+      const interrupted = abort.signal.aborted || streamSummary.aborted;
+      const cleanReply = voicePresets.stripVoiceTags(result?.reply || '');
+      const recorded = this.callEngine.recordTurn(session.id, {
+        userText: text,
+        assistantText: cleanReply,
+        model: result?.brain || activeModel,
+        effort: activeEffort,
+        preset: result?.voicePreset || streamSummary.preset,
+        reaction: result?.voiceReaction || streamSummary.reaction,
+        tools: toolsUsed,
+        artifacts: result?.artifacts || [],
+        image: result?.image || null,
+        connectors: result?.connectors || [],
+        links: result?.links || [],
+        isAgent: isAgentTurn,
+        interrupted,
+        hadFrames: allImages.length,
+      });
+
+      let persistedInChat = false;
+      const stepsList = [...activitySteps.values()];
+      if (recorded?.showInChat && !session.isolated && !interrupted) {
+        const savedId = this.d.log?.({
+          said: text,
+          answer: cleanReply,
+          ...(result?.thinking && { thinking: result.thinking }),
+          ...(stepsList.length && { toolSteps: stepsList }),
+          model: result?.brain || activeModel,
+          via: session.source === 'desktop' ? 'desktop' : 'phone',
+          chatId: session.chatId || '',
+        });
+        if (savedId) {
+          persistedInChat = true;
+          if (!session.chatId) session.chatId = savedId;
+        }
+      }
+
+      const payload = {
+        ok: true,
+        callId: session.id,
+        reply: cleanReply,
+        brain: result?.brain || activeModel,
+        ...(result?.thinking && { thinking: result.thinking }),
+        preset: recorded?.preset || null,
+        reaction: recorded?.reaction || null,
+        showInChat: Boolean(recorded?.showInChat),
+        persisted: persistedInChat,
+        tools: toolsUsed,
+        steps: stepsList,
+        ...(result?.artifacts?.length && { artifacts: result.artifacts }),
+        ...(result?.image && { image: `/gallery/${result.image}` }),
+        ...(result?.links?.length && { links: result.links }),
+        ...(result?.connectors?.length && { connectors: result.connectors }),
+        interrupted,
+        audioChunks,
+      };
+      if (wantsStream) {
+        emit('done', payload);
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } else {
+        this.send(res, 200, payload);
+      }
+    } catch (err) {
+      cancelFiller();
+      vStream?.abort();
+      const isAbort = abort.signal.aborted || err?.name === 'AbortError';
+      if (isAbort) {
+        this.callEngine.recordTurn(session.id, {
+          userText: text,
+          assistantText: '',
+          model: activeModel,
+          interrupted: true,
+          hadFrames: allImages.length,
+        });
+      }
+      const errPayload = { ok: false, interrupted: isAbort, error: isAbort ? 'Прервано пользователем.' : (err?.message || 'Ошибка звонка.') };
+      if (wantsStream) {
+        emit(isAbort ? 'done' : 'error', errPayload);
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } else {
+        this.send(res, isAbort ? 200 : 500, errPayload);
+      }
+    } finally {
+      if (keepAlive) clearInterval(keepAlive);
+      this.callEngine.clearActiveTurn(session.id, abort);
+    }
+  }
+
   async media(text, kind, opts = {}) {
     try {
       const said = await this.d.photo(text, kind, opts.ephemeral ? [] : (opts.history ?? this.turns).slice(-4));
@@ -2420,9 +3129,9 @@ class PhoneBridge {
     const needsHeavyTools = Boolean(
       flags.images?.length
       || skillMode === 'task'
-      || /(?:penpot|пенпот|presenton|презентон|docker|докер|контейнер|комфи|comfy|lora|лора|нарисуй|сгенерируй|картинк|скрин|экран|вкладк|браузер|скачай|видео|файл|каталог|папк|kensaku|документ|docx|xlsx|pptx|pdf|powershell|терминал|скрипт|телефон|shizuku|буфер|почт|письм|календар|http:\/\/|https:\/\/|[a-z]:\\|\/[a-z])/i.test(text)
+      || /(?:penpot|пенпот|presenton|презентон|docker|докер|контейнер|комфи|comfy|lora|лора|нарисуй|сгенерируй|картинк|скрин|экран|вкладк|браузер|скачай|видео|файл|каталог|папк|kensaku|документ|docx|xlsx|pptx|pdf|powershell|терминал|скрипт|телефон|shizuku|буфер|почт|письм|календар|(?:fresh|фреш)[\s-]*(?:r[cs]{1,2}|р[ср]{1,2})?|рсс|ррс|rss|новост|лент|подписк|wger|тренировк|opennotebook|ноутбук|kiwix|кивикс|nomad|http:\/\/|https:\/\/|[a-z]:\\|\/[a-z])/i.test(text)
     );
-    const compactChat = skillMode === 'chat' && !needsHeavyTools;
+    const compactChat = ['chat', 'nsfw', 'private'].includes(skillMode) && !needsHeavyTools;
 
     const baseSysParts = [this.d.persona({
       isolated,
@@ -2433,6 +3142,7 @@ class PhoneBridge {
       requestedModel: flags.requestedModel,
       compact: compactChat,
       voice: Boolean(flags.voice),
+      liveCall: Boolean(flags.liveCall),
     }), PHONE_NOTE];
     baseSysParts.push('Поддерживай тему текущего диалога. Не упоминай личные факты, числа, расписание и технические детали из памяти без прямой связи с вопросом. Если данных не хватает, скажи об этом.');
     if (ephemeral) baseSysParts.push('Временный чат: не ссылайся на долговременную память и не сохраняй факты.');
@@ -2582,7 +3292,9 @@ class PhoneBridge {
         ...(flags.localMode && { localMode: flags.localMode }),
       };
       opts.onActivity = flags.onActivity;
-      const tagFilter = flags.voice && typeof flags.onDelta === 'function' ? voicePresets.createStreamTagFilter(flags.onDelta) : null;
+      const tagFilter = flags.voice && !flags._rawVoiceStream && typeof flags.onDelta === 'function'
+        ? voicePresets.createStreamTagFilter(flags.onDelta)
+        : null;
       const filteredOnDelta = tagFilter ? (delta) => tagFilter.push(delta) : flags.onDelta;
       if (typeof filteredOnDelta === 'function') opts.onDelta = filteredOnDelta;
       if (typeof flags.onThinking === 'function') opts.onThinking = flags.onThinking;
