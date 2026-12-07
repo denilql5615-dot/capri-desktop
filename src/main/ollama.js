@@ -4,6 +4,19 @@ const { execFile } = require('node:child_process');
 const { isAuxiliaryModel } = require('./phone-model');
 const { findEntryByModelName, resolveThinkValue } = require('./local-catalog');
 const inklingTurbo = require('./inkling-turbo');
+const polystrata = require('./polystrata');
+
+// The RTX holds one heavy engine at a time. Before PolyStrata (fast Qwen 4) starts: Inkling Turbo and every
+// Ollama model go to sleep. Before anything else runs on the GPU: PolyStrata goes to sleep (and its process is
+// waited out, so the next model meets a free card).
+async function freeGpuForPolystrata() {
+  await inklingTurbo.sleep('polystrata').catch(() => {});
+  const names = (await loadedModels()) || [];
+  await Promise.all(names.map(unload));
+}
+async function sleepPolystrata(reason) {
+  if (polystrata.isRunning()) await polystrata.sleep(reason).catch(() => {});
+}
 
 // Talking to her: a local model through Ollama (https://ollama.com). Done from here, not from
 // the overlay's page, which can't reach other local ports. Everything stays on this machine
@@ -77,7 +90,9 @@ async function models() {
   if (!res.ok) throw await failure(res);
   const { models: list = [] } = await res.json();
   for (const m of list) known.set(m.name, { cloud: Boolean(m.remote_host), thinking: Boolean(m.capabilities?.includes('thinking')) });
-  return list.map((m) => m.name);
+  const names = list.map((m) => m.name);
+  for (const extra of polystrata.installedNames()) if (!names.includes(extra)) names.push(extra);
+  return names;
 }
 
 // Run on Ollama's servers rather than this PC
@@ -184,6 +199,10 @@ async function freeModels() {
 // A 26B one is never loaded ahead: it comes only when asked for (brains.js).
 function warm(model, keepAlive = '5m', { explicit = false } = {}) {
   if (!model || isCloud(model) || (!explicit && (/26b/i.test(model) || isAuxiliaryModel(model)))) return;
+  if (polystrata.isTargetModel(model)) {
+    return polystrata.ensure({ model, onBeforeStart: freeGpuForPolystrata }).catch(() => {});
+  }
+  if (polystrata.isRunning()) return sleepPolystrata(`warm:${model}`).then(() => warm(model, keepAlive, { explicit }));
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.ensure({
       onBeforeStart: async () => {
@@ -239,6 +258,7 @@ function trimHeavyWorkingSet({ minBytes = 2 * 1024 * 1024 * 1024, force = false 
 // Free its VRAM before loading another large local model.
 async function unload(model) {
   if (!model || isCloud(model)) return true;
+  if (polystrata.isTargetModel(model)) return polystrata.sleep('unload').then(() => true).catch(() => false);
   if (inklingTurbo.isTargetModel(model)) {
     await inklingTurbo.sleep('unload').catch(() => {});
   }
@@ -262,6 +282,7 @@ async function loadedModels(signal) {
 // for something else (comfy.js). They load again by themselves on the next message.
 async function unloadAll() {
   await inklingTurbo.sleep('unload-all').catch(() => {});
+  await sleepPolystrata('unload-all');
   const names = (await loadedModels()) || [];
   await Promise.all(names.map(unload));
   return names;
@@ -307,6 +328,19 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
   const effectivePredict = dispatch.thinkingActive
     ? (numPredict > 0 && numPredict < 4096 ? 4096 : (isCloud(model) && numPredict === 240 ? 1200 : numPredict))
     : numPredict;
+  if (polystrata.isTargetModel(model)) {
+    return polystrata.chatTurn({
+      model,
+      messages,
+      tools,
+      numPredict: effectivePredict,
+      think: dispatch.effortId !== undefined ? dispatch.effortId : think,
+      onUsage: (u) => { lastUsage = u; try { onUsage?.(u); } catch {} },
+      onThinking,
+      onBeforeStart: freeGpuForPolystrata,
+    }, onDelta, signal);
+  }
+  if (!isCloud(model)) await sleepPolystrata(`chat:${model}`);
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     const turboThink = dispatch.effortId !== undefined ? dispatch.effortId : think;
     const res = await inklingTurbo.chatTurn({
@@ -435,6 +469,10 @@ async function chat(opts, onDelta = () => {}, signal) {
 // One step of a task (agent.js): her answer as JSON held to `schema`. Not streamed, no thinking aloud
 // (it would eat the turn); a long context, as the snapshots pile up.
 async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict = 400, think, numCtx = null, retryDelayMs = 1200 }, signal) {
+  if (polystrata.isTargetModel(model)) {
+    return polystrata.jsonChat({ model, messages, schema, temperature, numPredict, onBeforeStart: freeGpuForPolystrata }, signal);
+  }
+  if (!isCloud(model)) await sleepPolystrata(`json:${model}`);
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.jsonChat({
       model, messages, schema, temperature, numPredict,
@@ -467,6 +505,8 @@ async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict
 // A few tokens with how sure the model was of each (her router, router.js): { content, logprobs }.
 // No thinking; her usual context, so she isn't loaded again between chat turns.
 async function pick({ model, messages, numPredict = 8, topLogprobs = 10, numCtx = null, retryDelayMs = 1200 }, signal) {
+  if (polystrata.isTargetModel(model)) throw new Error('PolyStrata пока не отдаёт вероятности токенов: pick только на Inkling Turbo или Ollama.');
+  if (!isCloud(model)) await sleepPolystrata(`pick:${model}`);
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.pick({
       model, messages, numPredict, topLogprobs,
@@ -556,6 +596,6 @@ function screenModel(list = []) {
 
 const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '').trim();
 const visionPrompt = (text) => String(text || '');
-const isSidecarModel = (model) => inklingTurbo.isTargetModel(model) && inklingTurbo.available();
+const isSidecarModel = (model) => (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) || polystrata.isTargetModel(model);
 
 module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, isSidecarModel, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };
