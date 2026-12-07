@@ -165,6 +165,7 @@ async function ensure({ profile: profileOverride, onBeforeStart } = {}) {
     '-ub', '512',
     '-t', '8',
     '-ot', prof.ot,
+    '-lm', 'none', // avoid keeping a duplicate ~5.4 GB memory-mapped copy of CUDA0 weights in CPU RAM
   ];
 
   const t0 = Date.now();

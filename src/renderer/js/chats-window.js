@@ -9,6 +9,7 @@ import { renderArtifacts, guessKindFromName, splitMediaSegments } from './artifa
 import { openStylesLibrary } from './styles-library.js';
 import { brandSvg } from './brand-logos.js';
 import { speechParts } from './listen.js';
+import { initDesktopLiveCall } from './call-ui.js';
 import {
   attachSlashMenu,
   openCatalogModal,
@@ -492,6 +493,15 @@ function line(role, content, at, q, isolated = false, meta = null) {
     const pill = button(label, 'line__think-pill', () => openThinkModal(thinkText, meta));
     item.append(pill);
   }
+  if (role === 'assistant' && Array.isArray(meta?.toolSteps) && meta.toolSteps.length) {
+    const strip = el('div', 'call-steps-strip');
+    for (const st of meta.toolSteps) {
+      const chip = el('span', `call-step-chip is-${st.state || 'done'}`);
+      chip.textContent = st.target ? `${st.label} · ${String(st.target).slice(0, 40)}` : st.label;
+      strip.append(chip);
+    }
+    item.append(strip);
+  }
   if (isolated) {
     const text = el('p', 'line__text');
     text.append(marked(content, q));
@@ -600,12 +610,24 @@ function renderLog({ keepScroll = false } = {}) {
   // an old chat: your message would go elsewhere, so it asks to continue this one first
   $('.log__resume').hidden = !chat || chat.id === live;
   const turn = toolTurns.get(toolKey());
-  const messages = separate ? [turn?.question, turn?.answer].filter(Boolean) : chat?.messages || [];
+  const activeCallId = liveCall?.isActive?.() ? liveCall.getCallId?.() : null;
+  const renderedTranscriptIds = new Set(callFeedItems.filter((x) => x.kind === 'transcript' && x.callId).map((x) => x.callId));
+  const rawMessages = separate ? [turn?.question, turn?.answer].filter(Boolean) : chat?.messages || [];
+  const messages = rawMessages.filter((m) => {
+    if (!m?.callSummaryId) return true;
+    if (activeCallId && m.callSummaryId === activeCallId) return false;
+    if (renderedTranscriptIds.has(m.callSummaryId)) return false;
+    return true;
+  });
   const plainText = separate && !['research', 'search'].includes(chatMode);
   const lines = messages.map((m) => line(m.role, m.content, m.at, q, plainText, m));
   // her answer coming, under the live chat (or the new one)
   if (!separate && busy && (streamed || streamedThinking) && (current === live || (!current && !live))) {
     lines.push(line('assistant', streamed || '', null, '', false, streamedThinking ? { thinking: streamedThinking } : null));
+  }
+  // Live Call dividers, live harness step cards, and transcript cards stay visible across renderLog() refreshes
+  if ((callFeedItems.length || callLiveSteps.size) && (liveCall?.isActive?.() || callFeedChatId === (current || ''))) {
+    for (const node of buildCallFeedNodes()) lines.push(node);
   }
   const isEmpty = lines.length === 0;
   const logMain = linesEl.closest('.log');
@@ -1394,6 +1416,17 @@ composeEl.addEventListener('submit', async (e) => {
     return;
   }
 
+  // If a Live Call is active in this chat, typing routes directly into the call turn (text + voice in one flow)
+  if (liveCall?.isActive?.()) {
+    if (!text && !attachedImages.length) return;
+    input.value = '';
+    const imgs = attachedImages.map((im) => ({ dataBase64: im.data, mime: im.mime }));
+    attachedImages = [];
+    renderControls();
+    await liveCall.sendTurn(text, imgs);
+    return;
+  }
+
   if (active) {
     if (!text) {
       triggerStopActive();
@@ -1739,9 +1772,13 @@ function renderLocalPopover() {
     nodes.push(row);
   }
 
-  if (activeModel && activeModel.selectable) {
-    const curEffort = localCatalog.efforts?.[activeModel.id] ?? activeModel.defaultEffort;
-    const effortBox = buildEffortBox(activeModel, curEffort);
+  const allSelectable = families.flatMap((f) => f.models || []).filter((m) => m.selectable);
+  const effortTarget = (activeModel && activeModel.selectable)
+    ? activeModel
+    : (isAuto ? (allSelectable.find((m) => m.id === 'inkling') || allSelectable[0]) : null);
+  if (effortTarget) {
+    const curEffort = localCatalog.efforts?.[effortTarget.id] ?? effortTarget.defaultEffort;
+    const effortBox = buildEffortBox(effortTarget, curEffort);
     if (effortBox) nodes.push(el('div', 'gem-popover__divider'), effortBox);
   }
   localModelPop.replaceChildren(...nodes);
@@ -1765,6 +1802,158 @@ if (localModelBtn) {
 }
 if (typeof host?.chatsLocalCatalog === 'function') host.chatsLocalCatalog().then(applyLocalCatalog).catch(() => {});
 if (typeof host?.onLocalCatalogChanged === 'function') host.onLocalCatalogChanged(applyLocalCatalog);
+
+const callFeedItems = [];
+const callLiveSteps = new Map();
+let callFeedChatId = '';
+
+function buildCallFeedNodes() {
+  const out = [];
+  for (const item of callFeedItems) {
+    if (item.kind === 'divider') {
+      const li = document.createElement('li');
+      li.className = 'call-divider';
+      li.textContent = item.label;
+      out.push(li);
+    } else if (item.kind === 'tool') {
+      if (item.userText) {
+        const u = document.createElement('li');
+        u.className = 'line line--you';
+        u.textContent = item.userText;
+        out.push(u);
+      }
+      const a = document.createElement('li');
+      a.className = 'line line--her';
+      if (item.steps?.length || item.tools?.length) {
+        const strip = document.createElement('div');
+        strip.className = 'call-steps-strip';
+        const list = item.steps?.length ? item.steps : item.tools.map((name) => ({ label: name, state: 'done' }));
+        for (const st of list) {
+          const chip = document.createElement('span');
+          chip.className = `call-step-chip is-${st.state || 'done'}`;
+          chip.textContent = st.target ? `${st.label} · ${String(st.target).slice(0, 40)}` : st.label;
+          strip.appendChild(chip);
+        }
+        a.appendChild(strip);
+      }
+      if (item.thinking) {
+        const tBtn = document.createElement('button');
+        tBtn.type = 'button';
+        tBtn.className = 'line__think-pill';
+        tBtn.textContent = 'Ход размышлений';
+        tBtn.addEventListener('click', () => openThinkModal(item.thinking, { model: item.model }));
+        a.appendChild(tBtn);
+      }
+      const body = document.createElement('div');
+      body.className = 'line__text';
+      body.textContent = item.reply || '';
+      a.appendChild(body);
+      if (item.artifacts?.length) {
+        const wrap = document.createElement('div');
+        renderArtifacts(wrap, item.artifacts, {});
+        a.appendChild(wrap);
+      }
+      out.push(a);
+    } else if (item.kind === 'transcript') {
+      const li = document.createElement('li');
+      li.className = 'call-transcript-card';
+      const info = document.createElement('div');
+      info.className = 'call-transcript-card__info';
+      const title = document.createElement('span');
+      title.className = 'call-transcript-card__title';
+      title.textContent = item.filename || 'Транскрипт звонка.md';
+      const meta = document.createElement('span');
+      meta.className = 'call-transcript-card__meta';
+      const where = item.vaultFile ? 'Зашифровано в Vault' : (item.obsidianPath ? 'Сохранено в чат и Obsidian' : 'Временный звонок');
+      meta.textContent = `Реплик: ${item.turnsCount} · С инструментами: ${item.toolTurnsCount} · ${Math.round(item.durationSec)} с · ${where}`;
+      info.append(title, meta);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'call-transcript-card__btn';
+      btn.textContent = 'Открыть .md';
+      btn.addEventListener('click', () => item.onOpen?.());
+      li.append(info, btn);
+      out.push(li);
+    }
+  }
+  if (callLiveSteps.size) {
+    const liveLi = document.createElement('li');
+    liveLi.className = 'line line--her';
+    const strip = document.createElement('div');
+    strip.className = 'call-steps-strip';
+    for (const st of callLiveSteps.values()) {
+      const chip = document.createElement('span');
+      chip.className = `call-step-chip is-${st.state || 'running'}`;
+      chip.textContent = st.target ? `${st.label} · ${String(st.target).slice(0, 40)}` : st.label;
+      strip.appendChild(chip);
+    }
+    liveLi.appendChild(strip);
+    out.push(liveLi);
+  }
+  return out;
+}
+
+const liveCall = initDesktopLiveCall({
+  host,
+  getChatContext: () => {
+    const allModels = localCatalog?.families?.flatMap((f) => f.models || []) || [];
+    const active = allModels.find((m) => m.id === localCatalog?.activeModel);
+    const effortModel = (active && active.selectable)
+      ? active
+      : (allModels.find((m) => m.selectable && m.id === 'inkling') || allModels.find((m) => m.selectable));
+    const activeEffort = effortModel ? (localCatalog?.efforts?.[effortModel.id] ?? effortModel.defaultEffort) : undefined;
+    const activeChat = chats.find((c) => c.id === current);
+    const hist = Array.isArray(activeChat?.messages)
+      ? activeChat.messages.filter((m) => m && ['user', 'assistant'].includes(m.role) && m.content).map((m) => ({ role: m.role, content: m.content })).slice(-20)
+      : [];
+    return {
+      chatId: current || '',
+      mode: chatMode === 'capri' ? 'chat' : chatMode,
+      privateMode: chatMode === 'private',
+      ephemeral: Boolean(temporary),
+      model: active?.model || localCatalog?.activeModel || 'auto',
+      effort: activeEffort,
+      history: hist,
+    };
+  },
+  appendDivider: (label) => {
+    if (!current) following = true;
+    if (callFeedItems.some((x) => x.kind === 'transcript') && label.startsWith('Начат')) {
+      callFeedItems.length = 0;
+    }
+    callFeedChatId = current || '';
+    callFeedItems.push({ kind: 'divider', label });
+    renderLog();
+  },
+  onLiveActivityStep: (step) => {
+    if (!step) {
+      callLiveSteps.clear();
+    } else {
+      callLiveSteps.set(step.id, step);
+    }
+    renderLog(true);
+  },
+  appendToolTurn: ({ userText, reply, tools, steps, thinking, artifacts, model }) => {
+    callLiveSteps.clear();
+    callFeedItems.push({ kind: 'tool', userText, reply, tools, steps, thinking, artifacts, model });
+    renderLog();
+  },
+  appendTranscriptCard: ({ callId, filename, turnsCount, toolTurnsCount, durationSec, obsidianPath, vaultFile, savedChatId, onOpen }) => {
+    callLiveSteps.clear();
+    if (savedChatId) callFeedChatId = savedChatId;
+    callFeedItems.push({ kind: 'transcript', callId, filename, turnsCount, toolTurnsCount, durationSec, obsidianPath, vaultFile, onOpen });
+    if (savedChatId) {
+      current = savedChatId;
+      following = true;
+      load();
+    } else {
+      renderLog();
+    }
+  },
+  openMarkdownPreview: (title, markdown) => {
+    openThinkModal(markdown, { model: title });
+  },
+});
 
 renderControls();
 load();

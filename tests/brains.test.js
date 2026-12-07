@@ -195,3 +195,21 @@ test('use(main) unloads extraneous loaded models from loadedModels and falls bac
   assert.equal(await fallback.brains.use('main'), MAIN);
   assert.deepEqual(fallback.calls, [['unload', FAST]]);
 });
+
+test('withModel allows RAG embedding / LFM3-VL models and sidecar fast model when Ollama is offline', async () => {
+  const { brains, calls } = fake();
+  brains.ollama.loadedModels = async () => ['nomic-embed-text:latest', 'hf.co/LiquidAI/LFM3-VL-2B-GGUF:Q8_0'];
+  brains.ollama.unload = async (m) => { calls.push(['unload', m]); return true; };
+  const res = await brains.withModel(FAST, async () => 'ok');
+  assert.equal(res, 'ok');
+  assert.deepEqual(calls, [['unload', 'hf.co/LiquidAI/LFM3-VL-2B-GGUF:Q8_0']]);
+
+  const offline = fake();
+  offline.brains.ollama.loadedModels = async () => null;
+  offline.brains.ollama.isSidecarModel = (m) => m === FAST;
+  assert.equal(await offline.brains.withModel(FAST, async () => 'turbo-ok'), 'turbo-ok');
+
+  const blocked = fake();
+  blocked.brains.ollama.loadedModels = async () => ['llama3.2:latest'];
+  await assert.rejects(blocked.brains.withModel(FAST, async () => 'no'), /llama3\.2:latest/);
+});

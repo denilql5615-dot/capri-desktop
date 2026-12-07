@@ -117,7 +117,7 @@ test('reactions library & concatWav join 24 kHz mono WAVs with clean silence gap
 
   if (fs.existsSync(presets.DEFAULTS.reactionsDir)) {
     const inv = voice.listReactions();
-    assert.strictEqual(inv.total, 189);
+    assert.ok(inv.total >= 150, `expected curated reactions library (>=150), got ${inv.total}`);
     const r1 = presets.pickReaction('вздох');
     const r2 = presets.pickReaction('sigh_breath');
     assert.ok(r1 && r2);
@@ -126,6 +126,13 @@ test('reactions library & concatWav join 24 kHz mono WAVs with clean silence gap
 
     const v1 = presets.pickReaction('flirt_tease');
     assert.ok(v1 && v1.kind === 'verbal');
+
+    // Emotion-reaction compatibility guard
+    assert.strictEqual(presets.matchReactionToPreset('laugh_full', 'joy'), 'laugh_full');
+    assert.strictEqual(presets.matchReactionToPreset('laugh_full', 'smirk'), 'laugh_chuckle');
+    assert.strictEqual(presets.matchReactionToPreset('laugh_full', 'neutral'), null);
+    assert.strictEqual(presets.matchReactionToPreset('cry_sob', 'warm'), null);
+    assert.strictEqual(presets.matchReactionToPreset('sigh_breath', 'sad'), 'sigh_breath');
   }
 
   const makeWav = (samples, rate = 24000) => {

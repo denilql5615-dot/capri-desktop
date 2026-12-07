@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="styles/agent-activity.css">
   <link rel="stylesheet" href="styles/artifact-cards.css">
   <link rel="stylesheet" href="styles/styles-library.css">
+  <link rel="stylesheet" href="styles/call-ui.css">
 </head>
 <body>
   <div class="hud">
@@ -84,7 +85,60 @@
           <span class="log__ask-line"></span>
           <span class="log__ask-actions"></span>
         </div>
+        <section class="call-card" hidden aria-label="Живой голосовой звонок">
+          <div class="call-card__head">
+            <div class="call-card__who">
+              <span class="call-card__speaker">Альтаир</span>
+              <span class="call-card__timer">00:00</span>
+              <span class="call-card__glyph-tag">Воздух</span>
+            </div>
+            <div class="call-card__controls">
+              <button class="call-ctrl-btn call-ctrl-mic" type="button" title="Выключить микрофон" aria-label="Микрофон">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+              </button>
+              <button class="call-ctrl-btn call-ctrl-spk" type="button" title="Приглушить голос Альты" aria-label="Голос Альты">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              </button>
+              <div class="call-speed-wrap">
+                <button class="call-speed-btn" type="button" title="Скорость голоса">1.0×</button>
+                <div class="call-speed-pop" hidden>
+                  <div class="call-speed-pop__head">
+                    <span>Скорость голоса</span>
+                    <span class="call-speed-pop__val">1.0×</span>
+                  </div>
+                  <div class="call-speed-pop__stops">
+                    <button class="call-speed-stop" type="button" data-speed="0.75">0.75×</button>
+                    <button class="call-speed-stop is-selected" type="button" data-speed="1">1×</button>
+                    <button class="call-speed-stop" type="button" data-speed="1.25">1.25×</button>
+                    <button class="call-speed-stop" type="button" data-speed="1.5">1.5×</button>
+                    <button class="call-speed-stop" type="button" data-speed="1.75">1.75×</button>
+                  </div>
+                </div>
+              </div>
+              <button class="call-ctrl-btn call-ctrl-collapse" type="button" title="Свернуть суфлёр" aria-label="Свернуть суфлёр">
+                <svg class="call-card__collapse-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <button class="call-end-btn" type="button" title="Завершить звонок" aria-label="Завершить звонок">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="call-card__body">
+            <div class="call-card__orb-wrap">
+              <canvas class="call-card__orb" width="136" height="136"></canvas>
+            </div>
+            <p class="call-card__caption is-placeholder">Слушаю. Говори или напиши внизу…</p>
+          </div>
+        </section>
         <form class="log__compose gem-composer" autocomplete="off">
+          <div class="call-share-chip" hidden>
+            <img class="call-share-chip__icon" alt="" hidden>
+            <span class="call-share-chip__dot" aria-hidden="true"></span>
+            <span class="call-share-chip__name"></span>
+            <button class="call-share-chip__close" type="button" title="Остановить показ окна" aria-label="Остановить показ">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
           <input class="log__images" type="file" accept="image/png,image/jpeg,image/webp,.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.csv,.tsv,.txt,.md,.json,.js,.ts,.py,.html,.xml,.log" multiple hidden>
           <button class="panel__action log__image-list" type="button" hidden></button>
           <input class="panel__input log__input" type="text" maxlength="500" spellcheck="false">
@@ -154,6 +208,9 @@
                   </button>
                 </div>
               </div>
+              <button class="panel__action gem-icon-btn call-screen-btn" type="button" title="Показать окно или экран Альте" aria-label="Выбрать окно или экран">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M12 11l3-3m0 0h-2.5m2.5 0v2.5"/></svg>
+              </button>
             </div>
             <div class="gem-composer__right">
               <div class="gem-menu-wrap">
@@ -198,6 +255,9 @@
                 </div>
               </div>
               <button class="panel__action gem-icon-btn log__mic" type="button"></button>
+              <button class="panel__action gem-icon-btn call-trigger-btn" type="button" title="Живой звонок с Альтой" aria-label="Живой звонок">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+              </button>
               <button class="panel__action is-primary gem-send-btn log__send" type="submit"></button>
             </div>
           </div>
@@ -366,6 +426,19 @@
         <button class="panel__action gem-icon-btn gem-think-modal__close" type="button" aria-label="Закрыть">✕</button>
       </header>
       <div class="gem-think-modal__body"></div>
+    </div>
+  </div>
+  <div class="call-picker-backdrop" hidden role="dialog" aria-modal="true" aria-label="Выбрать окно или экран">
+    <div class="call-picker">
+      <div class="call-picker__head">
+        <h2 class="call-picker__title">Выбрать окно или экран</h2>
+        <p class="call-picker__sub">Альта будет получать свежий кадр каждые 7 с и на каждый ваш вопрос.</p>
+      </div>
+      <div class="call-picker__grid"></div>
+      <div class="call-picker__foot">
+        <button class="call-btn call-picker__cancel" type="button">Отмена</button>
+        <button class="call-btn call-btn--primary call-picker__confirm" type="button" disabled>Продолжить</button>
+      </div>
     </div>
   </div>
   <script type="module" src="js/chats-window.js"></script>

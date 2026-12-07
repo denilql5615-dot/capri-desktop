@@ -84,21 +84,33 @@ export function parseModelCommand(text) {
 // pause, handed over as WAV. For her name, so: short.
 const WAKE = { preMs: 640, silenceMs: 700, minMs: 350, maxMs: 8000 };
 export class Segmenter {
-  constructor(onSegment) {
+  constructor(onSegment, cfg = {}) {
     this.onSegment = onSegment;
+    this.cfg = { ...WAKE, ...cfg };
     this.floor = 0.01;
     this.pre = [];      // the last moments before speech, so its first syllable isn't cut
     this.cur = null;    // { chunks, ms, silent } while you speak
   }
 
+  flush() {
+    if (!this.cur) return false;
+    const c = this.cur;
+    this.cur = null;
+    if (c.speech >= this.cfg.minMs) {
+      this.onSegment(c.chunks);
+      return true;
+    }
+    return false;
+  }
+
   push(chunk, ms) {
     const level = rms(chunk);
-    const loud = level > Math.max(0.02, this.floor * 3);
+    const loud = level > Math.max(0.018, this.floor * 2.8);
     if (!this.cur) {
       if (!loud) {
         this.floor = this.floor * 0.95 + level * 0.05;
         this.pre.push(chunk);
-        while (this.pre.length * ms > WAKE.preMs) this.pre.shift();
+        while (this.pre.length * ms > this.cfg.preMs) this.pre.shift();
         return;
       }
       this.cur = { chunks: [...this.pre, chunk], ms: ms * (this.pre.length + 1), speech: ms, silent: 0 };
@@ -114,9 +126,9 @@ export class Segmenter {
     } else {
       c.silent += ms;
     }
-    if (c.silent >= WAKE.silenceMs || c.ms >= WAKE.maxMs) {
+    if (c.silent >= this.cfg.silenceMs || c.ms >= this.cfg.maxMs) {
       this.cur = null;
-      if (c.speech >= WAKE.minMs) this.onSegment(c.chunks);
+      if (c.speech >= this.cfg.minMs) this.onSegment(c.chunks);
     }
   }
 }

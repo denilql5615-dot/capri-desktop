@@ -40,11 +40,13 @@ test('eyes.resolveFiles reads model + mmproj blobs from Ollama manifest', () => 
   }
 });
 
-test('eyes.toDataUrl detects png/webp/jpeg base64 signatures', () => {
+test('eyes.toDataUrl detects png/webp/jpeg base64 signatures and unwraps call frame objects', () => {
   assert.match(eyes.toDataUrl('iVBORw0KGgo='), /^data:image\/png;base64,/);
   assert.match(eyes.toDataUrl('UklGRg=='), /^data:image\/webp;base64,/);
   assert.match(eyes.toDataUrl('/9j/4AAQ'), /^data:image\/jpeg;base64,/);
   assert.equal(eyes.toDataUrl('data:image/png;base64,abc'), 'data:image/png;base64,abc');
+  assert.equal(eyes.toDataUrl({ dataBase64: '/9j/4AAQ\n', mime: 'image/jpeg' }), 'data:image/jpeg;base64,/9j/4AAQ');
+  assert.equal(eyes.toDataUrl({ data: 'iVBORw0KGgo=', mime: 'image/png' }), 'data:image/png;base64,iVBORw0KGgo=');
 });
 
 test('eyes.sleepForHeavyBrain is a safe no-op when eyes are not running', async () => {

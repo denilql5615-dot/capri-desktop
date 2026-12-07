@@ -2,6 +2,11 @@
 
 const { isAuxiliaryModel } = require('./phone-model');
 
+// Tiny RAG embedding models and Vulkan1 vision sidecar tags can sit in Ollama /api/ps without
+// blocking local chat brain selection (especially Inkling Turbo on :8769).
+const isEmbeddingModel = (model) => /(?:^|\/)(?:nomic-embed|mxbai-embed|bge-|all-minilm|snowflake-arctic-embed|embeddinggemma)/i.test(String(model || ''));
+const isNonBlockingOllamaModel = (model) => isEmbeddingModel(model) || /(?:^|\/)lfm3-vl/i.test(String(model || ''));
+
 // Her two local brains (chosen by the 2026-12-05/06 full 3-wave 249-task benchmark):
 // - fast (Inkling 2 Mini GSQ-RCO Uncensored Turbo, 9.3 GB, 64K q4_0, ~33 tok/s): primary autonomous brain,
 //   orchestrator, router, persona voice, tools, and 18+. Leaves 10-14 GB RAM free alongside Radeon 780M Voice/Eyes.
@@ -145,7 +150,7 @@ class Brains {
     this.visionRunning = true;
     try {
       const loaded = await this.ollama.loadedModels(signal);
-      if (!loaded || loaded.some((model) => model !== this.fast)) throw new Error(VISION_BUSY);
+      if (!loaded || loaded.some((model) => model !== this.fast && !isNonBlockingOllamaModel(model))) throw new Error(VISION_BUSY);
       const restore = loaded.includes(this.fast);
       if (restore && !(await this.ollama.unload(this.fast))) throw new Error(VISION_BUSY);
       try {
@@ -163,13 +168,20 @@ class Brains {
     if (this.visionRunning || this.transition || this.mainRuns) throw new Error(VISION_BUSY);
     this.visionRunning = true;
     try {
+      const sidecar = typeof this.ollama.isSidecarModel === 'function' && this.ollama.isSidecarModel(model);
       const loaded = await this.ollama.loadedModels(signal);
-      if (!loaded || loaded.some((name) => !this.isRole(name) && !isAuxiliaryModel(name) && name !== this.selected && name !== model)) {
-        throw new Error('В Ollama занята память другой моделью.');
-      }
-      for (const name of loaded.filter((name) => name !== model)) {
-        if (!(await this.ollama.unload(name))) throw new Error('Не удалось освободить память Ollama.');
-        if (this.selected === name) this.forget();
+      signal?.throwIfAborted();
+      if (!loaded) {
+        if (!sidecar) throw new Error('В Ollama занята память другой моделью.');
+      } else {
+        const blocking = loaded.filter((name) => !this.isRole(name) && !isAuxiliaryModel(name) && !isNonBlockingOllamaModel(name) && name !== this.selected && name !== model);
+        if (blocking.length) {
+          throw new Error(`В Ollama занята память другой моделью (${blocking.join(', ')}).`);
+        }
+        for (const name of loaded.filter((name) => name !== model && !isEmbeddingModel(name))) {
+          if (!(await this.ollama.unload(name))) throw new Error('Не удалось освободить память Ollama.');
+          if (this.selected === name) this.forget();
+        }
       }
       signal?.throwIfAborted();
       if (model !== this.fast && typeof this.onBeforeHeavy === 'function') {
@@ -246,4 +258,4 @@ class Brains {
   }
 }
 
-module.exports = { Brains, FAST, FAST_FALLBACK, MAIN, MAIN_FALLBACK, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp };
+module.exports = { Brains, FAST, FAST_FALLBACK, MAIN, MAIN_FALLBACK, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, isEmbeddingModel, isNonBlockingOllamaModel, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp };

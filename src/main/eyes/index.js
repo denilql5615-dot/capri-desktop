@@ -23,7 +23,7 @@ const DEFAULTS = Object.freeze({
   eyesMmproj: '',
   eyesPort: 8768,
   eyesCtx: 8192,
-  eyesIdleMin: 5,
+  eyesIdleMin: 2,
 });
 
 const START_TIMEOUT_MS = 60000;
@@ -126,6 +126,7 @@ function ensure(cfg = {}) {
     '--cache-type-v', 'q8_0',
     '--flash-attn', 'on',
     '--reasoning-budget', '0',
+    '-lm', 'none', // avoid keeping a duplicate ~2.5 GB mmap copy of Vulkan1 weights in Windows RAM
     '--host', '127.0.0.1',
     '--port', String(port),
     '--no-webui',
@@ -189,18 +190,28 @@ async function sleepForHeavyBrain(reason = 'heavy-brain', waitMs = 600) {
 }
 
 function toDataUrl(img) {
-  if (typeof img === 'string' && /^data:image\//i.test(img)) return img;
-  const b64 = Buffer.isBuffer(img) ? img.toString('base64') : String(img || '').trim();
+  if (img && typeof img === 'object' && !Buffer.isBuffer(img)) {
+    const raw = img.url || img.dataUrl || img.dataBase64 || img.data || img.base64 || '';
+    const explicitMime = typeof img.mime === 'string' && img.mime.startsWith('image/') ? img.mime : '';
+    if (typeof raw === 'string' && /^data:image\//i.test(raw.trim())) return raw.trim();
+    const cleaned = String(raw || '').replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+    if (!cleaned) return '';
+    const mime = explicitMime || (cleaned.startsWith('iVBOR') ? 'image/png' : cleaned.startsWith('UklGR') ? 'image/webp' : 'image/jpeg');
+    return `data:${mime};base64,${cleaned}`;
+  }
+  if (typeof img === 'string' && /^data:image\//i.test(img.trim())) return img.trim();
+  const b64 = (Buffer.isBuffer(img) ? img.toString('base64') : String(img || '')).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+  if (!b64) return '';
   const mime = b64.startsWith('iVBOR') ? 'image/png' : b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg';
   return `data:${mime};base64,${b64}`;
 }
 
 /** Inspect 1..12 images/video frames with LFM3-VL-2B on Radeon 780M and return a concise factual report. */
 async function describeImages(images, prompt = '', { cfg = {}, maxTokens = 650, timeoutMs = 90000, signal } = {}) {
-  const list = (Array.isArray(images) ? images : [images]).filter(Boolean);
-  if (!list.length) return { text: '', timings: null };
+  const urls = (Array.isArray(images) ? images : [images]).filter(Boolean).map(toDataUrl).filter(Boolean);
+  if (!urls.length) return { text: '', timings: null };
   if (!(await ensure(cfg))) throw new Error(`eyes: ${last.error || 'недоступны'}`);
-  const content = list.map((img) => ({ type: 'image_url', image_url: { url: toDataUrl(img) } }));
+  const content = urls.map((dataUrl) => ({ type: 'image_url', image_url: { url: dataUrl } }));
   const task = String(prompt || '').trim();
   const finalPrompt = task
     ? `${DEFAULT_VISION_PROMPT}\n\nUser question / focus: ${task}`

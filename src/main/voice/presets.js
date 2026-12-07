@@ -290,6 +290,34 @@ function loadReactionsMap(reactionsDir = DEFAULTS.reactionsDir) {
   }
 }
 
+const REACTION_COMPATIBLE_PRESETS = Object.freeze({
+  laugh_full: new Set(['joy', 'excitement']),
+  laugh_chuckle: new Set(['joy', 'excitement', 'smirk', 'warm', 'pride', 'admiration', 'interest', 'desire']),
+  sigh_breath: new Set(['sad', 'longing', 'disappointment', 'boredom', 'annoyed_sam', 'annoyed_yenn', 'guilt', 'guilt_intense', 'empathy', 'warm', 'neutral']),
+  gasp_startle: new Set(['surprise', 'fear', 'awe', 'excitement', 'anxiety']),
+  cry_sob: new Set(['tears_overwhelmed', 'sad', 'guilt_intense']),
+  groan_pain_sigh: new Set(['annoyed_sam', 'annoyed_yenn', 'angry', 'disgust', 'desire', 'disappointment']),
+  whisper: new Set(['desire', 'fear', 'anxiety', 'embarrassment_shy', 'embarrassment_flustered', 'warm']),
+});
+
+/**
+ * Guard against jarring acoustic/emotional mismatches (e.g. loud laugh_full right before a calm neutral reply).
+ * Downgrades laugh_full -> laugh_chuckle when preset is warm/smirk, or suppresses incompatible nonverbal clips.
+ */
+function matchReactionToPreset(slotOrAlias, presetId, { reactionsDir = DEFAULTS.reactionsDir } = {}) {
+  const map = loadReactionsMap(reactionsDir);
+  const slot = resolveReactionSlot(slotOrAlias, map);
+  if (!slot) return null;
+  const allowed = REACTION_COMPATIBLE_PRESETS[slot];
+  if (!allowed || !presetId) return slot;
+  const normPreset = String(presetId).trim().toLowerCase();
+  if (allowed.has(normPreset)) return slot;
+  if (slot === 'laugh_full' && REACTION_COMPATIBLE_PRESETS.laugh_chuckle.has(normPreset)) {
+    return 'laugh_chuckle';
+  }
+  return null;
+}
+
 /** Pick a non-repeating WAV from D:\Capri\models\voice\reactions for a nonverbal or verbal slot. */
 function pickReaction(slotOrAlias, { reactionsDir = DEFAULTS.reactionsDir, avoidLast = true } = {}) {
   const map = loadReactionsMap(reactionsDir);
@@ -369,6 +397,7 @@ module.exports = {
   resolvePresetId,
   resolvePreset,
   resolveReactionSlot,
+  matchReactionToPreset,
   extractVoiceDirectives,
   stripVoiceTags,
   createStreamTagFilter,

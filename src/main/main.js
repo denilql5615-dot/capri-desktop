@@ -2159,12 +2159,182 @@ function openChats() {
   chatsWin.loadURL(`capri://app/src/renderer/chats.html?lang=${encodeURIComponent(resolveLang(config.load().lang))}`);
   chatsWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   chatsWin.webContents.on('will-navigate', (event) => event.preventDefault());
+  // Ctrl+R / window reload or renderer crash while a call is active: flush transcript & chat summary synchronously
+  // before the reloaded page requests chats:list so nothing is lost.
+  chatsWin.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (!isInPlace && isMainFrame) finalizeActiveCallsSync({ source: 'desktop', reason: 'reload' });
+  });
+  chatsWin.webContents.on('render-process-gone', () => {
+    finalizeActiveCallsSync({ source: 'desktop', reason: 'crash' });
+  });
   chatsWin.once('ready-to-show', () => chatsWin?.show());
   const windowId = chatsWin.webContents.id;
+  chatsWin.on('blur', () => updateCallPillVisibility());
+  chatsWin.on('minimize', () => updateCallPillVisibility());
+  chatsWin.on('focus', () => updateCallPillVisibility());
+  chatsWin.on('restore', () => updateCallPillVisibility());
   chatsWin.on('closed', () => {
+    finalizeActiveCallsSync({ source: 'desktop', reason: 'closed' });
     quotaHub?.setShown([], windowId);
     chatsWin = null;
+    closeCallPill();
   });
+}
+
+let callPillWin = null;
+let callPillState = { active: false };
+let callPillPos = null;
+
+function openCallPill() {
+  if (callPillWin && !callPillWin.isDestroyed()) {
+    callPillWin.showInactive();
+    callPillWin.webContents.send('call:pill-state', callPillState);
+    return;
+  }
+  const b = screen.getPrimaryDisplay().workArea;
+  const width = 252;
+  const height = 56;
+  const startX = callPillPos ? callPillPos.x : Math.round(b.x + b.width - width - 16);
+  const startY = callPillPos ? callPillPos.y : Math.round(b.y + b.height - height - 10);
+  callPillWin = new BrowserWindow({
+    x: startX,
+    y: startY,
+    width,
+    height,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  callPillWin.on('moved', () => {
+    if (!callPillWin || callPillWin.isDestroyed()) return;
+    const [x, y] = callPillWin.getPosition();
+    callPillPos = { x, y };
+  });
+  callPillWin.setAlwaysOnTop(true, 'floating');
+  callPillWin.loadURL('capri://app/src/renderer/call-pill.html');
+  callPillWin.once('ready-to-show', () => {
+    if (callPillState.active) {
+      callPillWin?.showInactive();
+      callPillWin?.webContents.send('call:pill-state', callPillState);
+    }
+  });
+  callPillWin.on('closed', () => { callPillWin = null; });
+}
+
+function closeCallPill() {
+  if (callPillWin && !callPillWin.isDestroyed()) {
+    try { callPillWin.close(); } catch {}
+  }
+  callPillWin = null;
+}
+
+function updateCallPillVisibility() {
+  if (!callPillState.active) {
+    closeCallPill();
+    return;
+  }
+  const chatsVisibleAndFocused = Boolean(
+    chatsWin && !chatsWin.isDestroyed() && chatsWin.isVisible() && !chatsWin.isMinimized() && chatsWin.isFocused(),
+  );
+  if (chatsVisibleAndFocused) {
+    if (callPillWin && !callPillWin.isDestroyed() && callPillWin.isVisible()) callPillWin.hide();
+  } else {
+    openCallPill();
+  }
+}
+
+function upsertCallSummaryInChats(session, { suffix = '', notify = true } = {}) {
+  if (!session || session.isolated || session.ephemeral || !session.turns?.length) return null;
+  const durationSec = Math.max(0, Math.round(((session.endedAt || Date.now()) - session.startedAt) / 1000));
+  const said = `Голосовой звонок (${session.turns.length} реплик, ${durationSec} с${suffix})`;
+  const filename = session.filename || `Звонок_${session.id.slice(-6)}.md`;
+  const answer = `Транскрипт сохранён: ${filename}${session.obsidianPath ? `\nObsidian: ${session.obsidianPath}` : ''}`;
+  if (shouldSkipChatPersistence({
+    torState,
+    messages: [{ role: 'user', content: said }, { role: 'assistant', content: answer }],
+    tor,
+  })) return null;
+
+  let store = chatLog.read(chatsFile());
+  const resolvedVia = session.source === 'desktop' ? undefined : 'phone';
+  const existingChat = (session.chatId && store.chats.find((c) => c.id === session.chatId))
+    || store.chats.find((c) => Array.isArray(c.messages) && c.messages.some((m) => m.callSummaryId === session.id));
+  if (existingChat) {
+    existingChat.messages = existingChat.messages.filter((m) => m.callSummaryId !== session.id);
+    if (!resolvedVia) chatLog.resume(store, existingChat.id);
+  }
+  store = chatLog.add(store, { role: 'user', content: said, ...(resolvedVia && { via: resolvedVia }) });
+  store = chatLog.add(store, {
+    role: 'assistant',
+    content: answer,
+    ...(resolvedVia && { via: resolvedVia }),
+    ...(session.model && { model: session.model }),
+  });
+  const targetChat = store.chats.at(-1);
+  if (targetChat?.messages?.length >= 2) {
+    targetChat.messages[targetChat.messages.length - 2].callSummaryId = session.id;
+    targetChat.messages[targetChat.messages.length - 1].callSummaryId = session.id;
+  }
+  const savedChatId = targetChat?.id || null;
+  if (savedChatId && !session.chatId) session.chatId = savedChatId;
+  chatLog.write(chatsFile(), store);
+  if (notify && chatsWin && !chatsWin.isDestroyed()) {
+    try { chatsWin.webContents.send('chats:changed'); } catch {}
+  }
+  return savedChatId;
+}
+
+function finalizeCallSync(callId, { reason = 'user' } = {}) {
+  const engine = phoneBridge?.callEngine;
+  if (!engine) return { ok: false, error: 'Мост звонка не готов.' };
+  const session = engine.get(callId);
+  if (!session) return { ok: false, error: 'Звонок не найден.' };
+  if (session.source === 'desktop') {
+    callPillState = { active: false };
+    closeCallPill();
+  }
+  const ended = engine.endSync(callId);
+  if (ended?.ok && !ended.alreadyEnded && !ended.isolated && ended.turnsCount > 0) {
+    const suffix = reason === 'reload' ? ' · обновление окна' : reason === 'user' ? '' : ' · автосохранение';
+    const savedId = upsertCallSummaryInChats(session, { suffix, notify: reason !== 'quit' });
+    if (savedId) ended.savedChatId = savedId;
+  }
+  return ended;
+}
+
+async function finalizeCall(callId, opts = {}) {
+  const ended = finalizeCallSync(callId, opts);
+  if (ended && ended._vaultPromise) {
+    ended.vaultFile = await ended._vaultPromise;
+  }
+  return ended;
+}
+
+function finalizeActiveCallsSync({ source = null, reason = 'auto' } = {}) {
+  const active = phoneBridge?.callEngine?.activeSessions?.({ source }) || [];
+  const results = [];
+  for (const s of active) {
+    try { results.push(finalizeCallSync(s.id, { reason })); } catch {}
+  }
+  return results;
+}
+
+async function finalizeActiveCalls({ source = null, reason = 'auto' } = {}) {
+  const results = finalizeActiveCallsSync({ source, reason });
+  await Promise.allSettled(results.filter((r) => r?._vaultPromise).map((r) => r._vaultPromise));
+  return results;
 }
 
 let quotaWin = null;
@@ -2807,6 +2977,7 @@ function phonePersona(opts = {}) {
     runtimeInventoryNote(opts),
     cfg.userName ? `Пользователя зовут ${cfg.userName}.` : '',
     cfg.persona ? `Особые пожелания по стилю: ${cfg.persona}` : '',
+    opts.liveCall ? 'Идёт живой голосовой звонок: отвечай кратко и разговорно — 1–2 коротких живых предложения (до ~25 слов), без лишних примеров, списков и лекций, если тебя прямо не просят о подробном разборе.' : '',
     opts.voice ? speech.voicePresets.promptHint({ includeIntimate: /^(nsfw|18\+|18\+ rp)$/i.test(String(opts.localMode || '')) }) : '',
 
     'Отвечай по-русски.',
@@ -3667,9 +3838,12 @@ async function applyPhone() {
             throw new Error('ПК уже отвечает в другом чате. Повтори после завершения.');
           }
           model = requestedModel;
-        } else if (drawWithReference || opts.localMode === 'task' || (opts.localMode === 'nsfw' && !brainsLib.isEmergency(said))) {
+        } else if (drawWithReference || opts.localMode === 'task') {
           if (cfg.provider !== 'ollama' || !brains.ready(chatModels)) throw new Error('Локальная модель для задач недоступна.');
           model = await brains.use('main');
+        } else if (opts.localMode === 'nsfw' && !brainsLib.isEmergency(said)) {
+          // Inkling 2 Mini GSQ-RCO Uncensored (brains.fast) is her primary 18+ brain; escalate to Qwen 4 only on explicit ask.
+          model = brains.ready(chatModels) && brainsLib.wantsMain(said) ? await brains.use('main') : brains.fast;
         }
         const isRp = opts.localMode === 'nsfw' && !brainsLib.isEmergency(said);
         if (isRp) messages = brainsLib.withRp(messages);
@@ -4040,6 +4214,20 @@ async function applyPhone() {
         return { ok: saved.length > 0, branch: cleanBranch, saved };
       },
       speak: (text, opts) => speech.speak(text, config.load().voice, opts),
+      voiceConfig: () => config.load().voice,
+      notesDir: () => notesDir(),
+      saveCallPrivateTranscript: ({ branch, title, markdown }) => {
+        const privateDir = config.load().privateVaultDir;
+        const key = privateVaultKey(privateDir);
+        return notes.savePrivateNote(privateDir, notesDir(), title, markdown, {
+          key,
+          branch: branch === 'nsfw' ? 'nsfw' : 'private',
+          meta: { source: 'voice_call_transcript', topic: title },
+        });
+      },
+      onCallGeneralCheckpoint: (session) => {
+        upsertCallSummaryInChats(session, { suffix: ' · идёт звонок', notify: true });
+      },
       event: (kind) => PHONE_REACT[kind] && sendCommand('phone', { kind: PHONE_REACT[kind] }),
       status: async () => {
         const [ram, gpu] = await Promise.all([
@@ -4122,25 +4310,32 @@ async function applyPhone() {
       },
       // "переключись на ролевую" in the phone chat: the same switch as her name and that on the PC
       switchModel: (wanted) => switchSpokenModel(wanted),
-      // a phone exchange: her hub's Chats (a phone chat of its own) and your vault, like one here
-      log: ({ said, answer, thinking, model }) => {
+      // a phone or desktop-call exchange: her hub's Chats and your vault
+      log: ({ said, answer, thinking, model, via = 'phone', chatId = '', toolSteps = null }) => {
         if (shouldSkipChatPersistence({
           torState,
           messages: [{ role: 'user', content: said }, { role: 'assistant', content: answer }],
           tor,
-        })) return;
+        })) return null;
         let store = chatLog.read(chatsFile());
-        store = chatLog.add(store, { role: 'user', content: said, via: 'phone' });
+        const resolvedVia = via === 'desktop' ? undefined : via;
+        if (!resolvedVia && chatId) {
+          chatLog.resume(store, chatId);
+        }
+        store = chatLog.add(store, { role: 'user', content: said, ...(resolvedVia && { via: resolvedVia }) });
         store = chatLog.add(store, {
           role: 'assistant',
           content: answer,
-          via: 'phone',
+          ...(resolvedVia && { via: resolvedVia }),
           ...(thinking && { thinking }),
           ...(model && { model }),
+          ...(Array.isArray(toolSteps) && toolSteps.length && { toolSteps }),
         });
+        const savedChatId = store.chats.at(-1)?.id || null;
         chatLog.write(chatsFile(), store);
         chatsWin?.webContents.send('chats:changed');
         toVault(config.load(), null, said, answer.replace(/\n?\[\[photo:[^\]]*\]\]/g, ''));
+        return savedChatId;
       },
       agentsList: async () => ({
         sessions: mergedAgentSummaries(),
@@ -5227,7 +5422,7 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
   const analysis = brainsLib.analysisMode(cfg, { rolesReady, auto, tor: torCtx, text: said });
   if (auto && !explicitModel) {
     if (!main && !hasImages && brainsLib.wantsFast(said)) await brains.release();
-    else if (main || rp || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
+    else if (main || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
     else await brains.use('fast');
   }
   const bareImagePrompt = hasImages && /^Пользователь прислал (?:картинку|несколько картинок) без подписи\./.test(String(said || ''));
@@ -6978,6 +7173,95 @@ function registerIpc() {
       return null; // her answer is in the panel anyway
     });
   });
+  ipcMain.handle('call:start', (_e, opts) => {
+    if (!phoneBridge?.callEngine) return { ok: false, error: 'Мост звонка не готов.' };
+    // Starting a Desktop call from "Новый чат" (no chatId) marks store.fresh so the first tool turn or
+    // final transcript creates a brand-new chat in the left sidebar instead of appending to an old chat.
+    if (!opts?.chatId && !opts?.ephemeral && !opts?.privateMode && opts?.mode !== 'private' && opts?.mode !== 'nsfw') {
+      const store = chatLog.read(chatsFile());
+      chatLog.write(chatsFile(), chatLog.cut(store));
+    }
+    return phoneBridge.callEngine.start({ ...opts, source: 'desktop' });
+  });
+  ipcMain.handle('call:status', (_e, callId) => {
+    const snap = phoneBridge?.callEngine?.snapshot(phoneBridge?.callEngine?.get(callId));
+    return snap ? { ok: true, ...snap } : { ok: false, error: 'Звонок не найден.' };
+  });
+  ipcMain.handle('call:controls', (_e, callId, patch) => {
+    const s = phoneBridge?.callEngine?.get(callId);
+    if (!s || s.endedAt) return { ok: false, error: 'Звонок не активен.' };
+    if (patch?.model !== undefined && /^(?:claude|codex|agy|antigravity|gemini|opus|sonnet|haiku|gpt[-_]|sol|astra|terra|luna|neon|hydrogen|argon|flash)/i.test(String(patch.model)) && s.isolated) {
+      return { ok: false, error: 'Облачные модели недоступны в изолированном режиме.' };
+    }
+    return { ok: true, ...phoneBridge.callEngine.updateControls(callId, patch) };
+  });
+  ipcMain.handle('call:frame', (_e, callId, frame) => phoneBridge?.callEngine?.pushFrame(callId, frame) || { ok: false, error: 'Мост звонка не готов.' });
+  ipcMain.handle('call:interrupt', (_e, callId) => phoneBridge?.callEngine?.interrupt(callId) || { ok: false, error: 'Мост звонка не готов.' });
+  ipcMain.handle('call:end', async (_e, callId) => finalizeCall(callId, { reason: 'user' }));
+  ipcMain.handle('call:turn', async (e, body) => {
+    if (!phoneBridge?.runCallTurn) return { ok: false, error: 'Мост звонка не готов.' };
+    return phoneBridge.runCallTurn(body, {
+      onEvent: (ev) => {
+        try { if (!e.sender.isDestroyed()) e.sender.send('call:event', ev); } catch {}
+      },
+    });
+  });
+  ipcMain.handle('call:capture-source', async (_e, sourceId) => {
+    try {
+      const { desktopCapturer } = require('electron');
+      const id = String(sourceId || '');
+      const kind = id.startsWith('screen:') ? 'screen' : 'window';
+      const sources = await desktopCapturer.getSources({
+        types: [kind],
+        thumbnailSize: { width: 1280, height: 720 },
+      });
+      const hit = sources.find((s) => s.id === id);
+      if (!hit || hit.thumbnail.isEmpty()) return { ok: false, error: 'Окно недоступно.' };
+      return { ok: true, dataBase64: hit.thumbnail.toJPEG(78).toString('base64') };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Ошибка захвата окна.' };
+    }
+  });
+  ipcMain.on('call:pill-sync', (_e, nextState) => {
+    callPillState = { ...(nextState || {}), active: Boolean(nextState?.active) };
+    if (callPillWin && !callPillWin.isDestroyed() && callPillState.active) {
+      callPillWin.webContents.send('call:pill-state', callPillState);
+    }
+    updateCallPillVisibility();
+  });
+  ipcMain.on('call:pill-action', (_e, action) => {
+    if (action === 'expand') {
+      openChats();
+      return;
+    }
+    if (chatsWin && !chatsWin.isDestroyed()) {
+      chatsWin.webContents.send('call:pill-command', action);
+    }
+  });
+  ipcMain.handle('call:sources', async () => {
+    try {
+      const { desktopCapturer } = require('electron');
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: true,
+      });
+      return {
+        ok: true,
+        sources: sources
+          .filter((src) => src.name && src.thumbnail && !src.thumbnail.isEmpty())
+          .map((src) => ({
+            id: src.id,
+            name: src.name,
+            kind: src.id.startsWith('screen:') ? 'screen' : 'window',
+            thumbnail: src.thumbnail.toDataURL(),
+            appIcon: src.appIcon?.isEmpty?.() ? '' : (src.appIcon?.toDataURL?.() || ''),
+          })),
+      };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Не удалось получить список окон.', sources: [] };
+    }
+  });
   // she looks at your screen (look.js): the picture first, then what her AI says about it
   ipcMain.handle('look:snap', async () => {
     const cap = guardScreenCapture({ torState });
@@ -8234,7 +8518,8 @@ function main() {
 
   let brainShadowClosing = false;
   app.on('before-quit', (e) => {
-    if (brainShadowClosing || (!brainShadowHook && !routerJournalInstance)) return;
+    const hasActiveCalls = (phoneBridge?.callEngine?.activeSessions?.().length || 0) > 0;
+    if (brainShadowClosing || (!brainShadowHook && !routerJournalInstance && !hasActiveCalls)) return;
     brainShadowClosing = true;
     e.preventDefault();
     let timer;
@@ -8243,6 +8528,7 @@ function main() {
         // closing settles the open turns, whose observation lines are written after it
         Promise.resolve(brainShadowHook?.close?.()).then(() => brainObserveChain),
         Promise.resolve(routerJournalInstance?.close?.()),
+        finalizeActiveCalls({ reason: 'quit' }),
       ]),
       new Promise((r) => { timer = setTimeout(r, 2000); }),
     ]).finally(() => {
@@ -8252,6 +8538,7 @@ function main() {
   });
 
   app.on('will-quit', () => {
+    try { finalizeActiveCallsSync({ reason: 'quit' }); } catch {}
     try { brainShadowHook?.close(); } catch {}
     try { routerJournalInstance?.close(); } catch {}
     capriBrowser.releaseAll(); // her control session in your browser ended, so the next Capri can attach
