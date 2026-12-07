@@ -149,6 +149,8 @@ ollama.pin(brains.fast);
 ollama.pin(brains.main);
 // fast Qwen 4 (PolyStrata) went to sleep after 5 idle minutes: Inkling back on the RTX before the next live turn
 require('./polystrata').setOnIdleStop(() => ollama.warm(brains.fast, -1));
+// which engine runs Inkling: 'turbo' (default) or 'polystrata' (needs our engine with token probabilities)
+require('./polystrata').setInklingEngine(config.load().inklingEngine);
 ollama.setContextFor(brains.fast, LOCAL_CONTEXT_DEFAULTS.fast);
 ollama.setContextFor(brains.main, LOCAL_CONTEXT_DEFAULTS.main);
 if (DEV && process.env.CAPRI_BENCH_MODELS === '1') {
@@ -2580,6 +2582,7 @@ function updateConfig(patch) {
     windowWatch?.refresh();
   }
   if ('phone' in patch) applyPhone();
+  if ('inklingEngine' in patch) require('./polystrata').setInklingEngine(patch.inklingEngine);
   const cfg = rendererConfig();
   overlay?.webContents.send('capri:config', cfg);
   rebuildTray();
