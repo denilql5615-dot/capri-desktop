@@ -21,7 +21,8 @@ const BENCH_VAULT_ROOT = path.join(TMP_ROOT, 'bench-vault');
 const BENCH_PRIVATE_VAULT = path.join(TMP_ROOT, 'bench-private-vault-2026-12-05');
 const BENCH_WORKDIR = path.join(TMP_ROOT, 'bench-workdir');
 const FIXTURES_DIR = path.join(ROOT, 'tests', 'fixtures');
-const HEARTBEAT_FILE = 'D:\\Capri\\genesis-src\\.tmp\\lead-heartbeat.json';
+// the lead's own pulse (the watchdog's) unless CAPRI_BENCH_HEARTBEAT gives the runner a file of its own
+const HEARTBEAT_FILE = process.env.CAPRI_BENCH_HEARTBEAT || 'D:\\Capri\\genesis-src\\.tmp\\lead-heartbeat.json';
 
 const MEDIA_INVOICE = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98-4341-9e86-126f4964c879\\scratch\\vl_bench\\doc_invoice.png';
 const MEDIA_AUDIO = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98-4341-9e86-126f4964c879\\scratch\\crashtest\\audio.wav';
@@ -792,6 +793,8 @@ async function runLiveTask(model, task, style, signal) {
       timeoutMs,
     }, signal);
     await cleanupTabs();
+    // her own failure ("Не вышло ответить: …") is an error of the run, not an answer to grade
+    if (/^Не вышло ответить:/.test(turnRes.answer || '')) throw new Error(turnRes.answer);
 
     turns.push({
       ...turnRes,
@@ -856,7 +859,8 @@ async function runWaveForModels({ waveNum, items, modelsToRun, existing, outputP
   const deferred = [];
   for (const model of modelsToRun) {
     const installed = await listOllamaInstalled();
-    if (!installed.includes(model.ollamaName)) {
+    // PolyStrata's fast Qwen is not an Ollama model: polystrata.js checks its files
+    if (model.engine !== 'polystrata' && !installed.includes(model.ollamaName)) {
       console.log(`[bench][wave ${waveNum}] Model ${model.ollamaName} not installed in Ollama yet — deferring to end of wave.`);
       deferred.push(model);
       continue;

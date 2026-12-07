@@ -60,9 +60,15 @@ const SPECS = Object.freeze({
     tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt')],
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
+      '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
     },
   },
 });
+// Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
+// CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--attn-requant q5_k --loop-bf16"; CAPRI_INKLING_ENGINE
+// overrides the config's inklingEngine.
+const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['64k'];
+const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
 const PROFILES = SPECS.qwen.profiles;
 
 // capri-qwen4-iq2:poly = 16K; :poly-32k / :poly-64k open the long windows.
@@ -114,7 +120,8 @@ function installedNames() {
 
 /** 'turbo' (default) or 'polystrata': which engine runs Inkling (config inklingEngine). */
 function setInklingEngine(mode) {
-  inklingEngine = mode === 'polystrata' ? 'polystrata' : 'turbo';
+  const want = process.env.CAPRI_INKLING_ENGINE || mode;
+  inklingEngine = want === 'polystrata' ? 'polystrata' : 'turbo';
 }
 /** Inkling runs here: asked for, the engine has logprobs (her router), and the files are there. */
 function inklingOnPoly(model) {
@@ -152,7 +159,7 @@ function configFile(spec, prof) {
     arch: s.arch,
     tokenizer: s.tokenizer,
     model_name: name,
-    args: ['--model', s.model, '--max-context', String(prof.ctx), ...prof.args, ...s.tail],
+    args: ['--model', s.model, '--max-context', String(prof.ctx), ...prof.args, ...s.tail, ...extraArgs(spec)],
     parallel: 1,
     exe: engineExe(),
     cwd: ROOT,
@@ -233,7 +240,7 @@ async function sleep(reason = 'handoff') {
 
 /** Starts (or keeps) the engine for `spec` ('qwen' | 'inkling'); a Qwen model name picks its window. */
 async function ensure({ spec = 'qwen', model, onBeforeStart } = {}) {
-  const prof = spec === 'qwen' ? profileFor(model) : SPECS[spec].profiles['64k'];
+  const prof = spec === 'qwen' ? profileFor(model) : inklingProfile();
   const key = `${spec}:${prof.id}`;
   if (isRunning() && activeKey === key && await healthy()) {
     touchIdle();
@@ -347,6 +354,8 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
   const effort = inkling ? inklingEffort(think) : effortFor(think);
   // Inkling: Turbo's budget (at least 2048, 3072 without one) and temperatures, so a switch changes only the engine
   const maxTokens = inkling ? (numPredict > 0 ? Math.max(numPredict, 2048) : 3072) : (numPredict > 0 ? numPredict : 2048);
+  const tSent = Date.now();
+  let tFirst = 0; // the first token (thinking, text or a call): reading the prompt before it, generating after
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -388,6 +397,7 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
       if (!choice) continue;
       if (choice.finish_reason) finish = choice.finish_reason;
       const d = choice.delta || {};
+      if (!tFirst && (d.reasoning_content || d.content || d.tool_calls)) tFirst = Date.now();
       if (d.reasoning_content) { thinking += d.reasoning_content; try { onThinking?.(d.reasoning_content); } catch {} }
       if (d.content) { text += d.content; onDelta(d.content); }
       for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
@@ -412,6 +422,7 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
     numCtx: prof.ctx,
     ...(start.loadMs > 0 && { loadDurationNs: start.loadMs * 1e6 }),
     ...(finish && { doneReason: finish }),
+    ...(tFirst && { promptEvalDurationNs: (tFirst - tSent) * 1e6, evalDurationNs: Math.max(1, Date.now() - tFirst) * 1e6 }),
     ...(thinking.length > 0 && { thinkingChars: thinking.length }),
     engine: 'polystrata',
     polyProfile: `${spec}:${prof.id}`,
