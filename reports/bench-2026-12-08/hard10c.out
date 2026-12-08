@@ -1,0 +1,5 @@
+2026-12-08T09:15:35.358Z quit: strata-poly=false electron=false
+2026-12-08T09:16:35.379Z START hard_poly128_default env={"CAPRI_INKLING_ENGINE":"polystrata","CAPRI_POLY_INKLING_PROFILE":"128k","CAPRI_POLY_INKLING_ARGS":""}
+2026-12-08T09:34:48.836Z END hard_poly128_default exit=0
+2026-12-08T09:34:49.608Z quit: strata-poly=false electron=false
+2026-12-08T09:34:49.669Z live Altair started

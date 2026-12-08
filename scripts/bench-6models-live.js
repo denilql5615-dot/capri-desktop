@@ -481,11 +481,18 @@ async function preflight() {
   for (const [id, st, d] of list) lines.push(`  ${String(st).padEnd(15)} ${id.padEnd(18)} ${d}`);
   const probes = [['wger', 'упражнения с гантелями для плеч'], ['nomad-kiwix', 'угарный газ'], ['capri-web', 'погода Ташкент'], ['freshrss', 'новости'], ['opennotebook', 'тест'], ['obsidian', 'GENESIS']];
   for (const [id, q] of probes) {
-    let res; try { res = await ev(`window.host.connectorsQuery({ id: ${JSON.stringify(id)}, query: ${JSON.stringify(q)} }).then(r => JSON.stringify(r))`); } catch (e) { res = { ok: false, error: e.message }; }
-    const text = String(res.reply || res.text || res.error || '');
-    const fail = !res.ok || /HTTP [45]\d\d|нужен API Key|недоступ|ECONNREFUSED|timeout|не настроен/i.test(text);
+    const BAD_RE = /HTTP [45]\d\d|нужен API Key|недоступ|ECONNREFUSED|timeout|не настроен/i;
+    let res, text, fail;
+    for (let attempt = 1; attempt <= 2; attempt++) { // one retry: a web search can miss once
+      try { res = await ev(`window.host.connectorsQuery({ id: ${JSON.stringify(id)}, query: ${JSON.stringify(q)} }).then(r => JSON.stringify(r))`); } catch (e) { res = { ok: false, error: e.message }; }
+      text = String(res.reply || res.text || res.error || '');
+      fail = !res.ok || BAD_RE.test(text);
+      if (!fail) break;
+      if (attempt === 1) await sleep(5000);
+    }
     if (fail) bad++;
-    lines.push(`  query ${fail ? 'FAIL' : 'ok  '} ${id.padEnd(14)} ${text.replace(/\s+/g, ' ').slice(0, 110)}`);
+    const m = text.match(BAD_RE);
+    lines.push(`  query ${fail ? 'FAIL' : 'ok  '} ${id.padEnd(14)} ${fail ? `[${res.ok ? m?.[0] : 'not ok'}] ${text.slice(Math.max(0, (m?.index || 0) - 80), (m?.index || 0) + 80).replace(/\s+/g, ' ')}` : text.replace(/\s+/g, ' ').slice(0, 110)}`);
   }
   console.log(`[preflight]\n${lines.join('\n')}\n[preflight] real queries failed: ${bad}`);
   return bad;
