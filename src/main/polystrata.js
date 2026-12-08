@@ -254,8 +254,21 @@ async function sleep(reason = 'handoff') {
 }
 
 /** Starts (or keeps) the engine for `spec` ('qwen' | 'inkling'); a Qwen model name picks its window. */
-async function ensure({ spec = 'qwen', model, onBeforeStart } = {}) {
-  const prof = spec === 'qwen' ? profileFor(model) : inklingProfile();
+// Qwen's window grows with the prompt (the engine refuses what does not fit, it never truncates): a prompt
+// that leaves no room for an answer in 16K goes to 32K or 64K (BasinKV). ~2.5 characters a token, kept safe.
+const ANSWER_ROOM = 2048;
+function fitQwen(prof, messages) {
+  const chars = (Array.isArray(messages) ? messages : []).reduce((n, m) => n + String(m?.content || '').length, 0);
+  const need = Math.ceil(chars / 2.5) + ANSWER_ROOM;
+  for (const id of ['16k', '32k', '64k']) {
+    const p = SPECS.qwen.profiles[id];
+    if (p.ctx >= prof.ctx && p.ctx >= need) return p;
+  }
+  return SPECS.qwen.profiles['64k'];
+}
+
+async function ensure({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
+  const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model)) : inklingProfile();
   const key = `${spec}:${prof.id}`;
   if (isRunning() && activeKey === key && await healthy()) {
     touchIdle();
@@ -362,7 +375,7 @@ const label = (spec) => (spec === 'inkling' ? 'Inkling (PolyStrata)' : 'Qwen 4 (
 
 /** One streamed turn: { text, thinking, toolCalls, usage } — the shape ollama.chatTurn returns. */
 async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
-  const start = await ensure({ spec, model, onBeforeStart });
+  const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const prof = start.profile;
   const hasTools = Array.isArray(tools) && tools.length > 0;
@@ -450,7 +463,7 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
 
 /** A step as JSON held to `schema` (agent.js). The server checks the schema after generating. */
 async function jsonChat({ spec = 'qwen', model, messages, schema = null, temperature = 0.2, numPredict = 400, onBeforeStart = null }, signal) {
-  const start = await ensure({ spec, model, onBeforeStart });
+  const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
     method: 'POST',
@@ -477,7 +490,7 @@ async function jsonChat({ spec = 'qwen', model, messages, schema = null, tempera
 /** A few tokens with how sure the model was of each (her router): { content, logprobs } — Turbo's shape. */
 async function pick({ spec = 'inkling', model, messages, numPredict = 8, topLogprobs = 10, onBeforeStart = null }, signal) {
   if (!hasLogprobs()) throw new Error('Движок PolyStrata без вероятностей токенов: pick только на Turbo.');
-  const start = await ensure({ spec, model, onBeforeStart });
+  const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
     method: 'POST',
