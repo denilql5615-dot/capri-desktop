@@ -13,14 +13,51 @@ test('framesFor gives a sentence room but never runs past the model limit', () =
 });
 
 test('missing names every absent file; status before start', () => {
-  const gone = voice.missing({ ttsServer: 'Z:/no/llama-server.exe', ttsDir: 'Z:/no', ttsRef: 'Z:/no/ref.wav' });
+  const gone = voice.missing({ ttsBackend: 'llama', ttsServer: 'Z:/no/llama-server.exe', ttsDir: 'Z:/no', ttsRef: 'Z:/no/ref.wav' });
   assert.strictEqual(gone.length, 4);
   assert.strictEqual(voice.status().running, false);
 });
 
 test('usesIgpu detects Radeon 780M Vulkan1 vs CUDA0 override', () => {
-  assert.strictEqual(voice.usesIgpu({ ttsDevice: 'Vulkan1' }), true);
-  assert.strictEqual(voice.usesIgpu({ ttsDevice: 'CUDA0' }), false);
+  assert.strictEqual(voice.usesIgpu({ ttsBackend: 'llama', ttsDevice: 'Vulkan1' }), true);
+  assert.strictEqual(voice.usesIgpu({ ttsBackend: 'llama', ttsDevice: 'CUDA0' }), false);
+});
+
+test('qwentts: the engine when its files are there, llama-server otherwise or when asked; always on the Radeon', () => {
+  const qw = require('../src/main/voice/qwentts');
+  const none = { qwBin: 'Z:/no', qwModelsDir: 'Z:/no' };
+  assert.strictEqual(qw.missing(none).length, 4);
+  assert.strictEqual(voice.engine(none), 'llama');
+  assert.strictEqual(voice.engine({ ttsBackend: 'llama' }), 'llama');
+  // the RTX is never visible to it; the Radeon becomes its Vulkan0
+  assert.strictEqual(qw.engineEnv({}).GGML_VK_VISIBLE_DEVICES, '1');
+  const args = qw.serverArgs({}, 8767);
+  assert.deepStrictEqual(args.slice(args.indexOf('--device'), args.indexOf('--device') + 2), ['--device', 'Vulkan0']);
+  assert.ok(args.includes('8767'));
+  // Danyal's pick by ear: temperature 0.4 / 0.5, the frame cap passed on
+  const body = qw.speechBody({}, { input: 'Привет.', name: 'warm', seed: 3, maxFrames: 120 });
+  assert.deepStrictEqual([body.voice, body.temperature, body.subtalker_temperature, body.max_new_tokens, body.response_format], ['warm', 0.4, 0.5, 120, 'wav']);
+});
+
+test('qwentts latents: cached once per reference, encoded again only when the WAV changes', async () => {
+  const qw = require('../src/main/voice/qwentts');
+  const os = require('node:os');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const dir = fsx.mkdtempSync(pathx.join(os.tmpdir(), 'qwcache-'));
+  const wav = pathx.join(dir, 'warm.wav');
+  fsx.writeFileSync(wav, Buffer.alloc(100));
+  fsx.writeFileSync(pathx.join(dir, 'warm.txt'), 'текст эталона');
+  const cache = pathx.join(dir, 'cache');
+  fsx.mkdirSync(cache);
+  for (const ext of ['spk', 'rvq']) fsx.writeFileSync(pathx.join(cache, `warm.${ext}`), 'x');
+  fsx.writeFileSync(pathx.join(cache, 'warm.sig'), qw.signature(fsx.statSync(wav)));
+  const lat = await qw.latents({ qwCacheDir: cache, qwBin: 'Z:/no' }, 'warm', wav);
+  assert.deepStrictEqual([lat.name, lat.text, pathx.basename(lat.spk)], ['warm', 'текст эталона', 'warm.spk']);
+  // a changed reference needs the encoder again (missing here, so it fails instead of using stale latents)
+  fsx.writeFileSync(wav, Buffer.alloc(200));
+  await assert.rejects(qw.latents({ qwCacheDir: cache, qwBin: 'Z:/no' }, 'warm', wav), /не закодировался/);
+  fsx.rmSync(dir, { recursive: true, force: true });
 });
 
 test('speech.usesOwnVoice: her own voice unless VoiceStudio is picked', () => {

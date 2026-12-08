@@ -5,11 +5,14 @@
 // on 127.0.0.1, started on the first line she says, stopped after a quiet spell to give the GPU back,
 // brought back after a crash (at most 3 times a minute). Replaces VoiceStudio (still selectable).
 // Bench: genesis-src/reports + Obsidian «Голос Альтаир»: similarity 0.84, ~0.6x real time on the RTX 4060.
+// 2026-12-08: the same model on qwentts.cpp (voice/qwentts.js) is the engine when it is installed: 1.2x real time on
+// the Radeon instead of 0.84x, references encoded once. ttsBackend 'llama' brings llama-server back.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const presets = require('./presets');
+const qw = require('./qwentts');
 
 const OLLAMA_LIB_DIR = path.join(process.env.LOCALAPPDATA || 'C:\\Users\\user\\AppData\\Local', 'Programs', 'Ollama', 'lib', 'ollama');
 const OLLAMA_VULKAN_DIR = path.join(OLLAMA_LIB_DIR, 'vulkan');
@@ -35,6 +38,8 @@ const DEFAULTS = {
   ttsPort: 8767,
   ttsIdleMin: 3,
   ttsCtx: 2048, // a line of text + up to 512 audio frames; the server default reserved ~3 GB of VRAM
+  ttsBackend: 'auto', // 'auto': qwentts.cpp when installed, else llama-server; 'llama': llama-server
+  ...qw.DEFAULTS,
 };
 const START_TIMEOUT_MS = 90000;
 const FRAMES_PER_SEC = 12.5; // the 12 Hz codec
@@ -47,19 +52,23 @@ let restarts = [];
 let idleTimer = null;
 const refCache = new Map();
 let stopping = false;
+let registered = new Set(); // voices the running qwentts server knows by name
 
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
 const url = (voice) => `http://127.0.0.1:${opt(voice, 'ttsPort')}`;
-const usesIgpu = (voice) => /^vulkan1$/i.test(String(opt(voice, 'ttsDevice') || '').trim());
+/** 'qwentts' or 'llama': which engine speaks for her. */
+const engine = (voice) => (opt(voice, 'ttsBackend') !== 'llama' && !qw.missing(voice).length ? 'qwentts' : 'llama');
+const usesIgpu = (voice) => engine(voice) === 'qwentts' || /^vulkan1$/i.test(String(opt(voice, 'ttsDevice') || '').trim());
 
 function missing(voice) {
+  if (engine(voice) === 'qwentts') return [opt(voice, 'ttsRef')].filter((p) => !fs.existsSync(p));
   const need = [opt(voice, 'ttsServer'), path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')),
     path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')), opt(voice, 'ttsRef')];
   return need.filter((p) => !fs.existsSync(p));
 }
 
 async function healthy(voice) {
-  try { const r = await fetch(`${url(voice)}/health`, { signal: AbortSignal.timeout(1500) }); return r.ok; } catch { return false; }
+  try { const r = await fetch(`${url(voice)}${engine(voice) === 'qwentts' ? '/v1/models' : '/health'}`, { signal: AbortSignal.timeout(1500) }); return r.ok; } catch { return false; }
 }
 
 /** Start her voice if it is not running; resolves true when it answers. */
@@ -69,10 +78,12 @@ function ensure(voice) {
   const gone = missing(voice);
   if (gone.length) { last = { ok: false, error: `нет файлов голоса: ${gone.join(', ')}` }; return Promise.resolve(false); }
   stopping = false;
-  const serverBin = opt(voice, 'ttsServer');
+  registered = new Set();
+  const useQw = engine(voice) === 'qwentts';
+  const serverBin = useQw ? path.join(opt(voice, 'qwBin'), 'tts-server.exe') : opt(voice, 'ttsServer');
   const device = String(opt(voice, 'ttsDevice') || '').trim();
   const serverCwd = voice?.ttsCwd || (serverBin === OLLAMA_LLAMA_SERVER && /^vulkan/i.test(device) ? OLLAMA_VULKAN_DIR : path.dirname(serverBin));
-  const args = [
+  const args = useQw ? qw.serverArgs(voice, opt(voice, 'ttsPort')) : [
     '-m', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsModelFile')),
     '-mm', path.join(opt(voice, 'ttsDir'), opt(voice, 'ttsMmprojFile')),
     ...(device ? ['--device', device, '--fit', 'off'] : []),
@@ -80,7 +91,7 @@ function ensure(voice) {
     '-b', '256', '-ub', '128', // small batches: ~2.7 GB instead of 3.1, fast warm synth (~1.04x RT on Radeon 780M)
     '-lm', 'none', // no memory-mapped copy of the model in RAM
   ];
-  const procEnv = serverBin === OLLAMA_LLAMA_SERVER
+  const procEnv = useQw ? qw.engineEnv(voice) : serverBin === OLLAMA_LLAMA_SERVER
     ? { ...process.env, PATH: `${serverCwd};${OLLAMA_LIB_DIR};${process.env.PATH || ''}` }
     : process.env;
   const proc = spawn(serverBin, args, { cwd: serverCwd, env: procEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -274,29 +285,48 @@ async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, br
     ? presets.matchReactionToPreset(wantedReaction, presetId, { reactionsDir: opt(voice, 'ttsReactionsDir') })
     : null;
   const reactHit = compatibleReaction ? reactionWav(compatibleReaction, voice) : null;
-  const ref = reference(voice, presetHit?.file || null);
-
-  const body = {
-    input: spoken,
-    lang: 'ru',
-    speaker_ref_b64: ref.b64,
-    ...(ref.text && { speaker_ref_text: ref.text }),
-    n_predict: framesFor(spoken),
-    response_format: 'wav',
-    seed: seed ?? opt(voice, 'ttsSeed'),
-  };
   const reqSignal = signal
     ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
     : AbortSignal.timeout(timeoutMs);
-  const res = await fetch(`${url(voice)}/tts`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: reqSignal,
-  });
-  armIdle(voice);
-  if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
-  let wav = Buffer.from(await res.arrayBuffer());
+  let wav;
+  if (engine(voice) === 'qwentts') {
+    // the preset's own reference, registered once per server start from its cached latents
+    const name = presetHit ? presetHit.id : 'altair';
+    if (!registered.has(name)) {
+      await qw.register(url(voice), await qw.latents(voice, name, presetHit?.file || opt(voice, 'ttsRef')));
+      registered.add(name);
+    }
+    const res = await fetch(`${url(voice)}/v1/audio/speech`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(qw.speechBody(voice, { input: spoken, name, seed: seed ?? opt(voice, 'ttsSeed'), maxFrames: framesFor(spoken) })),
+      signal: reqSignal,
+    });
+    armIdle(voice);
+    if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    wav = Buffer.from(await res.arrayBuffer());
+  } else {
+    const ref = reference(voice, presetHit?.file || null);
+
+    const body = {
+      input: spoken,
+      lang: 'ru',
+      speaker_ref_b64: ref.b64,
+      ...(ref.text && { speaker_ref_text: ref.text }),
+      n_predict: framesFor(spoken),
+      response_format: 'wav',
+      seed: seed ?? opt(voice, 'ttsSeed'),
+    };
+    const res = await fetch(`${url(voice)}/tts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: reqSignal,
+    });
+    armIdle(voice);
+    if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    wav = Buffer.from(await res.arrayBuffer());
+  }
   if (reactHit) wav = concatWav(reactHit.wav, wav, { gapMs: 120 });
   last = { ...last, preset: presetHit ? presetHit.id : 'default', reaction: reactHit?.reaction?.slot || null };
   return wav;
@@ -317,6 +347,6 @@ const listPresets = (voice) => presets.listPresets({ presetsDir: opt(voice, 'tts
 const listReactions = (voice) => presets.listReactions({ reactionsDir: opt(voice, 'ttsReactionsDir') });
 
 module.exports = {
-  DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu,
+  DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu, engine,
   presets, concatWav, parseWavPcm, reactionWav, listPresets, listReactions,
 };

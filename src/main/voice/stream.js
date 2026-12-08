@@ -12,6 +12,7 @@ const { forSpeech: speakable } = require('./normalize');
 
 const FILLER_DELAY_MS = 3000;
 const MAX_SPOKEN_CHARS = 1800;
+const QWENTTS_SPLIT = Object.freeze({ minFirstChars: 40, firstMaxChars: 160, minChars: 220, maxChars: 420 });
 
 // Common abbreviations where a trailing dot must NOT end a spoken sentence.
 const ABBREV_RE = /(?:^|[\s(])(?:т\.(?:д|е|п|к|н|ч)|и т\.д|и т\.п|г|гг|см|стр|рис|гл|ул|д|кв|мин|сек|руб|тыс|млн|млрд|им|др|пр|проф|e\.g|i\.e|vs|etc|mr|mrs|ms|dr|st)\.$/i;
@@ -164,7 +165,9 @@ function createVoiceStream({
   onChunk = () => {},
   synthSentence = null,
 } = {}) {
-  const splitter = createSentenceSplitter();
+  // qwentts.cpp keeps every reference encoded, so a short first piece costs nothing extra: her first sentence
+  // (from 40 characters) starts the voice; later pieces stay long for one smooth intonation (2026-12-08)
+  const splitter = createSentenceSplitter(herVoice.engine(voice) === 'qwentts' ? QWENTTS_SPLIT : undefined);
   const internalAbort = new AbortController();
   const combinedSignal = signal ? AbortSignal.any([signal, internalAbort.signal]) : internalAbort.signal;
 
@@ -321,6 +324,7 @@ function createVoiceStream({
 }
 
 module.exports = {
+  QWENTTS_SPLIT,
   FILLER_DELAY_MS,
   createSentenceSplitter,
   pickFillerMp3,
