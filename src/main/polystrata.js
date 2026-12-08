@@ -32,7 +32,17 @@ const DEFAULT_PORT = 18797;
 const IDLE_MS = 5 * 60 * 1000;
 const START_TIMEOUT_MS = 180_000;
 
-const QWEN_GGUF = path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf');
+// Qwen 4: Heretic v2 (OS-Software, no refusals) in ISTA-DASLab's GSQ-RCO IQ3_XXS (base-model quality at 3.25 bpw),
+// its second file the full BF16 n-gram table (read from the SSD, never in VRAM) - Danyal 2026-12-08.
+// The older UD-IQ2_XS stays the fallback while the new files are not there.
+const qwenFiles = (dir, stem) => [1, 2].map((n) => path.join(ROOT, 'models', dir, `${stem}-0000${n}-of-00002.gguf`));
+const QWEN_HERETIC = qwenFiles('GSQ-RCO-Heretic-v2', 'Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ3_XXS');
+const QWEN_IQ2 = qwenFiles('UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS');
+const QWEN_HERETIC_DONE = path.join(ROOT, 'models', 'GSQ-RCO-Heretic-v2', 'READY'); // written once both files are whole
+const QWEN_PARTS = process.env.CAPRI_POLY_QWEN_IQ2 !== '1' && fs.existsSync(QWEN_HERETIC_DONE) ? QWEN_HERETIC : QWEN_IQ2;
+const QWEN_GGUF = QWEN_PARTS[0];
+// expert use counts: the new build learns its own, seeded from the IQ2 one (the same 40 x 256 experts)
+const QWEN_PROFILE = path.join(ROOT, QWEN_PARTS === QWEN_HERETIC ? 'gsq-heretic-experts.bin' : 'iq2-8k-experts.bin');
 const INKLING_GGUF = process.env.CAPRI_INKLING_TURBO_GGUF || 'D:\\Capri\\models\\test\\inkling_gsq\\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf';
 
 // Profiles from Codex's bench. Qwen: 16K with the q8_0 KV cache (--vram-pool dropped: it died on an 11.7K
@@ -41,10 +51,12 @@ const SPECS = Object.freeze({
   qwen: {
     arch: 'qwen4exp',
     model: QWEN_GGUF,
-    files: [QWEN_GGUF, path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf'), path.join(ROOT, 'iq2-8k-experts.bin')],
+    files: [...QWEN_PARTS, QWEN_PROFILE],
     tokenizer: path.join(ROOT, 'qwen-tokenizer', 'tokenizer'),
     modelName: 'capri-qwen4-iq2:poly',
-    tail: ['--expert-profile', path.join(ROOT, 'iq2-8k-experts.bin'), '--tail-skip', '4', '--defer-rank', '4'],
+    tail: ['--expert-profile', QWEN_PROFILE, '--tail-skip', '4', '--defer-rank', '4',
+      // the same limits as Inkling's (2026-12-08): 8 CPU threads, 1.5 GB of VRAM left to Windows, parked conversations
+      '--threads', '8', '--vram-reserve-mib', '1536', '--conversation-cache-mib', '3072'],
     profiles: {
       '16k': { id: '16k', ctx: 16384, args: ['--kv', 'q8_0'] },
       '32k': { id: '32k', ctx: 32768, args: ['--basinkv'] },
