@@ -61,7 +61,10 @@ const SPECS = Object.freeze({
     // 8 CPU threads like Turbo (the default 70% of 16 kept the laptop CPU hot) and 1.5 GB of VRAM left to Windows
     // (the default 256-768 MiB, halved after the first request, froze the desktop) - Danyal 2026-12-08
     tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16',
-      '--threads', '8', '--vram-reserve-mib', '1536'],
+      '--threads', '8', '--vram-reserve-mib', '1536',
+      // a conversation the router or the judge interrupts is parked in RAM, not read again (2026-12-08: without it
+      // one 35-token router call made the next turn read 3.6K tokens anew)
+      '--conversation-cache-mib', '3072'],
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
       '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
@@ -155,7 +158,15 @@ function touchIdle() {
   idleTimer.unref?.();
 }
 
+// Inkling's conversation goes to disk before the engine sleeps and comes back when it starts again
+const SESSION_DIR = path.join(ROOT, 'altair-sessions');
+const SESSION_FILE = 'inkling-last.bin';
+const SESSION_MIN_TOKENS = 4096;           // shorter ones are read again faster than a file is written and read
+const SESSION_MAX_AGE_MS = 24 * 3600_000;
+let lastInkling = { kind: null, tokens: 0 }; // the conversation the engine holds now
+
 function configFile(spec, prof) {
+  if (spec === 'inkling') fs.mkdirSync(SESSION_DIR, { recursive: true });
   const s = SPECS[spec];
   const dir = path.join(ROOT, 'altair-configs');
   fs.mkdirSync(dir, { recursive: true });
@@ -169,6 +180,7 @@ function configFile(spec, prof) {
     parallel: 1,
     exe: engineExe(),
     cwd: ROOT,
+    ...(spec === 'inkling' && { slot_save_path: SESSION_DIR }),
   }, null, 2));
   return file;
 }
@@ -252,12 +264,32 @@ function stop(reason = 'manual') {
 }
 
 /** Puts the engine to sleep and waits for the GPU to be free. Resolves true if it was running. */
+async function slotAction(action, timeoutMs) {
+  const res = await fetch(`${baseUrl()}/slots/0?action=${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ filename: SESSION_FILE }), signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`slot ${action} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 160)}`);
+}
+
 async function sleep(reason = 'handoff') {
   if (!child && !ready) return false;
+  // only the main chat is worth keeping: a router or judge call last means the chat is parked in RAM, gone with it
+  if (String(activeKey).startsWith('inkling:') && lastInkling.kind === 'chat' && lastInkling.tokens >= SESSION_MIN_TOKENS && await healthy()) {
+    await slotAction('save', 60_000).then(() => devLog(`session saved ${lastInkling.tokens} tokens (${reason})`)).catch((e) => devLog(`session not saved: ${e.message}`));
+  }
+  lastInkling = { kind: null, tokens: 0 };
   stop(reason);
   await waitReleased();
   return true;
 }
+
+async function restoreSession() {
+  const file = path.join(SESSION_DIR, SESSION_FILE);
+  let st; try { st = fs.statSync(file); } catch { return; }
+  if (Date.now() - st.mtimeMs > SESSION_MAX_AGE_MS) return;
+  // a chat that starts with the saved conversation goes on from its end; anything else is read as before
+  await slotAction('restore', 120_000).then(() => devLog(`session restored (${Math.round(st.size / 1048576)} MB)`)).catch((e) => devLog(`session not restored: ${e.message}`));
+}
+
+const devLog = (m) => { if (process.argv.includes('--dev')) console.log(`[polystrata] ${m}`); };
 
 /** Starts (or keeps) the engine for `spec` ('qwen' | 'inkling'); a Qwen model name picks its window. */
 // Qwen's window grows with the prompt (the engine refuses what does not fit, it never truncates): a prompt
@@ -314,6 +346,7 @@ async function ensure({ spec = 'qwen', model, onBeforeStart, messages = null } =
         last = { ok: true, port: port(), key, ctx: prof.ctx, loadMs: Date.now() - t0, error: null, logprobs: hasLogprobs() };
         touchIdle();
         if (process.argv.includes('--dev')) console.log(`[polystrata] ready ${key} load=${last.loadMs}ms logprobs=${hasLogprobs()}`);
+        if (spec === 'inkling') await restoreSession();
         return resolve(true);
       }
       if (Date.now() - t0 > START_TIMEOUT_MS) {
@@ -380,6 +413,30 @@ function parseArgs(raw) {
 const label = (spec) => (spec === 'inkling' ? 'Inkling (PolyStrata)' : 'Qwen 4 (PolyStrata)');
 
 /** One streamed turn: { text, thinking, toolCalls, usage } — the shape ollama.chatTurn returns. */
+
+// --dev only: how much of each prompt PolyStrata took from its cache, and where the prompt stopped matching the
+// previous one (a changing line near the top makes it read the whole conversation again). .tmp/poly-cache.jsonl
+let lastSent = '';
+function cacheTrace(kind, msgs, raw, ms) {
+  if (!process.argv.includes('--dev')) return;
+  try {
+    const now = JSON.stringify(toOpenAiMessages(msgs));
+    let i = 0; const n = Math.min(now.length, lastSent.length);
+    while (i < n && now.charCodeAt(i) === lastSent.charCodeAt(i)) i++;
+    const row = {
+      t: new Date().toISOString(), kind,
+      promptTokens: raw?.prompt_tokens ?? null,
+      cachedTokens: raw?.prompt_tokens_details?.cached_tokens ?? raw?.timings?.cache_n ?? null,
+      ms, chars: now.length, samePrefixChars: i,
+      diverge: i < now.length ? { was: lastSent.slice(i, i + 40), now: now.slice(i, i + 40) } : null,
+    };
+    lastSent = now;
+    const dir = path.join(__dirname, '..', '..', '.tmp');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'poly-cache.jsonl'), `${JSON.stringify(row)}\n`);
+  } catch {}
+}
+
 async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
   const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
@@ -463,6 +520,8 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
     polyProfile: `${spec}:${prof.id}`,
     reasoningEffort: effort,
   };
+  cacheTrace(hasTools ? 'chat+tools' : 'chat', messages, raw, Date.now() - tSent);
+  if (inkling) lastInkling = { kind: 'chat', tokens: (raw?.prompt_tokens || 0) + (raw?.completion_tokens || 0) };
   try { onUsage?.(usage); } catch {}
   return { text, thinking, toolCalls, usage };
 }
@@ -489,6 +548,8 @@ async function jsonChat({ spec = 'qwen', model, messages, schema = null, tempera
   touchIdle();
   const json = await res.json();
   if (json.error) throw new Error(json.error.message || String(json.error));
+  cacheTrace('json', messages, json.usage, null);
+  if (spec === 'inkling') lastInkling = { kind: 'json', tokens: 0 };
   // a model sometimes wraps the object in a ```json fence (Codex's bench): hand back the object itself
   return String(json.choices?.[0]?.message?.content || '').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
 }
@@ -517,6 +578,8 @@ async function pick({ spec = 'inkling', model, messages, numPredict = 8, topLogp
   touchIdle();
   const json = await res.json();
   if (json.error) throw new Error(json.error.message || String(json.error));
+  cacheTrace('pick', messages, json.usage, null);
+  if (spec === 'inkling') lastInkling = { kind: 'pick', tokens: 0 };
   const choice = json.choices?.[0] || {};
   const content = String(choice.message?.content || '');
   const entries = require('./inkling-turbo').extractTextLogprobs(choice.logprobs?.content || []);
