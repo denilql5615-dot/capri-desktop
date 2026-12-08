@@ -486,7 +486,9 @@ async function preflight() {
     for (let attempt = 1; attempt <= 2; attempt++) { // one retry: a web search can miss once
       try { res = await ev(`window.host.connectorsQuery({ id: ${JSON.stringify(id)}, query: ${JSON.stringify(q)} }).then(r => JSON.stringify(r))`); } catch (e) { res = { ok: false, error: e.message }; }
       text = String(res.reply || res.text || res.error || '');
-      fail = !res.ok || BAD_RE.test(text);
+      // web results carry page text ("сервис недоступен, отключите VPN" on some site): there only an empty result fails
+      const fenced = /^<<<UNTRUSTED CONNECTOR DATA/.test(text);
+      fail = !res.ok || (fenced ? /ничего не нашёл|^<<<[^\n]*>>>\s*<<<END/.test(text) : BAD_RE.test(text));
       if (!fail) break;
       if (attempt === 1) await sleep(5000);
     }
