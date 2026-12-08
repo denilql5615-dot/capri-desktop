@@ -205,6 +205,21 @@ function engineAlive() {
 }
 
 /** Waits until the engine process is gone (the server's job object takes it down); forces it after maxMs. */
+// the old server's port, still held while it shuts down (a restart right after a stop: "port already in use")
+function portBusy() {
+  return new Promise((resolve) => {
+    const sock = require('node:net').connect({ host: '127.0.0.1', port: port() });
+    const done = (busy) => { sock.destroy(); resolve(busy); };
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+    sock.setTimeout(800, () => done(false));
+  });
+}
+async function waitPortFree(maxMs = 20_000) {
+  const until = Date.now() + maxMs;
+  while (Date.now() < until && await portBusy()) await new Promise((r) => setTimeout(r, 500));
+}
+
 async function waitReleased(maxMs = 15_000) {
   const until = Date.now() + maxMs;
   while (Date.now() < until) {
@@ -258,6 +273,7 @@ async function ensure({ spec = 'qwen', model, onBeforeStart } = {}) {
   if (typeof onBeforeStart === 'function') await onBeforeStart().catch(() => {});
   // an engine left by a crashed Electron would hold the GPU
   if (await engineAlive()) await waitReleased(1000);
+  await waitPortFree();
 
   stopping = false;
   const t0 = Date.now();

@@ -993,6 +993,13 @@ async function main() {
   const smokeLimit = Number(args.find((a) => a.startsWith('--smoke='))?.slice(8) || 0);
 
   const allModels = JSON.parse(fs.readFileSync(modelsArg, 'utf8'));
+  // a night run trimmed on the go: wave-override.json next to the results, { "<model key>": <max wave> }
+  let maxWaveEff = maxWave;
+  try {
+    const over = JSON.parse(fs.readFileSync(path.join(path.dirname(outputPath), 'wave-override.json'), 'utf8'));
+    const k = allModels.length === 1 && allModels[0].key;
+    if (k && Number(over[k]) > 0) { maxWaveEff = Number(over[k]); console.log(`[bench] wave-override: ${k} up to wave ${maxWaveEff}`); }
+  } catch {}
   const modelsList = onlyModel ? allModels.filter((m) => m.key === onlyModel) : allModels;
   const canonicalCases = loadCanonicalCases();
   const extraCases = buildExtraCases();
@@ -1040,7 +1047,7 @@ async function main() {
     }
 
     // WAVE 2 (Remaining 80 unique tasks to reach full 129/129 for all 6 models)
-    if (maxWave >= 2 && wave2.length > 0) {
+    if (maxWaveEff >= 2 && wave2.length > 0) {
       let deferred2 = await runWaveForModels({
         waveNum: 2, items: wave2, modelsToRun: modelsList, existing, outputPath, monitor, childRef, allModels,
       });
@@ -1052,7 +1059,7 @@ async function main() {
     }
 
     // WAVE 3 (Mirror style for all 120 canonical tasks to reach full 249/249)
-    if (maxWave >= 3 && wave3.length > 0) {
+    if (maxWaveEff >= 3 && wave3.length > 0) {
       let deferred3 = await runWaveForModels({
         waveNum: 3, items: wave3, modelsToRun: modelsList, existing, outputPath, monitor, childRef, allModels,
       });
