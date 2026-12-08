@@ -13,7 +13,7 @@ const presets = require('./presets');
 const qw = require('./qwentts');
 
 const DEFAULTS = {
-  ttsRef: 'D:\Capri\models\voice\altair_ref.wav',
+  ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
   ttsPresetsDir: presets.DEFAULTS.presetsDir,
   ttsReactionsDir: presets.DEFAULTS.reactionsDir,
   ttsSeed: 3, // the take Danyal liked best; a fixed seed keeps her delivery the same from line to line

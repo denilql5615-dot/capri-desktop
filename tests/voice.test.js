@@ -18,6 +18,10 @@ test('missing names every absent file; status before start', () => {
   assert.strictEqual(voice.status().running, false);
 });
 
+test('her reference path keeps its backslashes', () => {
+  assert.strictEqual(voice.DEFAULTS.ttsRef, String.raw`D:\Capri\models\voice\altair_ref.wav`);
+});
+
 test('her voice is always on the Radeon 780M', () => {
   assert.strictEqual(voice.usesIgpu({}), true);
   assert.strictEqual(voice.engine({}), 'qwentts');
