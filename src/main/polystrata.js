@@ -57,8 +57,11 @@ const SPECS = Object.freeze({
     files: [INKLING_GGUF, path.join(ROOT, 'inkling-iq2-local-profile.txt')],
     tokenizer: path.join(ROOT, 'inkling-tokenizer', 'tokenizer'),
     modelName: 'capri-inkling-gsq-uncensored:noproj',
-    // requant + loop-bf16: +25% tok/s at the same quality (night bench 2026-12-08, reports/bench-2026-12-08)
-    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16'],
+    // requant + loop-bf16: +25% tok/s at the same quality (night bench 2026-12-08, reports/bench-2026-12-08).
+    // 8 CPU threads like Turbo (the default 70% of 16 kept the laptop CPU hot) and 1.5 GB of VRAM left to Windows
+    // (the default 256-768 MiB, halved after the first request, froze the desktop) - Danyal 2026-12-08
+    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16',
+      '--threads', '8', '--vram-reserve-mib', '1536'],
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
       '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
