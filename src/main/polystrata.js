@@ -57,7 +57,8 @@ const SPECS = Object.freeze({
     files: [INKLING_GGUF, path.join(ROOT, 'inkling-iq2-local-profile.txt')],
     tokenizer: path.join(ROOT, 'inkling-tokenizer', 'tokenizer'),
     modelName: 'capri-inkling-gsq-uncensored:noproj',
-    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt')],
+    // requant + loop-bf16: +25% tok/s at the same quality (night bench 2026-12-08, reports/bench-2026-12-08)
+    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16'],
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
       '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
@@ -65,7 +66,7 @@ const SPECS = Object.freeze({
   },
 });
 // Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
-// CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--attn-requant q5_k --loop-bf16"; CAPRI_INKLING_ENGINE
+// CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--some-flag"; CAPRI_INKLING_ENGINE
 // overrides the config's inklingEngine.
 const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['64k'];
 const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);

@@ -101,8 +101,9 @@ const DEFAULTS = {
   telegramChatId: null,
   router: true, // her router (router.js) sorts what you say and how hard; false: keywords only
   // which engine runs Inkling: 'turbo' (llama-server, inkling-turbo.js) or 'polystrata' (polystrata.js, ~27%
-  // faster on long answers; only with the engine built with token probabilities, else Turbo all the same)
-  inklingEngine: 'turbo',
+  // faster on long answers; only with the engine built with token probabilities, else Turbo all the same).
+  // PolyStrata by default since the night bench 2026-12-08 (64K, requant q5_k + loop-bf16)
+  inklingEngine: 'polystrata',
   morningBrief: { enabled: true, time: '09:00', last: null }, // your day, said each morning (brief.js)
   vaultChats: true, // your talks with her in <vault>/Сырьё/Чаты, what Claude/Codex made in <vault>/Результаты
   vaultSearch: true, // her web search log in <vault>/Сырьё/Поиск: question, where, results, pages read, answer
