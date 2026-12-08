@@ -65,6 +65,8 @@ const SPECS = Object.freeze({
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
       '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
+      // trial 2026-12-08: the model takes 1M (24 layers, most with a 1024-token sliding window)
+      '256k': { id: '256k', ctx: 262144, args: ['--kv', 'q4_0'] },
     },
   },
 });

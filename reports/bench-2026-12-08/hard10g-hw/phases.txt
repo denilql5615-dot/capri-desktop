@@ -1,0 +1,6 @@
+14:58:57 hard_poly256 cool-down 60s
+14:59:57 hard_poly256 START
+15:13:25 hard_poly256 END exit=0
+15:13:53 hard_poly256 cool-down 60s
+15:14:53 hard_poly256 START
+15:19:43 hard_poly256 END exit=0
