@@ -1,0 +1,2 @@
+\GPU Adapter Memory(*)\Dedicated Usage
+\GPU Adapter Memory(*)\Shared Usage

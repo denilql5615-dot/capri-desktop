@@ -165,8 +165,11 @@ class Brains {
   }
 
   async withModel(model, run, signal) {
+    // already inside withModel for this very model (a bench model that is also her fast role): no second lock
+    if (this.visionRunning && this.holding === model) return run();
     if (this.visionRunning || this.transition || this.mainRuns) throw new Error(VISION_BUSY);
     this.visionRunning = true;
+    this.holding = model;
     try {
       const sidecar = typeof this.ollama.isSidecarModel === 'function' && this.ollama.isSidecarModel(model);
       const loaded = await this.ollama.loadedModels(signal);
@@ -191,6 +194,7 @@ class Brains {
       return await run();
     } finally {
       this.visionRunning = false;
+      this.holding = null;
     }
   }
 

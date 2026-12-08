@@ -21,7 +21,8 @@ const BENCH_VAULT_ROOT = path.join(TMP_ROOT, 'bench-vault');
 const BENCH_PRIVATE_VAULT = path.join(TMP_ROOT, 'bench-private-vault-2026-12-05');
 const BENCH_WORKDIR = path.join(TMP_ROOT, 'bench-workdir');
 const FIXTURES_DIR = path.join(ROOT, 'tests', 'fixtures');
-const HEARTBEAT_FILE = 'D:\\Capri\\genesis-src\\.tmp\\lead-heartbeat.json';
+// the lead's own pulse (the watchdog's) unless CAPRI_BENCH_HEARTBEAT gives the runner a file of its own
+const HEARTBEAT_FILE = process.env.CAPRI_BENCH_HEARTBEAT || 'D:\\Capri\\genesis-src\\.tmp\\lead-heartbeat.json';
 
 const MEDIA_INVOICE = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98-4341-9e86-126f4964c879\\scratch\\vl_bench\\doc_invoice.png';
 const MEDIA_AUDIO = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98-4341-9e86-126f4964c879\\scratch\\crashtest\\audio.wav';
@@ -30,7 +31,7 @@ const MEDIA_VIDEO = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98
 const OLLAMA_BASE = 'http://127.0.0.1:11434';
 const BRIDGE_PORT = 8770;
 const DEBUG_PORT = 47823;
-const TIMEOUT_MS = 240_000;
+const TIMEOUT_MS = 480_000; // 240 s until 2026-12-08: slow tool chains (V, I) were cut, not stuck
 const HEAVY_TIMEOUT_MS = 320_000;
 
 const AVAIL_LIMIT_BYTES = 0.30 * 1024 ** 3;
@@ -467,12 +468,44 @@ async function sleepEyes(reason = 'bench-switch') {
   }).catch(() => {});
 }
 
-async function sleepTurbo(reason = 'bench-switch') {
+
+// Before the tasks: every connector of the bench copy checked, and a real query to the ones the tasks use
+// (2026-12-08: Wger answered 403 inside the bench copy while the live Altair's worked). --preflight-only stops after it.
+async function preflight() {
+  const ev = async (js) => {
+    const r = await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/eval`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ js }), signal: AbortSignal.timeout(120_000) });
+    const j = await r.json(); if (!j.ok) throw new Error(JSON.stringify(j).slice(0, 200)); return JSON.parse(j.value);
+  };
+  const lines = []; let bad = 0;
+  const list = await ev('window.host.connectorsCheck({}).then(r => JSON.stringify((r.connectors || r.items || []).map(c => [c.id, c.status || c.health?.status, String(c.detail || c.health?.detail || "").slice(0, 90)])))');
+  for (const [id, st, d] of list) lines.push(`  ${String(st).padEnd(15)} ${id.padEnd(18)} ${d}`);
+  const probes = [['wger', 'упражнения с гантелями для плеч'], ['nomad-kiwix', 'угарный газ'], ['capri-web', 'погода Ташкент'], ['freshrss', 'новости'], ['opennotebook', 'тест'], ['obsidian', 'GENESIS']];
+  for (const [id, q] of probes) {
+    const BAD_RE = /HTTP [45]\d\d|нужен API Key|недоступ|ECONNREFUSED|timeout|не настроен/i;
+    let res, text, fail;
+    for (let attempt = 1; attempt <= 2; attempt++) { // one retry: a web search can miss once
+      try { res = await ev(`window.host.connectorsQuery({ id: ${JSON.stringify(id)}, query: ${JSON.stringify(q)} }).then(r => JSON.stringify(r))`); } catch (e) { res = { ok: false, error: e.message }; }
+      text = String(res.reply || res.text || res.error || '');
+      // web results carry page text ("сервис недоступен, отключите VPN" on some site): there only an empty result fails
+      const fenced = /^<<<UNTRUSTED CONNECTOR DATA/.test(text);
+      fail = !res.ok || (fenced ? /ничего не нашёл|^<<<[^\n]*>>>\s*<<<END/.test(text) : BAD_RE.test(text));
+      if (!fail) break;
+      if (attempt === 1) await sleep(5000);
+    }
+    if (fail) bad++;
+    const m = text.match(BAD_RE);
+    lines.push(`  query ${fail ? 'FAIL' : 'ok  '} ${id.padEnd(14)} ${fail ? `[${res.ok ? m?.[0] : 'not ok'}] ${text.slice(Math.max(0, (m?.index || 0) - 80), (m?.index || 0) + 80).replace(/\s+/g, ' ')}` : text.replace(/\s+/g, ' ').slice(0, 110)}`);
+  }
+  console.log(`[preflight]\n${lines.join('\n')}\n[preflight] real queries failed: ${bad}`);
+  return bad;
+}
+
+async function sleepTurbo(reason = 'bench-switch', poly = false) {
   await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/inkling-turbo`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sleep: true, reason }),
-    signal: AbortSignal.timeout(8000),
+    body: JSON.stringify({ sleep: true, reason, poly }),
+    signal: AbortSignal.timeout(30000),
   }).catch(() => {});
 }
 
@@ -753,8 +786,8 @@ async function runLiveTask(model, task, style, signal) {
   const benchPolicy = policyForTask(task.id);
   const isHeavy = ['qwen4', 'inkling_heretic', '26b'].includes(model.key);
   const timeoutMs = task.id === 'V03'
-    ? 480_000
-    : (task.block === 'C' || isHeavy || task.block === 'V') ? 360_000 : TIMEOUT_MS;
+    ? 900_000
+    : (task.block === 'C' || isHeavy || task.block === 'V') ? 600_000 : TIMEOUT_MS;
 
   const baseStages = task.stages ?? [task];
   const isTeam = Array.isArray(task.team) && task.team.length === 3;
@@ -792,6 +825,8 @@ async function runLiveTask(model, task, style, signal) {
       timeoutMs,
     }, signal);
     await cleanupTabs();
+    // her own failure ("Не вышло ответить: …") is an error of the run, not an answer to grade
+    if (/^Не вышло ответить:/.test(turnRes.answer || '')) throw new Error(turnRes.answer);
 
     turns.push({
       ...turnRes,
@@ -856,7 +891,8 @@ async function runWaveForModels({ waveNum, items, modelsToRun, existing, outputP
   const deferred = [];
   for (const model of modelsToRun) {
     const installed = await listOllamaInstalled();
-    if (!installed.includes(model.ollamaName)) {
+    // PolyStrata's fast Qwen is not an Ollama model: polystrata.js checks its files
+    if (model.engine !== 'polystrata' && !installed.includes(model.ollamaName)) {
       console.log(`[bench][wave ${waveNum}] Model ${model.ollamaName} not installed in Ollama yet — deferring to end of wave.`);
       deferred.push(model);
       continue;
@@ -911,7 +947,7 @@ async function runWaveForModels({ waveNum, items, modelsToRun, existing, outputP
         console.log(`[bench] Timeout on ${key} — flushing lingering runner so next task starts clean...`);
         await reapLeakedCamoufoxTabs(6);
         await sleepEyes('timeout-flush');
-        await sleepTurbo('timeout-flush');
+        await sleepTurbo('timeout-flush', true); // PolyStrata too: it holds the model writing the dropped answer
         await unloadAllOllama();
       } else if (!guarded.ok && guarded.stopReason !== 'memory' && /busy|terminated|прервал|занята|fetch failed|ECONNREFUSED|socket hang up/i.test(guarded.error || '')) {
         console.log(`[bench] Transient error on ${key} (${guarded.error}) — recovering & retrying once...`);
@@ -989,6 +1025,13 @@ async function main() {
   const smokeLimit = Number(args.find((a) => a.startsWith('--smoke='))?.slice(8) || 0);
 
   const allModels = JSON.parse(fs.readFileSync(modelsArg, 'utf8'));
+  // a night run trimmed on the go: wave-override.json next to the results, { "<model key>": <max wave> }
+  let maxWaveEff = maxWave;
+  try {
+    const over = JSON.parse(fs.readFileSync(path.join(path.dirname(outputPath), 'wave-override.json'), 'utf8'));
+    const k = allModels.length === 1 && allModels[0].key;
+    if (k && Number(over[k]) > 0) { maxWaveEff = Number(over[k]); console.log(`[bench] wave-override: ${k} up to wave ${maxWaveEff}`); }
+  } catch {}
   const modelsList = onlyModel ? allModels.filter((m) => m.key === onlyModel) : allModels;
   const canonicalCases = loadCanonicalCases();
   const extraCases = buildExtraCases();
@@ -1023,6 +1066,9 @@ async function main() {
     updateHeartbeat('starting bench Altair instance');
     await unloadAllOllama();
     childRef.current = await startBenchAltair();
+    const preBad = await preflight().catch((e) => { console.log('[preflight] error ' + e.message); return 99; });
+    if (args.includes('--preflight-only')) { console.log('[preflight] done'); return; }
+    if (preBad && !args.includes('--ignore-preflight')) throw new Error(`preflight: ${preBad} connector(s) fail a real query`);
     if (existing.size === 0) await seedEncryptedBranches();
 
     // WAVE 1 (49 core tasks across ALL 12 blocks for ALL 6 models)
@@ -1036,7 +1082,7 @@ async function main() {
     }
 
     // WAVE 2 (Remaining 80 unique tasks to reach full 129/129 for all 6 models)
-    if (maxWave >= 2 && wave2.length > 0) {
+    if (maxWaveEff >= 2 && wave2.length > 0) {
       let deferred2 = await runWaveForModels({
         waveNum: 2, items: wave2, modelsToRun: modelsList, existing, outputPath, monitor, childRef, allModels,
       });
@@ -1048,7 +1094,7 @@ async function main() {
     }
 
     // WAVE 3 (Mirror style for all 120 canonical tasks to reach full 249/249)
-    if (maxWave >= 3 && wave3.length > 0) {
+    if (maxWaveEff >= 3 && wave3.length > 0) {
       let deferred3 = await runWaveForModels({
         waveNum: 3, items: wave3, modelsToRun: modelsList, existing, outputPath, monitor, childRef, allModels,
       });

@@ -3382,6 +3382,7 @@ class PhoneBridge {
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
+      if (process.argv.includes('--dev')) console.error('[phone] chat failed:', err?.stack || err);
       return { reply: `Не вышло ответить: ${err.message}`, brain: 'error' };
     }
   }

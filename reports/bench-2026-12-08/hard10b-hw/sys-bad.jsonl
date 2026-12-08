@@ -1,0 +1,10 @@
+{"t":"13:01:48","top":"","ram":""}
+{"t":"13:01:53","top":"","ram":""}
+{"t":"13:01:58","top":"","ram":""}
+{"t":"13:02:03","top":"","ram":""}
+{"t":"13:02:08","top":"","ram":""}
+{"t":"13:02:13","top":"","ram":""}
+{"t":"13:02:18","top":"","ram":""}
+{"t":"13:02:22","cpuUtil":18,"cpuPerf":112,"dpc":0,"availGB":15.85,"pagesSec":0,"commitGB":19.29,"queue":1,"diskPct":0,"diskReadMBs":0.3,"top":"powershell#2=1.02 kensaku=0.86 familiar=0.64 dwm=0.48 System=0.43 WmiPrvSE#3=0.32 familiar-box=0.16 Beamer#1=0.1","ram":"dwm=0.8 camoufox#5=0.58 camoufox#6=0.25 camoufox#8=0.25 kensaku=0.23 camoufox=0.22"}
+{"t":"13:02:27","cpuUtil":37,"cpuPerf":115,"dpc":0,"availGB":15.88,"pagesSec":50,"commitGB":19.22,"queue":0,"diskPct":5,"diskReadMBs":0.6,"top":"dwm=0.78 kensaku=0.46 Antigravity#5=0.41 ekrn=0.36 claude#4=0.36 Taskmgr=0.31 svchost#81=0.31 ProtonVPN.Client=0.31","ram":"dwm=0.8 camoufox#5=0.58 camoufox#6=0.25 camoufox#8=0.25 kensaku=0.23 camoufox=0.22"}
+{"t":"13:02:32","cpuUtil":21,"cpuPerf":110,"dpc":0,"availGB":15.76,"pagesSec":0,"commitGB":19.38,"queue":0,"diskPct":0,"diskReadMBs":0,"top":"claude#6=0.84 dwm=0.47 Taskmgr=0.26 System=0.26 kensaku=0.26 familiar-box=0.26 ekrn=0.26 claude#4=0.15","ram":"dwm=0.8 camoufox#5=0.58 camoufox#8=0.29 camoufox#6=0.25 camoufox=0.22 camoufox#1=0.05"}

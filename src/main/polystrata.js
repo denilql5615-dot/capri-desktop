@@ -1,28 +1,30 @@
 'use strict';
 
-// PolyStrata sidecar for the fast heavy worker: Qwen 4 35B-A3B UD-IQ2_XS on RTX 4060 8 GB (experimental).
-// Codex's bench 2026-12-08 (Obsidian GENESIS/PolyStrata — передача Claude и план интеграции): same 16K
-// document 52 s here vs 177 s on Ollama Q4_K_M; ~74–77 tok/s. The Q4_K_M worker in Ollama stays the default
-// and the fallback: this one is picked by hand ("Qwen 4 · быстрый"), 32K/64K only when asked for.
+// PolyStrata sidecar (D:\Capri\tools\polystrata): one engine on the RTX 4060 at a time, for two models.
 //
-// The engine is PolyStrata's own OpenAI-compatible server (Python, terminal/serve/server.py) over
-// strata-poly.exe, both from the official release in D:\Capri\tools\polystrata. It owns the RTX while it runs:
-// Inkling Turbo and Ollama models are put to sleep before it starts (onBeforeStart), and it goes to sleep
-// itself when idle or when another GPU model is asked for (sleep()). After a stop we wait until the engine
-// process is really gone, so the next model never meets a half-freed GPU.
+// - Qwen 4 35B-A3B UD-IQ2_XS: the fast heavy worker, picked by hand ("Qwen 4 · быстрый", 16K/32K/64K).
+//   Codex's bench 2026-12-08: a 16K document 52 s here vs 177 s on Ollama Q4_K_M. The Ollama worker stays.
+// - Inkling 2 Mini GSQ-RCO IQ2_S (the GGUF Turbo runs): her base on PolyStrata instead of Turbo when
+//   `inklingEngine: 'polystrata'` (setInklingEngine). Codex: +27–28% on long answers and warm turns.
+//   Her router needs token probabilities (pick): the release engine has none, so pick and the whole switch
+//   need the engine built from source with them (altair-engine\, branch altair/logprobs of the source);
+//   without it Inkling stays on Turbo whatever the setting says.
+//
+// The server is PolyStrata's own OpenAI-compatible one (Python, terminal/serve/server.py). Inkling Turbo and
+// Ollama models sleep before it starts (onBeforeStart); it sleeps when idle or when another GPU model is asked
+// for, and after a stop we wait until the engine process is gone, so the next model meets a free card.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 
-const ROOT = process.env.CAPRI_POLYSTRATA_DIR || 'D:\\Capri\\tools\\polystrata\\v0.2.20-poly.12';
+const BASE = process.env.CAPRI_POLYSTRATA_BASE || 'D:\\Capri\\tools\\polystrata';
+const ROOT = process.env.CAPRI_POLYSTRATA_DIR || path.join(BASE, 'v0.2.20-poly.12');
 const SERVER = path.join(ROOT, 'PolyStrata-0.2.20-poly.12', 'terminal', 'serve', 'server.py');
 const TOOLS = path.join(ROOT, 'PolyStrata-0.2.20-poly.12', 'terminal', 'tools');
-const ENGINE = path.join(ROOT, 'strata-poly.exe');
-const MODEL = path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf');
-const MODEL_PLE = path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf');
-const TOKENIZER = path.join(ROOT, 'qwen-tokenizer', 'tokenizer');
-const EXPERTS = path.join(ROOT, 'iq2-8k-experts.bin');
+const RELEASE_ENGINE = path.join(ROOT, 'strata-poly.exe');
+// ours: the same source with logprobs (one engine change, see the source's altair/logprobs branch)
+const ALTAIR_ENGINE = path.join(BASE, 'altair-engine', 'strata-poly.exe');
 const PYTHON = process.env.CAPRI_POLYSTRATA_PYTHON || 'py';
 const PYTHON_ARGS = process.env.CAPRI_POLYSTRATA_PYTHON ? [] : ['-3.13'];
 
@@ -30,51 +32,116 @@ const DEFAULT_PORT = 18797;
 const IDLE_MS = 5 * 60 * 1000;
 const START_TIMEOUT_MS = 180_000;
 
-// Profiles from Codex's bench: 16K uses the q8_0 KV cache (--vram-pool dropped: it died on an 11.7K input);
-// 32K/64K use BasinKV (hot FP16 cache in VRAM, int8 cold tier in RAM; it refuses --kv q8_0).
-const PROFILES = Object.freeze({
-  '16k': { id: '16k', ctx: 16384, args: ['--kv', 'q8_0'] },
-  '32k': { id: '32k', ctx: 32768, args: ['--basinkv'] },
-  '64k': { id: '64k', ctx: 65536, args: ['--basinkv'] },
+const QWEN_GGUF = path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf');
+const INKLING_GGUF = process.env.CAPRI_INKLING_TURBO_GGUF || 'D:\\Capri\\models\\test\\inkling_gsq\\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf';
+
+// Profiles from Codex's bench. Qwen: 16K with the q8_0 KV cache (--vram-pool dropped: it died on an 11.7K
+// input), 32K/64K with BasinKV (it refuses --kv q8_0). Inkling: Turbo's 64K / q4_0, no draft model.
+const SPECS = Object.freeze({
+  qwen: {
+    arch: 'qwen4exp',
+    model: QWEN_GGUF,
+    files: [QWEN_GGUF, path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf'), path.join(ROOT, 'iq2-8k-experts.bin')],
+    tokenizer: path.join(ROOT, 'qwen-tokenizer', 'tokenizer'),
+    modelName: 'capri-qwen4-iq2:poly',
+    tail: ['--expert-profile', path.join(ROOT, 'iq2-8k-experts.bin'), '--tail-skip', '4', '--defer-rank', '4'],
+    profiles: {
+      '16k': { id: '16k', ctx: 16384, args: ['--kv', 'q8_0'] },
+      '32k': { id: '32k', ctx: 32768, args: ['--basinkv'] },
+      '64k': { id: '64k', ctx: 65536, args: ['--basinkv'] },
+    },
+  },
+  inkling: {
+    arch: 'inkling2_loop',
+    model: INKLING_GGUF,
+    files: [INKLING_GGUF, path.join(ROOT, 'inkling-iq2-local-profile.txt')],
+    tokenizer: path.join(ROOT, 'inkling-tokenizer', 'tokenizer'),
+    modelName: 'capri-inkling-gsq-uncensored:noproj',
+    // requant + loop-bf16: +25% tok/s at the same quality (night bench 2026-12-08, reports/bench-2026-12-08).
+    // 8 CPU threads like Turbo (the default 70% of 16 kept the laptop CPU hot) and 1.5 GB of VRAM left to Windows
+    // (the default 256-768 MiB, halved after the first request, froze the desktop) - Danyal 2026-12-08
+    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16',
+      '--threads', '8', '--vram-reserve-mib', '1536',
+      // a conversation the router or the judge interrupts is parked in RAM, not read again (2026-12-08: without it
+      // one 35-token router call made the next turn read 3.6K tokens anew)
+      '--conversation-cache-mib', '3072'],
+    profiles: {
+      '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
+      '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
+      // the model takes 1M (24 layers, most with a 1024-token sliding window); 256K tested filled to 98%
+      '256k': { id: '256k', ctx: 262144, args: ['--kv', 'q4_0'] },
+    },
+  },
 });
+// Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
+// CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--some-flag"; CAPRI_INKLING_ENGINE
+// overrides the config's inklingEngine.
+const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['256k']; // 256K by default (Danyal 2026-12-08): the same speed as 64K on short turns; 256K filled read in 11.6 min, no freezes
+const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
+const PROFILES = SPECS.qwen.profiles;
 
 // capri-qwen4-iq2:poly = 16K; :poly-32k / :poly-64k open the long windows.
-const MODEL_RE = /^capri-qwen4-iq2:poly(?:-(32k|64k))?$/i;
+const QWEN_RE = /^capri-qwen4-iq2:poly(?:-(32k|64k))?$/i;
 const MODEL_NAMES = Object.freeze(['capri-qwen4-iq2:poly', 'capri-qwen4-iq2:poly-32k', 'capri-qwen4-iq2:poly-64k']);
+const INKLING_RE = /^capri-inkling-gsq-uncensored(?::(?:noproj|turbo))?$/i;
 
 let child = null;
 let ready = null;
 let idleTimer = null;
 let stopping = false;
-let activeProfileId = null;
+let activeKey = null;   // 'qwen:16k', 'inkling:64k'
 let onIdleStop = null;
-let last = { ok: false, port: DEFAULT_PORT, profile: null, error: null, loadMs: 0 };
+let inklingEngine = 'turbo';
+let last = { ok: false, port: DEFAULT_PORT, key: null, error: null, loadMs: 0 };
 
 const port = () => Number(process.env.CAPRI_POLYSTRATA_PORT) || DEFAULT_PORT;
 const baseUrl = () => `http://127.0.0.1:${port()}`;
+const blocked = () => process.env.CAPRI_POLYSTRATA === '0' || Boolean(process.env.NODE_TEST_CONTEXT && process.env.CAPRI_POLYSTRATA !== '1');
+
+/** Our engine (with logprobs) when it is built, else the release's. */
+function engineExe() {
+  return fs.existsSync(ALTAIR_ENGINE) ? ALTAIR_ENGINE : RELEASE_ENGINE;
+}
+/** Token probabilities (pick) come only from our build of the engine. */
+function hasLogprobs() {
+  return engineExe() === ALTAIR_ENGINE;
+}
 
 function isTargetModel(model) {
-  return MODEL_RE.test(String(model || '').trim());
+  return QWEN_RE.test(String(model || '').trim());
 }
 
 function profileFor(model) {
-  const m = MODEL_RE.exec(String(model || '').trim());
-  return PROFILES[(m && m[1]) ? m[1].toLowerCase() : '16k'];
+  const m = QWEN_RE.exec(String(model || '').trim());
+  return SPECS.qwen.profiles[(m && m[1]) ? m[1].toLowerCase() : '16k'];
 }
 
-function available() {
-  if (process.env.CAPRI_POLYSTRATA === '0') return false;
-  if (process.env.NODE_TEST_CONTEXT && process.env.CAPRI_POLYSTRATA !== '1') return false;
-  return [SERVER, ENGINE, MODEL, MODEL_PLE, EXPERTS, path.join(TOKENIZER, 'vocab.json')].every((f) => fs.existsSync(f));
+function available(spec = 'qwen') {
+  if (blocked()) return false;
+  const s = SPECS[spec];
+  return Boolean(s) && [SERVER, engineExe(), path.join(s.tokenizer, 'vocab.json'), ...s.files].every((f) => fs.existsSync(f));
 }
 
-/** The names to offer next to Ollama's own models (empty when the engine or the model is missing). */
+/** The fast Qwen names to offer next to Ollama's own models (empty when its engine or files are missing). */
 function installedNames() {
-  return available() ? [...MODEL_NAMES] : [];
+  return available('qwen') ? [...MODEL_NAMES] : [];
+}
+
+/** 'turbo' (default) or 'polystrata': which engine runs Inkling (config inklingEngine). */
+function setInklingEngine(mode) {
+  const want = process.env.CAPRI_INKLING_ENGINE || mode;
+  inklingEngine = want === 'polystrata' ? 'polystrata' : 'turbo';
+}
+/** Inkling runs here: asked for, the engine has logprobs (her router), and the files are there. */
+function inklingOnPoly(model) {
+  return inklingEngine === 'polystrata' && INKLING_RE.test(String(model || '').trim()) && hasLogprobs() && available('inkling');
 }
 
 function isRunning() {
   return Boolean(child && child.exitCode === null);
+}
+function runningSpec() {
+  return isRunning() && activeKey ? activeKey.split(':')[0] : null;
 }
 
 /** Called once the engine has gone to sleep on its own (idle): the place to bring Inkling back. */
@@ -85,30 +152,40 @@ function setOnIdleStop(fn) {
 function touchIdle() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    sleep('idle').then((was) => { if (was) try { onIdleStop?.(); } catch {} });
+    const was = runningSpec();
+    sleep('idle').then((stopped) => { if (stopped && was !== 'inkling') try { onIdleStop?.(); } catch {} });
   }, IDLE_MS);
   idleTimer.unref?.();
 }
 
-function configFile(prof) {
+// Inkling's conversation goes to disk before the engine sleeps and comes back when it starts again
+const SESSION_DIR = path.join(ROOT, 'altair-sessions');
+const SESSION_FILE = 'inkling-last.bin';
+const SESSION_MIN_TOKENS = 4096;           // shorter ones are read again faster than a file is written and read
+const SESSION_MAX_AGE_MS = 24 * 3600_000;
+let lastInkling = { kind: null, tokens: 0 }; // the conversation the engine holds now
+
+function configFile(spec, prof) {
+  if (spec === 'inkling') fs.mkdirSync(SESSION_DIR, { recursive: true });
+  const s = SPECS[spec];
   const dir = path.join(ROOT, 'altair-configs');
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `qwen-iq2-${prof.id}.json`);
-  const cfg = {
-    arch: 'qwen4exp',
-    tokenizer: TOKENIZER,
-    model_name: prof.id === '16k' ? MODEL_NAMES[0] : `${MODEL_NAMES[0]}-${prof.id}`,
-    args: ['--model', MODEL, '--max-context', String(prof.ctx), ...prof.args,
-      '--expert-profile', EXPERTS, '--tail-skip', '4', '--defer-rank', '4'],
+  const file = path.join(dir, `${spec}-${prof.id}.json`);
+  const name = spec === 'qwen' && prof.id !== '16k' ? `${s.modelName}-${prof.id}` : s.modelName;
+  fs.writeFileSync(file, JSON.stringify({
+    arch: s.arch,
+    tokenizer: s.tokenizer,
+    model_name: name,
+    args: ['--model', s.model, '--max-context', String(prof.ctx), ...prof.args, ...s.tail, ...extraArgs(spec)],
     parallel: 1,
-    exe: ENGINE,
+    exe: engineExe(),
     cwd: ROOT,
-  };
-  fs.writeFileSync(file, JSON.stringify(cfg, null, 2));
+    ...(spec === 'inkling' && { slot_save_path: SESSION_DIR }),
+  }, null, 2));
   return file;
 }
 
-/** The CUDA DLLs the release keeps next to it (cuda\…\bin), first on PATH; its Python packages on PYTHONPATH. */
+/** The CUDA DLLs next to the engines (the release's cuda\…\bin; ours: CUDA 12.9's bin), first on PATH. */
 function engineEnv() {
   const dllDirs = [];
   const walk = (dir, depth) => {
@@ -118,6 +195,7 @@ function engineEnv() {
     if (entries.some((e) => e.isFile() && /\.dll$/i.test(e.name))) dllDirs.push(dir);
     for (const e of entries) if (e.isDirectory() && !/^(jinja2|jsonschema|__pycache__)$/.test(e.name)) walk(path.join(dir, e.name), depth + 1);
   };
+  if (hasLogprobs()) walk(path.dirname(ALTAIR_ENGINE), 0);
   walk(path.join(ROOT, 'cuda'), 0);
   return {
     ...process.env,
@@ -145,6 +223,21 @@ function engineAlive() {
 }
 
 /** Waits until the engine process is gone (the server's job object takes it down); forces it after maxMs. */
+// the old server's port, still held while it shuts down (a restart right after a stop: "port already in use")
+function portBusy() {
+  return new Promise((resolve) => {
+    const sock = require('node:net').connect({ host: '127.0.0.1', port: port() });
+    const done = (busy) => { sock.destroy(); resolve(busy); };
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+    sock.setTimeout(800, () => done(false));
+  });
+}
+async function waitPortFree(maxMs = 20_000) {
+  const until = Date.now() + maxMs;
+  while (Date.now() < until && await portBusy()) await new Promise((r) => setTimeout(r, 500));
+}
+
 async function waitReleased(maxMs = 15_000) {
   const until = Date.now() + maxMs;
   while (Date.now() < until) {
@@ -162,7 +255,7 @@ function stop(reason = 'manual') {
   const proc = child;
   child = null;
   ready = null;
-  activeProfileId = null;
+  activeKey = null;
   if (proc) {
     try { proc.kill(); } catch {}
     last = { ...last, ok: false, sleeping: reason };
@@ -171,40 +264,76 @@ function stop(reason = 'manual') {
 }
 
 /** Puts the engine to sleep and waits for the GPU to be free. Resolves true if it was running. */
+async function slotAction(action, timeoutMs) {
+  const res = await fetch(`${baseUrl()}/slots/0?action=${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ filename: SESSION_FILE }), signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`slot ${action} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 160)}`);
+}
+
 async function sleep(reason = 'handoff') {
   if (!child && !ready) return false;
+  // only the main chat is worth keeping: a router or judge call last means the chat is parked in RAM, gone with it
+  if (String(activeKey).startsWith('inkling:') && lastInkling.kind === 'chat' && lastInkling.tokens >= SESSION_MIN_TOKENS && await healthy()) {
+    await slotAction('save', 60_000).then(() => devLog(`session saved ${lastInkling.tokens} tokens (${reason})`)).catch((e) => devLog(`session not saved: ${e.message}`));
+  }
+  lastInkling = { kind: null, tokens: 0 };
   stop(reason);
   await waitReleased();
   return true;
 }
 
-async function ensure({ model, onBeforeStart } = {}) {
-  const prof = profileFor(model);
-  if (isRunning() && activeProfileId === prof.id && await healthy()) {
+async function restoreSession() {
+  const file = path.join(SESSION_DIR, SESSION_FILE);
+  let st; try { st = fs.statSync(file); } catch { return; }
+  if (Date.now() - st.mtimeMs > SESSION_MAX_AGE_MS) return;
+  // a chat that starts with the saved conversation goes on from its end; anything else is read as before
+  await slotAction('restore', 120_000).then(() => devLog(`session restored (${Math.round(st.size / 1048576)} MB)`)).catch((e) => devLog(`session not restored: ${e.message}`));
+}
+
+const devLog = (m) => { if (process.argv.includes('--dev')) console.log(`[polystrata] ${m}`); };
+
+/** Starts (or keeps) the engine for `spec` ('qwen' | 'inkling'); a Qwen model name picks its window. */
+// Qwen's window grows with the prompt (the engine refuses what does not fit, it never truncates): a prompt
+// that leaves no room for an answer in 16K goes to 32K or 64K (BasinKV). ~2.5 characters a token, kept safe.
+const ANSWER_ROOM = 2048;
+function fitQwen(prof, messages) {
+  const chars = (Array.isArray(messages) ? messages : []).reduce((n, m) => n + String(m?.content || '').length, 0);
+  const need = Math.ceil(chars / 2.5) + ANSWER_ROOM;
+  for (const id of ['16k', '32k', '64k']) {
+    const p = SPECS.qwen.profiles[id];
+    if (p.ctx >= prof.ctx && p.ctx >= need) return p;
+  }
+  return SPECS.qwen.profiles['64k'];
+}
+
+async function ensure({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
+  const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model)) : inklingProfile();
+  const key = `${spec}:${prof.id}`;
+  if (isRunning() && activeKey === key && await healthy()) {
     touchIdle();
     return { ok: true, profile: prof, loadMs: 0 };
   }
-  if (isRunning() && activeProfileId !== prof.id) await sleep('profile-switch');
+  if (isRunning() && activeKey !== key) await sleep('switch');
   if (ready) {
     const ok = await ready;
     return { ok, profile: prof, loadMs: last.loadMs || 0 };
   }
-  if (!available()) {
-    last = { ok: false, port: port(), profile: prof.id, error: 'PolyStrata, the IQ2 model or its tokenizer is missing', loadMs: 0 };
+  if (!available(spec)) {
+    last = { ok: false, port: port(), key, error: `PolyStrata (${spec}): the engine, the model or its tokenizer is missing`, loadMs: 0 };
     return { ok: false, profile: prof, loadMs: 0 };
   }
   if (typeof onBeforeStart === 'function') await onBeforeStart().catch(() => {});
   // an engine left by a crashed Electron would hold the GPU
   if (await engineAlive()) await waitReleased(1000);
+  await waitPortFree();
 
   stopping = false;
   const t0 = Date.now();
-  const proc = spawn(PYTHON, [...PYTHON_ARGS, SERVER, '--engine', 'strata', '--config', configFile(prof),
+  const proc = spawn(PYTHON, [...PYTHON_ARGS, SERVER, '--engine', 'strata', '--config', configFile(spec, prof),
     '--host', '127.0.0.1', '--port', String(port()), '--offline', '--no-api-key'], {
     cwd: ROOT, env: engineEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   child = proc;
-  activeProfileId = prof.id;
+  activeKey = key;
   let tail = '';
   const keep = (d) => { tail = (tail + d.toString()).slice(-1500); };
   proc.stdout.on('data', keep);
@@ -214,13 +343,14 @@ async function ensure({ model, onBeforeStart } = {}) {
     const poll = async () => {
       if (child !== proc) return resolve(false);
       if (await healthy()) {
-        last = { ok: true, port: port(), profile: prof.id, ctx: prof.ctx, loadMs: Date.now() - t0, error: null };
+        last = { ok: true, port: port(), key, ctx: prof.ctx, loadMs: Date.now() - t0, error: null, logprobs: hasLogprobs() };
         touchIdle();
-        if (process.argv.includes('--dev')) console.log(`[polystrata] ready qwen-iq2 ${prof.id} load=${last.loadMs}ms`);
+        if (process.argv.includes('--dev')) console.log(`[polystrata] ready ${key} load=${last.loadMs}ms logprobs=${hasLogprobs()}`);
+        if (spec === 'inkling') await restoreSession();
         return resolve(true);
       }
       if (Date.now() - t0 > START_TIMEOUT_MS) {
-        last = { ok: false, port: port(), profile: prof.id, error: 'polystrata startup timeout', loadMs: Date.now() - t0 };
+        last = { ok: false, port: port(), key, error: 'polystrata startup timeout', loadMs: Date.now() - t0 };
         sleep('timeout');
         return resolve(false);
       }
@@ -228,9 +358,9 @@ async function ensure({ model, onBeforeStart } = {}) {
     };
     poll();
     proc.on('exit', (code) => {
-      if (child === proc) { child = null; ready = null; activeProfileId = null; }
+      if (child === proc) { child = null; ready = null; activeKey = null; }
       if (stopping) return resolve(false);
-      last = { ok: false, port: port(), profile: prof.id, error: `exited (${code}) ${tail.replace(/\s+/g, ' ').slice(-300)}`.trim(), loadMs: 0 };
+      last = { ok: false, port: port(), key, error: `exited (${code}) ${tail.replace(/\s+/g, ' ').slice(-300)}`.trim(), loadMs: 0 };
       console.warn('[polystrata]', last.error);
       resolve(false);
     });
@@ -239,12 +369,16 @@ async function ensure({ model, onBeforeStart } = {}) {
   return { ok, profile: prof, loadMs: last.loadMs || 0 };
 }
 
+// Effort names. Qwen: the catalog's names ('false', 'low', … 'max'). Inkling: Turbo's mapping (numbers too).
 function effortFor(think) {
   if (think === false || think === 0 || think === 'false' || think === 'off' || think === 'none') return 'none';
   if (think === true) return 'high';
   const s = String(think ?? '').trim().toLowerCase();
   if (s === 'max') return 'xhigh';
   return ['minimal', 'low', 'medium', 'high', 'xhigh'].includes(s) ? s : 'low';
+}
+function inklingEffort(think) {
+  return require('./inkling-turbo').normalizeReasoningEffort(think);
 }
 
 function toOpenAiMessages(messages) {
@@ -276,29 +410,60 @@ function parseArgs(raw) {
   try { return JSON.parse(s); } catch { return { _raw: s }; }
 }
 
+const label = (spec) => (spec === 'inkling' ? 'Inkling (PolyStrata)' : 'Qwen 4 (PolyStrata)');
+
 /** One streamed turn: { text, thinking, toolCalls, usage } — the shape ollama.chatTurn returns. */
-async function chatTurn({ model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
-  const start = await ensure({ model, onBeforeStart });
-  if (!start.ok) throw new Error(`Qwen 4 (PolyStrata) не запустилась: ${last.error || 'неизвестная причина'}`);
+
+// --dev only: how much of each prompt PolyStrata took from its cache, and where the prompt stopped matching the
+// previous one (a changing line near the top makes it read the whole conversation again). .tmp/poly-cache.jsonl
+let lastSent = '';
+function cacheTrace(kind, msgs, raw, ms) {
+  if (!process.argv.includes('--dev')) return;
+  try {
+    const now = JSON.stringify(toOpenAiMessages(msgs));
+    let i = 0; const n = Math.min(now.length, lastSent.length);
+    while (i < n && now.charCodeAt(i) === lastSent.charCodeAt(i)) i++;
+    const row = {
+      t: new Date().toISOString(), kind,
+      promptTokens: raw?.prompt_tokens ?? null,
+      cachedTokens: raw?.prompt_tokens_details?.cached_tokens ?? raw?.timings?.cache_n ?? null,
+      ms, chars: now.length, samePrefixChars: i,
+      diverge: i < now.length ? { was: lastSent.slice(i, i + 40), now: now.slice(i, i + 40) } : null,
+    };
+    lastSent = now;
+    const dir = path.join(__dirname, '..', '..', '.tmp');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'poly-cache.jsonl'), `${JSON.stringify(row)}\n`);
+  } catch {}
+}
+
+async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
+  const start = await ensure({ spec, model, onBeforeStart, messages });
+  if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const prof = start.profile;
-  const effort = effortFor(think);
   const hasTools = Array.isArray(tools) && tools.length > 0;
+  const inkling = spec === 'inkling';
+  const effort = inkling ? inklingEffort(think) : effortFor(think);
+  // Inkling: Turbo's budget (at least 2048, 3072 without one) and temperatures, so a switch changes only the engine
+  const maxTokens = inkling ? (numPredict > 0 ? Math.max(numPredict, 2048) : 3072) : (numPredict > 0 ? numPredict : 2048);
+  const tSent = Date.now();
+  let tFirst = 0; // the first token (thinking, text or a call): reading the prompt before it, generating after
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      model: model || MODEL_NAMES[0],
+      model: model || SPECS[spec].modelName,
       messages: toOpenAiMessages(messages),
       stream: true,
       stream_options: { include_usage: true },
-      max_tokens: numPredict > 0 ? numPredict : 2048,
-      temperature: hasTools ? 0.35 : 0.85,
+      max_tokens: maxTokens,
+      temperature: hasTools ? 0.35 : (inkling ? 0.75 : 0.85),
       reasoning_effort: effort,
       ...(hasTools ? { tools } : {}),
     }),
     signal,
   });
-  if (!res.ok) throw new Error(`Qwen 4 (PolyStrata) ${res.status}: ${(await res.text().catch(() => '')).slice(0, 240)}`);
+  if (!res.ok) throw new Error(`${label(spec)} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 240)}`);
   touchIdle();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -324,6 +489,7 @@ async function chatTurn({ model, messages, tools = null, numPredict = 2048, thin
       if (!choice) continue;
       if (choice.finish_reason) finish = choice.finish_reason;
       const d = choice.delta || {};
+      if (!tFirst && (d.reasoning_content || d.content || d.tool_calls)) tFirst = Date.now();
       if (d.reasoning_content) { thinking += d.reasoning_content; try { onThinking?.(d.reasoning_content); } catch {} }
       if (d.content) { text += d.content; onDelta(d.content); }
       for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
@@ -342,30 +508,33 @@ async function chatTurn({ model, messages, tools = null, numPredict = 2048, thin
     .map(([, tc]) => ({ id: tc.id || undefined, function: { name: tc.name.trim(), arguments: parseArgs(tc.arguments) } }))
     .filter((tc) => tc.function.name);
   const usage = {
-    model: model || MODEL_NAMES[0],
+    model: model || SPECS[spec].modelName,
     promptTokens: raw?.prompt_tokens ?? null,
     evalTokens: raw?.completion_tokens ?? null,
     numCtx: prof.ctx,
     ...(start.loadMs > 0 && { loadDurationNs: start.loadMs * 1e6 }),
     ...(finish && { doneReason: finish }),
+    ...(tFirst && { promptEvalDurationNs: (tFirst - tSent) * 1e6, evalDurationNs: Math.max(1, Date.now() - tFirst) * 1e6 }),
     ...(thinking.length > 0 && { thinkingChars: thinking.length }),
     engine: 'polystrata',
-    polyProfile: prof.id,
+    polyProfile: `${spec}:${prof.id}`,
     reasoningEffort: effort,
   };
+  cacheTrace(hasTools ? 'chat+tools' : 'chat', messages, raw, Date.now() - tSent);
+  if (inkling) lastInkling = { kind: 'chat', tokens: (raw?.prompt_tokens || 0) + (raw?.completion_tokens || 0) };
   try { onUsage?.(usage); } catch {}
   return { text, thinking, toolCalls, usage };
 }
 
 /** A step as JSON held to `schema` (agent.js). The server checks the schema after generating. */
-async function jsonChat({ model, messages, schema = null, temperature = 0.2, numPredict = 400, onBeforeStart = null }, signal) {
-  const start = await ensure({ model, onBeforeStart });
-  if (!start.ok) throw new Error(`Qwen 4 (PolyStrata) не запустилась: ${last.error || 'неизвестная причина'}`);
+async function jsonChat({ spec = 'qwen', model, messages, schema = null, temperature = 0.2, numPredict = 400, onBeforeStart = null }, signal) {
+  const start = await ensure({ spec, model, onBeforeStart, messages });
+  if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      model: model || MODEL_NAMES[0],
+      model: model || SPECS[spec].modelName,
       messages: toOpenAiMessages(messages),
       stream: false,
       max_tokens: Math.max(Number(numPredict) || 400, 512),
@@ -375,16 +544,51 @@ async function jsonChat({ model, messages, schema = null, temperature = 0.2, num
     }),
     signal,
   });
-  if (!res.ok) throw new Error(`Qwen 4 (PolyStrata) ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  if (!res.ok) throw new Error(`${label(spec)} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
   touchIdle();
   const json = await res.json();
   if (json.error) throw new Error(json.error.message || String(json.error));
-  // the model sometimes wraps the object in a ```json fence (Codex's bench): hand back the object itself
+  cacheTrace('json', messages, json.usage, null);
+  if (spec === 'inkling') lastInkling = { kind: 'json', tokens: 0 };
+  // a model sometimes wraps the object in a ```json fence (Codex's bench): hand back the object itself
   return String(json.choices?.[0]?.message?.content || '').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
 }
 
+/** A few tokens with how sure the model was of each (her router): { content, logprobs } — Turbo's shape. */
+async function pick({ spec = 'inkling', model, messages, numPredict = 8, topLogprobs = 10, onBeforeStart = null }, signal) {
+  if (!hasLogprobs()) throw new Error('Движок PolyStrata без вероятностей токенов: pick только на Turbo.');
+  const start = await ensure({ spec, model, onBeforeStart, messages });
+  if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
+  const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: model || SPECS[spec].modelName,
+      messages: toOpenAiMessages(messages),
+      stream: false,
+      max_tokens: Math.max(Number(numPredict) || 8, 8),
+      temperature: 0,
+      logprobs: true,
+      top_logprobs: topLogprobs,
+      reasoning_effort: 'none',
+    }),
+    signal,
+  });
+  if (!res.ok) throw new Error(`${label(spec)} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  touchIdle();
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message || String(json.error));
+  cacheTrace('pick', messages, json.usage, null);
+  if (spec === 'inkling') lastInkling = { kind: 'pick', tokens: 0 };
+  const choice = json.choices?.[0] || {};
+  const content = String(choice.message?.content || '');
+  const entries = require('./inkling-turbo').extractTextLogprobs(choice.logprobs?.content || []);
+  if (!entries.length && content) throw new Error(`${label(spec)}: ответ без вероятностей токенов`);
+  return { content, logprobs: entries };
+}
+
 function status() {
-  return { ...last, running: isRunning(), available: available(), profile: activeProfileId };
+  return { ...last, running: isRunning(), spec: runningSpec(), available: available('qwen'), inkling: available('inkling'), logprobs: hasLogprobs(), inklingEngine };
 }
 
 module.exports = {
@@ -394,13 +598,18 @@ module.exports = {
   profileFor,
   available,
   installedNames,
+  hasLogprobs,
+  setInklingEngine,
+  inklingOnPoly,
   isRunning,
+  runningSpec,
   setOnIdleStop,
   ensure,
   stop,
   sleep,
   chatTurn,
   jsonChat,
+  pick,
   effortFor,
   status,
 };

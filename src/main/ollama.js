@@ -17,6 +17,8 @@ async function freeGpuForPolystrata() {
 async function sleepPolystrata(reason) {
   if (polystrata.isRunning()) await polystrata.sleep(reason).catch(() => {});
 }
+// Inkling on PolyStrata (config inklingEngine: 'polystrata', and our engine with token probabilities built)
+const inklingPoly = (model) => polystrata.inklingOnPoly(model);
 
 // Talking to her: a local model through Ollama (https://ollama.com). Done from here, not from
 // the overlay's page, which can't reach other local ports. Everything stays on this machine
@@ -202,6 +204,9 @@ function warm(model, keepAlive = '5m', { explicit = false } = {}) {
   if (polystrata.isTargetModel(model)) {
     return polystrata.ensure({ model, onBeforeStart: freeGpuForPolystrata }).catch(() => {});
   }
+  if (inklingPoly(model)) {
+    return polystrata.ensure({ spec: 'inkling', model, onBeforeStart: freeGpuForPolystrata }).catch(() => {});
+  }
   if (polystrata.isRunning()) return sleepPolystrata(`warm:${model}`).then(() => warm(model, keepAlive, { explicit }));
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.ensure({
@@ -259,6 +264,7 @@ function trimHeavyWorkingSet({ minBytes = 2 * 1024 * 1024 * 1024, force = false 
 async function unload(model) {
   if (!model || isCloud(model)) return true;
   if (polystrata.isTargetModel(model)) return polystrata.sleep('unload').then(() => true).catch(() => false);
+  if (inklingPoly(model) && polystrata.runningSpec() === 'inkling') await polystrata.sleep('unload').catch(() => {});
   if (inklingTurbo.isTargetModel(model)) {
     await inklingTurbo.sleep('unload').catch(() => {});
   }
@@ -330,6 +336,19 @@ async function chatTurn({ model, messages, tools = null, numPredict = 240, keepA
     : numPredict;
   if (polystrata.isTargetModel(model)) {
     return polystrata.chatTurn({
+      model,
+      messages,
+      tools,
+      numPredict: effectivePredict,
+      think: dispatch.effortId !== undefined ? dispatch.effortId : think,
+      onUsage: (u) => { lastUsage = u; try { onUsage?.(u); } catch {} },
+      onThinking,
+      onBeforeStart: freeGpuForPolystrata,
+    }, onDelta, signal);
+  }
+  if (inklingPoly(model)) {
+    return polystrata.chatTurn({
+      spec: 'inkling',
       model,
       messages,
       tools,
@@ -472,6 +491,9 @@ async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict
   if (polystrata.isTargetModel(model)) {
     return polystrata.jsonChat({ model, messages, schema, temperature, numPredict, onBeforeStart: freeGpuForPolystrata }, signal);
   }
+  if (inklingPoly(model)) {
+    return polystrata.jsonChat({ spec: 'inkling', model, messages, schema, temperature, numPredict, onBeforeStart: freeGpuForPolystrata }, signal);
+  }
   if (!isCloud(model)) await sleepPolystrata(`json:${model}`);
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.jsonChat({
@@ -506,6 +528,9 @@ async function jsonChat({ model, messages, schema, temperature = 0.2, numPredict
 // No thinking; her usual context, so she isn't loaded again between chat turns.
 async function pick({ model, messages, numPredict = 8, topLogprobs = 10, numCtx = null, retryDelayMs = 1200 }, signal) {
   if (polystrata.isTargetModel(model)) throw new Error('PolyStrata пока не отдаёт вероятности токенов: pick только на Inkling Turbo или Ollama.');
+  if (inklingPoly(model)) {
+    return polystrata.pick({ spec: 'inkling', model, messages, numPredict, topLogprobs, onBeforeStart: freeGpuForPolystrata }, signal);
+  }
   if (!isCloud(model)) await sleepPolystrata(`pick:${model}`);
   if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
     return inklingTurbo.pick({
@@ -596,6 +621,6 @@ function screenModel(list = []) {
 
 const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '').trim();
 const visionPrompt = (text) => String(text || '');
-const isSidecarModel = (model) => (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) || polystrata.isTargetModel(model);
+const isSidecarModel = (model) => (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) || polystrata.isTargetModel(model) || inklingPoly(model);
 
 module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, isSidecarModel, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };

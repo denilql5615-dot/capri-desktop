@@ -56,3 +56,24 @@ test('catalog: three fast Qwen entries next to the Ollama one, same efforts, fou
   const fast = cat.models.find((m) => m.id === 'qwen4_poly');
   assert.equal(fast.selectable, false, 'not offered when the engine did not list it');
 });
+
+test('Inkling stays on Turbo unless asked for PolyStrata and our engine with token probabilities is there', async () => {
+  const name = 'capri-inkling-gsq-uncensored:noproj';
+  assert.equal(poly.inklingOnPoly(name), false, 'default: turbo');
+  poly.setInklingEngine('polystrata');
+  try {
+    // under tests nothing is available, and the release engine has no logprobs: still Turbo
+    assert.equal(poly.inklingOnPoly(name), false);
+    assert.equal(poly.inklingOnPoly('capri-qwen4-35b-a3b:noproj'), false, 'only Inkling switches engines');
+  } finally {
+    poly.setInklingEngine('turbo');
+  }
+  assert.equal(poly.status().inklingEngine, 'turbo');
+  poly.setInklingEngine('anything else');
+  assert.equal(poly.status().inklingEngine, 'turbo');
+});
+
+test('pick refuses without an engine that gives token probabilities', async () => {
+  if (poly.hasLogprobs()) return; // our build is on this PC: the live check covers it
+  await assert.rejects(poly.pick({ model: 'capri-inkling-gsq-uncensored:noproj', messages: [] }), /вероятност/);
+});
