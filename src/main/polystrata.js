@@ -68,7 +68,7 @@ const SPECS = Object.freeze({
     profiles: {
       '64k': { id: '64k', ctx: 65536, args: ['--kv', 'q4_0'] },
       '128k': { id: '128k', ctx: 131072, args: ['--kv', 'q4_0'] },
-      // trial 2026-12-08: the model takes 1M (24 layers, most with a 1024-token sliding window)
+      // the model takes 1M (24 layers, most with a 1024-token sliding window); 256K tested filled to 98%
       '256k': { id: '256k', ctx: 262144, args: ['--kv', 'q4_0'] },
     },
   },
@@ -76,7 +76,7 @@ const SPECS = Object.freeze({
 // Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
 // CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--some-flag"; CAPRI_INKLING_ENGINE
 // overrides the config's inklingEngine.
-const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['128k']; // 128K by default (Danyal 2026-12-08): the same speed as 64K on short turns
+const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['256k']; // 256K by default (Danyal 2026-12-08): the same speed as 64K on short turns; 256K filled read in 11.6 min, no freezes
 const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
 const PROFILES = SPECS.qwen.profiles;
 
