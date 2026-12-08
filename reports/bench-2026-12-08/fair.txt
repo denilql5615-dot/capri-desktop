@@ -1,0 +1,19 @@
+== те же 20 задач W2 (контроль Turbo сегодня):
+inkling_turbo_ctl            n=20 avg 45.4s tps 34.0 evalTok 279
+inkling_poly64               n=19 avg 31.2s tps 33.4 evalTok 272
+inkling_poly64_rq            n=0 avg NaNs tps - evalTok NaN
+inkling_poly128              n=0 avg NaNs tps - evalTok NaN
+inkling_poly128_rq           n=0 avg NaNs tps - evalTok NaN
+qwen4_poly                   n=20 avg 54.4s tps 34.4 evalTok 436
+OLD inkling turbo W2         n=20 avg 36.4s tps 33.1 evalTok 455
+OLD qwen4 Q4 W2              n=20 avg 61.0s tps 21.3 evalTok 421
+== вся Волна 2 (80 задач):
+inkling_poly64               n=79 avg 33.9s tps 32.9 evalTok 304
+qwen4_poly                   n=80 avg 40.2s tps 35.0 evalTok 446
+OLD inkling turbo W2         n=80 avg 37.8s tps 33.2 evalTok 504
+OLD qwen4 Q4 W2              n=80 avg 51.3s tps 21.3 evalTok 434
+== Волна 1 (49 задач), варианты Inkling на PolyStrata:
+inkling_poly64         ok 49/49 avg 39.4s tps 32.1 auto 15/17 answerChars 621 evalTok 321
+inkling_poly64_rq      ok 49/49 avg 31.9s tps 40.2 auto 14/17 answerChars 587 evalTok 310
+inkling_poly128        ok 49/49 avg 38.5s tps 33.1 auto 15/17 answerChars 630 evalTok 312
+inkling_poly128_rq     ok 49/49 avg 36.3s tps 42.6 auto 15/17 answerChars 846 evalTok 393
