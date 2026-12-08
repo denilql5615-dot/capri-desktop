@@ -23,6 +23,8 @@ const DEFAULTS = {
   // where it becomes Vulkan0.
   qwVisibleVk: '1',
   qwDevice: 'Vulkan0',
+  // the talker's KV cache: 4096 positions by default (~450 MB); her lines need ~250 prompt + 512 frames at most
+  qwMaxSeq: 1536,
   qwTemperature: 0.4,
   qwSubTemperature: 0.5,
 };
@@ -30,7 +32,21 @@ const DEFAULTS = {
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
 const exe = (voice, name) => path.join(opt(voice, 'qwBin'), `${name}.exe`);
 const model = (voice, k) => path.join(opt(voice, 'qwModelsDir'), opt(voice, k));
-const engineEnv = (voice) => ({ ...process.env, GGML_VK_VISIBLE_DEVICES: String(opt(voice, 'qwVisibleVk')) });
+const engineEnv = (voice) => ({ ...process.env, GGML_VK_VISIBLE_DEVICES: String(opt(voice, 'qwVisibleVk')), QWENTTS_MAX_SEQ: String(opt(voice, 'qwMaxSeq')) });
+
+/**
+ * The model file stays mapped after its weights went to the Radeon (~1.9 GB of working set that nothing reads):
+ * give those pages back to Windows. Bench 2026-12-08: 5.5 GB -> 39 MB, the next line just as fast.
+ */
+function trimWorkingSet(pid) {
+  if (process.platform !== 'win32' || !pid || process.env.NODE_TEST_CONTEXT) return Promise.resolve(false);
+  const ps = [
+    "$sig='[DllImport(\"psapi.dll\")] public static extern bool EmptyWorkingSet(IntPtr hProcess);';",
+    "$t=Add-Type -MemberDefinition $sig -Name AltairVoiceTrim -Namespace Win32 -PassThru;",
+    `$p=Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p) { [void]$t::EmptyWorkingSet($p.Handle) }`,
+  ].join(' ');
+  return new Promise((resolve) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 8000 }, (err) => resolve(!err)));
+}
 
 /** The engine's files that are missing (an empty list means it can run). */
 function missing(voice) {
@@ -100,4 +116,4 @@ function speechBody(voice, { input, name, seed, maxFrames, format = 'wav' }) {
   };
 }
 
-module.exports = { DEFAULTS, missing, serverArgs, engineEnv, latents, register, speechBody, signature };
+module.exports = { DEFAULTS, missing, serverArgs, engineEnv, latents, register, speechBody, signature, trimWorkingSet };

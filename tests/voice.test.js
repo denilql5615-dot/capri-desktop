@@ -13,22 +13,20 @@ test('framesFor gives a sentence room but never runs past the model limit', () =
 });
 
 test('missing names every absent file; status before start', () => {
-  const gone = voice.missing({ ttsBackend: 'llama', ttsServer: 'Z:/no/llama-server.exe', ttsDir: 'Z:/no', ttsRef: 'Z:/no/ref.wav' });
-  assert.strictEqual(gone.length, 4);
+  const gone = voice.missing({ qwBin: 'Z:/no', qwModelsDir: 'Z:/no', ttsRef: 'Z:/no/ref.wav' });
+  assert.strictEqual(gone.length, 5); // tts-server, qwen-codec, talker, codec, reference
   assert.strictEqual(voice.status().running, false);
 });
 
-test('usesIgpu detects Radeon 780M Vulkan1 vs CUDA0 override', () => {
-  assert.strictEqual(voice.usesIgpu({ ttsBackend: 'llama', ttsDevice: 'Vulkan1' }), true);
-  assert.strictEqual(voice.usesIgpu({ ttsBackend: 'llama', ttsDevice: 'CUDA0' }), false);
+test('her voice is always on the Radeon 780M', () => {
+  assert.strictEqual(voice.usesIgpu({}), true);
+  assert.strictEqual(voice.engine({}), 'qwentts');
 });
 
-test('qwentts: the engine when its files are there, llama-server otherwise or when asked; always on the Radeon', () => {
+test('qwentts: the RTX hidden, a short KV cache, sampling picked by ear', () => {
   const qw = require('../src/main/voice/qwentts');
-  const none = { qwBin: 'Z:/no', qwModelsDir: 'Z:/no' };
-  assert.strictEqual(qw.missing(none).length, 4);
-  assert.strictEqual(voice.engine(none), 'llama');
-  assert.strictEqual(voice.engine({ ttsBackend: 'llama' }), 'llama');
+  assert.strictEqual(qw.missing({ qwBin: 'Z:/no', qwModelsDir: 'Z:/no' }).length, 4);
+  assert.strictEqual(qw.engineEnv({}).QWENTTS_MAX_SEQ, '1536');
   // the RTX is never visible to it; the Radeon becomes its Vulkan0
   assert.strictEqual(qw.engineEnv({}).GGML_VK_VISIBLE_DEVICES, '1');
   const args = qw.serverArgs({}, 8767);
