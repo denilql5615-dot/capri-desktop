@@ -230,3 +230,15 @@ test('qwentts stream: a short first piece, then growing pieces cut at the quiete
   assert.strictEqual(pieces.reduce((n, w) => n + w.length - 44, 0), pcm.length); // every sample played once
   assert.strictEqual(pieces[0].toString('ascii', 0, 4), 'RIFF');
 });
+
+test('accent: a stressed vowel becomes a capital, one-vowel words and the rest stay as they were', () => {
+  const accent = require('../src/main/voice/accent');
+  assert.strictEqual(accent.capitalize('Зам+ок на двер+и сл+оман, а в з+амке живёт кор+оль.'), 'ЗамОк на дверИ слОман, а в зАмке живёт королЬ.'.replace('королЬ', 'корОль'));
+  assert.strictEqual(accent.capitalize('Н+у т+ы же у н+ас, Д+аня, 7 ГБ'), 'Ну ты же у нас, ДАня, 7 ГБ');
+  assert.strictEqual(accent.capitalize('без ударений'), 'без ударений');
+});
+
+test('accent: without RUAccent the line goes out unchanged', async () => {
+  const accent = require('../src/main/voice/accent');
+  assert.strictEqual(await accent.stress('Это замок.', { accentPython: 'Z:/no/python.exe' }), 'Это замок.');
+});

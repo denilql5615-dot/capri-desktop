@@ -11,6 +11,7 @@ const path = require('node:path');
 const { spawn, execFile } = require('node:child_process');
 const presets = require('./presets');
 const qw = require('./qwentts');
+const accent = require('./accent');
 
 const DEFAULTS = {
   ttsRef: 'D:\\Capri\\models\\voice\\altair_ref.wav',
@@ -20,6 +21,7 @@ const DEFAULTS = {
   ttsPort: 8767,
   ttsIdleMin: 3,
   ...qw.DEFAULTS,
+  ...accent.DEFAULTS,
 };
 const START_TIMEOUT_MS = 90000;
 const FRAMES_PER_SEC = 12.5; // the 12 Hz codec
@@ -55,6 +57,7 @@ function ensure(voice) {
   if (gone.length) { last = { ok: false, error: `нет файлов голоса: ${gone.join(', ')}` }; return Promise.resolve(false); }
   stopping = false;
   registered = new Set();
+  accent.start(voice); // the stress model loads (~5 s) while the engine does
   const serverBin = path.join(opt(voice, 'qwBin'), 'tts-server.exe');
   const args = qw.serverArgs(voice, opt(voice, 'ttsPort'));
   const proc = spawn(serverBin, args, { cwd: path.dirname(serverBin), env: qw.engineEnv(voice), windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -97,6 +100,7 @@ function armIdle(voice) {
 function stop() {
   clearTimeout(idleTimer);
   stopping = true;
+  accent.stop();
   if (child) { try { child.kill(); } catch {} }
   child = null; ready = null;
 }
@@ -240,7 +244,8 @@ async function prepare(text, voice, { preset, emotion, branch, mode, reaction, s
     await qw.register(url(voice), await qw.latents(voice, name, presetHit?.file || opt(voice, 'ttsRef')));
     registered.add(name);
   }
-  return { spoken, name, presetHit, reactHit };
+  // stresses as capital vowels (accent.js); the preset above was read from the plain text
+  return { spoken: await accent.stress(spoken, voice), name, presetHit, reactHit };
 }
 
 async function speech(voice, p, { seed, format, timeoutMs, signal }) {

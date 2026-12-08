@@ -1,0 +1,85 @@
+'use strict';
+
+// Word stress for her voice (2026-12-08). Qwen3-TTS reads the acute accent and "+" as garbage, but a stressed vowel
+// written as a capital letter («замОк» / «зАмок») moves the stress, and the words stay intact. RUAccent (a Python
+// process with its own venv, accent_server.py) places the stress; here "+а" becomes "А" in words of two or more
+// vowels. By ear (Danyal): «произношение раз в 10 грамотнее». ~50 ms a line once loaded (~4 s, with her voice), 1.05 GB.
+// Whatever fails or is slow, the line goes out as it was.
+
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+
+const DEFAULTS = {
+  accentPython: 'D:\\Capri\\tools\\ruaccent-venv\\Scripts\\python.exe',
+  accentTimeoutMs: 400, // a line takes ~50 ms
+};
+const SCRIPT = path.join(__dirname, 'accent_server.py');
+const VOWELS = 'аеёиоуыэюяАЕЁИОУЫЭЮЯ';
+
+let proc = null;
+let ready = null;
+let loaded = false; // the model answered "ready"
+let seq = 0;
+const waiting = new Map();
+
+const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
+const available = (voice) => fs.existsSync(opt(voice, 'accentPython'));
+
+/** "+" before a vowel -> that vowel in capitals, only in words with two or more vowels. */
+function capitalize(marked) {
+  return String(marked).replace(/[А-Яа-яЁё+]+/g, (word) => {
+    const plain = word.replace(/\+/g, '');
+    const vowels = [...plain].filter((c) => VOWELS.includes(c)).length;
+    if (vowels < 2) return plain;
+    return word.replace(/\+([аеёиоуыэюяАЕЁИОУЫЭЮЯ])/g, (_, v) => v.toUpperCase()).replace(/\+/g, '');
+  });
+}
+
+function start(voice) {
+  if (ready) return ready;
+  if (!available(voice)) return Promise.resolve(false);
+  proc = spawn(opt(voice, 'accentPython'), ['-X', 'utf8', SCRIPT], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const p = proc;
+  ready = new Promise((resolve) => {
+    const rl = readline.createInterface({ input: p.stdout });
+    rl.on('line', (line) => {
+      let msg; try { msg = JSON.parse(line); } catch { return; }
+      if (msg.ready) { loaded = true; return resolve(true); }
+      const w = waiting.get(msg.id);
+      if (w) { waiting.delete(msg.id); w(msg.text || null); }
+    });
+    p.on('exit', () => {
+      if (proc === p) { proc = null; ready = null; loaded = false; }
+      for (const w of waiting.values()) w(null);
+      waiting.clear();
+      resolve(false);
+    });
+    p.on('error', () => resolve(false));
+  });
+  return ready;
+}
+
+function stop() {
+  if (proc) { try { proc.kill(); } catch {} }
+  proc = null; ready = null; loaded = false;
+}
+
+/** The line with its stresses as capitals, or the line itself when RUAccent is missing, down or slow. */
+async function stress(text, voice) {
+  const src = String(text || '');
+  if (!src.trim() || !available(voice)) return src;
+  start(voice);
+  if (!loaded) return src; // still loading (~4 s after her voice starts): this line goes as it is, without waiting
+  const id = ++seq;
+  const answer = new Promise((resolve) => {
+    waiting.set(id, resolve);
+    try { proc.stdin.write(`${JSON.stringify({ id, text: src })}\n`); } catch { waiting.delete(id); resolve(null); }
+  });
+  const marked = await Promise.race([answer, new Promise((r) => setTimeout(() => r(null), opt(voice, 'accentTimeoutMs')).unref?.())]);
+  waiting.delete(id);
+  return marked ? capitalize(marked) : src;
+}
+
+module.exports = { DEFAULTS, capitalize, stress, start, stop, available };
