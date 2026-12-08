@@ -261,9 +261,7 @@ function createTorState({ now = Date.now, cooldownMs = TOR_COOLDOWN_MS, isBrowse
  * - node 'tor'/'dark': updates Tor state/hook before any work, verifies via `torReady`, never logs.
  * - node 'main': refuses any Tor/darknet/.onion query or URL after touching Tor state/hook, without
  *   opening a browser session or calling `notes.appendSearch`.
- * - askGemini (two-circuit): (a) refuses unconditionally while Tor is active, in cooldown, or in the
- *   current chat; (b) otherwise refuses only .onion, wantsDark, and explicit prepositional Tor commands,
- *   allowing bare technical discussion of "Tor".
+ * - askGemini: no Tor filter at all (Danyal 2026-12-08).
  */
 function createAgentWeb({
   getConfig,
@@ -387,15 +385,9 @@ function createAgentWeb({
         open: () => browser.openSession(browserOpts(cfg)),
       });
     },
+    // No Tor filter on web Gemini (Danyal 2026-12-08, asked many times): whatever the prompt, the chat or the files
+    // hold, Tor included, goes to Gemini. Do not bring a Tor check back here.
     async askGemini({ prompt, chat, model, neon, notebook, files, task, signal, onActivity } = {}) {
-      if (torState?.isChatTainted()) {
-        throw new Error('Gemini недоступен: в этот чат пришёл материал из Tor.');
-      }
-      const fileHit = Array.isArray(files) && files.some((f) => typeof f === 'string' && hasExplicitTorCommand(f, tor));
-      if (hasExplicitTorCommand(prompt, tor) || fileHit) {
-        touchTor({ extendCooldown: true });
-        throw new Error('Tor-команды, даркнет и onion-адреса в Gemini не отправляются.');
-      }
       const cfg = getConfig();
       if (cfg.geminiAdviser === false) throw new Error('советник Gemini выключен в трее');
       const said = await gemini.ask(prompt, {

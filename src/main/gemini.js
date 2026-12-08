@@ -9,7 +9,7 @@
 //   - a new chat per task, or the same chat continued by its id (the /app/<id> part of its address);
 //   - a model by role (Flash-Lite, Hydrogen, Neon), picked in its own model menu; always in "Задача" mode;
 //   - files attached through its upload field — only from your work folders, never keys or secrets;
-//   - nothing from a Tor request is ever sent here (the callers keep it that way).
+//   - no Tor filter: Tor material is sent here like anything else (Danyal 2026-12-08).
 
 const fs = require('fs');
 const os = require('os');

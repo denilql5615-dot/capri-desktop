@@ -230,65 +230,21 @@ test('agentWeb.read refuses Tor/darknet/.onion on node=main, and calls torTouche
   assert.deepEqual(hQueryOnion.events.find(([k]) => k === 'session.readMany'), ['session.readMany', [wrapped]]);
 });
 
-test('agentWeb.askGemini two-circuit filter: circuit (b) blocks commands/.onion/dark in clean session, allows bare Tor', async () => {
-  let clock = 5_000_000;
-  const torState = createTorState({ now: () => clock });
-  const hClean = makeHarness({ torState });
-
-  // Bare discussion of Tor and unrelated topics are allowed in clean session without touching Tor
-  const ok1 = await hClean.agentWeb.askGemini({ prompt: 'Как работает сеть Tor и модуль tor.js?' });
-  assert.equal(ok1.answer, 'ok');
-  const ok2 = await hClean.agentWeb.askGemini({ prompt: 'Что такое тор? Расскажи про луковый суп' });
-  assert.equal(ok2.answer, 'ok');
-  assert.equal(hClean.geminiCalls.length, 2);
-  assert.equal(torState.inCooldown(), false);
-
-  // Circuit (b): explicit prepositional Tor commands, darknet, and .onion are refused even in clean session
-  for (const bad of [
-    'найди через тор новости',
-    'проверь по тору курс',
-    'search via tor',
-    'fetch over tor please',
-    'look up using tor',
-    'поищи в даркнете',
-    'глянь abc.onion',
-    V3_ONION,
-  ]) {
-    const tState = createTorState({ now: () => clock });
-    const h = makeHarness({ torState: tState });
-    await assert.rejects(() => h.agentWeb.askGemini({ prompt: bad }), /Gemini не отправляются/i);
-    assert.equal(h.geminiCalls.length, 0);
-    assert.deepEqual(h.events, []);
-    assert.equal(tState.inCooldown(), false); // the refusal is for this call only
+test('agentWeb.askGemini has no Tor filter (Danyal 2026-12-08): Tor talk, .onion and Tor material in her chat all go to Gemini', async () => {
+  const torState = createTorState({ now: () => 10_000_000 });
+  const h = makeHarness({ torState });
+  for (const prompt of ['найди через тор новости', 'search via tor', 'поищи в даркнете', 'глянь abc.onion', V3_ONION, 'как работает сеть Tor?']) {
+    assert.equal((await h.agentWeb.askGemini({ prompt })).answer, 'ok');
   }
-});
-
-test('agentWeb.askGemini circuit (a): only Tor material in her own chat blocks Gemini, nothing else does', async () => {
-  let browserOpen = false;
-  const torState = createTorState({ now: () => 10_000_000, isBrowserActive: () => browserOpen });
-  const h = makeHarness({ torState, allowTorMcp: true });
-
-  // an agent's own Tor search is not Altair's chat: Gemini still answers
-  await h.agentWeb.search({ query: 'bitcoin', node: 'tor', read: 0 });
-  assert.equal((await h.agentWeb.askGemini({ prompt: 'сравни два алгоритма сортировки' })).answer, 'ok');
-
-  // the Tor browser being open is not Tor material in a chat either
-  browserOpen = true;
-  assert.equal((await h.agentWeb.askGemini({ prompt: 'обычный вопрос' })).answer, 'ok');
-  browserOpen = false;
-
-  // Tor results landed in her chat: Gemini is refused until that chat is closed
   torState.touch({ inChat: true });
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'привет' }), /материал из Tor/);
-  torState.resetChat();
-  assert.equal((await h.agentWeb.askGemini({ prompt: 'привет, как работает Tor?' })).answer, 'ok');
+  assert.equal((await h.agentWeb.askGemini({ prompt: 'привет' })).answer, 'ok');
+  assert.equal(h.geminiCalls.length, 7);
 });
 
 test('fixed public Gemini research can run in quarantine without forwarding caller content', async () => {
   const torState = createTorState({ now: () => 10_000_000 });
   torState.touch({ inChat: true });
   const h = makeHarness({ torState });
-  await assert.rejects(() => h.agentWeb.askGemini({ prompt: 'private-marker' }), /материал из Tor/);
   await assert.rejects(() => h.agentWeb.runPublicGeminiResearch({ worker: 'other' }), /Неизвестный/);
   for (const worker of ['hydrogen', 'neon']) {
     const result = await h.agentWeb.runPublicGeminiResearch({ worker, prompt: 'private-marker', chat: 'private-chat', files: ['private-file'] });
