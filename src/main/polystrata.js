@@ -71,7 +71,7 @@ const SPECS = Object.freeze({
 // Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
 // CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--some-flag"; CAPRI_INKLING_ENGINE
 // overrides the config's inklingEngine.
-const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['64k'];
+const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['128k']; // 128K by default (Danyal 2026-12-08): the same speed as 64K on short turns
 const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
 const PROFILES = SPECS.qwen.profiles;
 

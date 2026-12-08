@@ -31,7 +31,7 @@ const MEDIA_VIDEO = 'C:\\Users\\user\\.gemini\\antigravity\\brain\\a2d98ed3-4f98
 const OLLAMA_BASE = 'http://127.0.0.1:11434';
 const BRIDGE_PORT = 8770;
 const DEBUG_PORT = 47823;
-const TIMEOUT_MS = 240_000;
+const TIMEOUT_MS = 480_000; // 240 s until 2026-12-08: slow tool chains (V, I) were cut, not stuck
 const HEAVY_TIMEOUT_MS = 320_000;
 
 const AVAIL_LIMIT_BYTES = 0.30 * 1024 ** 3;
@@ -468,6 +468,29 @@ async function sleepEyes(reason = 'bench-switch') {
   }).catch(() => {});
 }
 
+
+// Before the tasks: every connector of the bench copy checked, and a real query to the ones the tasks use
+// (2026-12-08: Wger answered 403 inside the bench copy while the live Altair's worked). --preflight-only stops after it.
+async function preflight() {
+  const ev = async (js) => {
+    const r = await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/eval`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ js }), signal: AbortSignal.timeout(120_000) });
+    const j = await r.json(); if (!j.ok) throw new Error(JSON.stringify(j).slice(0, 200)); return JSON.parse(j.value);
+  };
+  const lines = []; let bad = 0;
+  const list = await ev('window.host.connectorsCheck({}).then(r => JSON.stringify((r.connectors || r.items || []).map(c => [c.id, c.status || c.health?.status, String(c.detail || c.health?.detail || "").slice(0, 90)])))');
+  for (const [id, st, d] of list) lines.push(`  ${String(st).padEnd(15)} ${id.padEnd(18)} ${d}`);
+  const probes = [['wger', 'упражнения с гантелями для плеч'], ['nomad-kiwix', 'угарный газ'], ['capri-web', 'погода Ташкент'], ['freshrss', 'новости'], ['opennotebook', 'тест'], ['obsidian', 'GENESIS']];
+  for (const [id, q] of probes) {
+    let res; try { res = await ev(`window.host.connectorsQuery({ id: ${JSON.stringify(id)}, query: ${JSON.stringify(q)} }).then(r => JSON.stringify(r))`); } catch (e) { res = { ok: false, error: e.message }; }
+    const text = String(res.reply || res.text || res.error || '');
+    const fail = !res.ok || /HTTP [45]\d\d|нужен API Key|недоступ|ECONNREFUSED|timeout|не настроен/i.test(text);
+    if (fail) bad++;
+    lines.push(`  query ${fail ? 'FAIL' : 'ok  '} ${id.padEnd(14)} ${text.replace(/\s+/g, ' ').slice(0, 110)}`);
+  }
+  console.log(`[preflight]\n${lines.join('\n')}\n[preflight] real queries failed: ${bad}`);
+  return bad;
+}
+
 async function sleepTurbo(reason = 'bench-switch', poly = false) {
   await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/inkling-turbo`, {
     method: 'POST',
@@ -754,8 +777,8 @@ async function runLiveTask(model, task, style, signal) {
   const benchPolicy = policyForTask(task.id);
   const isHeavy = ['qwen4', 'inkling_heretic', '26b'].includes(model.key);
   const timeoutMs = task.id === 'V03'
-    ? 480_000
-    : (task.block === 'C' || isHeavy || task.block === 'V') ? 360_000 : TIMEOUT_MS;
+    ? 900_000
+    : (task.block === 'C' || isHeavy || task.block === 'V') ? 600_000 : TIMEOUT_MS;
 
   const baseStages = task.stages ?? [task];
   const isTeam = Array.isArray(task.team) && task.team.length === 3;
@@ -1034,6 +1057,9 @@ async function main() {
     updateHeartbeat('starting bench Altair instance');
     await unloadAllOllama();
     childRef.current = await startBenchAltair();
+    const preBad = await preflight().catch((e) => { console.log('[preflight] error ' + e.message); return 99; });
+    if (args.includes('--preflight-only')) { console.log('[preflight] done'); return; }
+    if (preBad && !args.includes('--ignore-preflight')) throw new Error(`preflight: ${preBad} connector(s) fail a real query`);
     if (existing.size === 0) await seedEncryptedBranches();
 
     // WAVE 1 (49 core tasks across ALL 12 blocks for ALL 6 models)
