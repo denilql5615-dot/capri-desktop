@@ -116,4 +116,56 @@ function speechBody(voice, { input, name, seed, maxFrames, format = 'wav' }) {
   };
 }
 
-module.exports = { DEFAULTS, missing, serverArgs, engineEnv, latents, register, speechBody, signature, trimWorkingSet };
+const SR = 24000; // 24 kHz mono s16le
+const wavOf = (pcm) => {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0, 'ascii'); h.writeUInt32LE(36 + pcm.length, 4); h.write('WAVE', 8, 'ascii');
+  h.write('fmt ', 12, 'ascii'); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(SR, 24); h.writeUInt32LE(SR * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34);
+  h.write('data', 36, 'ascii'); h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
+};
+
+/**
+ * Where to cut a piece of a streamed line: the quietest 20 ms in its last `searchSec`, so the joint between two
+ * played pieces falls between words, not inside one. Returns a byte offset (even).
+ */
+function quietCut(pcm, targetBytes, searchSec = 0.4) {
+  const win = Math.round(SR * 0.02) * 2;
+  const from = Math.max(win, targetBytes - Math.round(SR * searchSec) * 2);
+  let best = targetBytes; let bestE = Infinity;
+  for (let at = from; at + win <= targetBytes; at += win / 2) {
+    let e = 0;
+    for (let i = at; i < at + win; i += 2) { const v = pcm.readInt16LE(i); e += v * v; }
+    if (e < bestE) { bestE = e; best = at + win / 2; }
+  }
+  return best - (best % 2);
+}
+
+/**
+ * Streams one line as WAV pieces cut at quiet points; onPiece(wav) is awaited in order. The first is ~`firstSec`
+ * (her voice starts in about a second), each next one at most `grow` times the last: the engine makes ~1.2 s of
+ * audio a second, and a player waits for a whole piece, so a piece longer than that would not be ready when the one
+ * playing ends (bench 2026-12-08: 1.2 s then 4 s left a 1.5 s hole). Capped at `maxSec`.
+ */
+async function streamPieces(res, onPiece, { firstSec = 1.2, grow = 1.15, maxSec = 6 } = {}) {
+  let buf = Buffer.alloc(0);
+  let sent = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value?.length) buf = Buffer.concat([buf, Buffer.from(value)]);
+    for (;;) {
+      const target = Math.round(SR * Math.min(maxSec, firstSec * grow ** sent)) * 2;
+      if (buf.length < target + SR * 0.1 * 2) break; // a little past the target, so the cut can pick a quiet spot
+      const cut = quietCut(buf, target);
+      await onPiece(wavOf(buf.subarray(0, cut)));
+      buf = buf.subarray(cut);
+      sent++;
+    }
+    if (done) break;
+  }
+  if (buf.length > SR * 0.05 * 2) await onPiece(wavOf(buf));
+}
+
+module.exports = { DEFAULTS, quietCut, streamPieces, wavOf, missing, serverArgs, engineEnv, latents, register, speechBody, signature, trimWorkingSet };

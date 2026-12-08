@@ -190,6 +190,8 @@ function createVoiceStream({
     return new Uint8Array(await herVoice.toMp3(wav));
   };
   const doSynth = synthSentence || defaultSynth;
+  // her own engine streams each sentence: pieces go out as they are made (2026-12-08); a custom synth stays whole
+  const streams = !synthSentence && typeof herVoice.synthStream === 'function';
 
   function enqueueSentence(rawSentence) {
     if (isAborted()) return;
@@ -202,6 +204,20 @@ function createVoiceStream({
       const attachReaction = !reactionConsumed ? resolvedReaction : null;
       reactionConsumed = true;
       try {
+        if (streams) {
+          const spoken = speakable(text);
+          if (!spoken && !attachReaction) return;
+          let first = true;
+          await herVoice.synthStream(spoken, voice, async (wav) => {
+            if (isAborted()) return;
+            const mp3 = new Uint8Array(await herVoice.toMp3(wav));
+            if (isAborted()) return;
+            // the sentence's text rides on its first piece; the rest carry its continuation
+            await onChunk({ index: chunkIndex++, text: first ? text : '', mp3, preset: effectivePreset, reaction: first ? attachReaction : null, isFiller: false, continuation: !first });
+            first = false;
+          }, { preset: effectivePreset, emotion, branch, mode, reaction: attachReaction, signal: combinedSignal });
+          return;
+        }
         const mp3 = await doSynth(text, {
           preset: effectivePreset,
           emotion,

@@ -209,23 +209,24 @@ function framesFor(text) {
   return Math.min(MAX_FRAMES, Math.ceil(sec * 1.8 * FRAMES_PER_SEC));
 }
 
-/** One line in her voice: WAV bytes (24 kHz mono), with automatic emotional preset & optional reaction clip. */
-async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, branch, mode, reaction, signal } = {}) {
+/**
+ * What one line needs before the engine: the spoken text, its preset's voice (registered with the server once per
+ * start, from cached latents), a reaction clip, or a reaction alone (an instant clip, no engine at all).
+ */
+async function prepare(text, voice, { preset, emotion, branch, mode, reaction, signal } = {}) {
   signal?.throwIfAborted();
   const dir = presets.extractVoiceDirectives(text);
   const spoken = dir.text;
   const wantedReaction = reaction || dir.reaction;
-
-  // Reaction-only utterance (e.g. "[react:laugh_full]"): instant 0 ms clip, no llama-server needed.
+  // Reaction-only utterance (e.g. "[react:laugh_full]"): instant 0 ms clip, no engine needed.
   if (!spoken && wantedReaction) {
     const reactOnly = reactionWav(wantedReaction, voice);
     if (reactOnly) {
       last = { ...last, preset: null, reaction: reactOnly.reaction.slot };
-      return reactOnly.wav;
+      return { reactOnly };
     }
   }
   if (!spoken) throw new Error('voice: пустой текст для озвучки');
-
   if (!(await ensure(voice))) throw new Error(`voice: ${last.error}`);
   signal?.throwIfAborted();
   const presetId = dir.preset || presets.inferPreset(spoken, { preset, emotion, branch, mode });
@@ -234,27 +235,48 @@ async function synth(text, voice, { timeoutMs = 60000, seed, preset, emotion, br
     ? presets.matchReactionToPreset(wantedReaction, presetId, { reactionsDir: opt(voice, 'ttsReactionsDir') })
     : null;
   const reactHit = compatibleReaction ? reactionWav(compatibleReaction, voice) : null;
-  const reqSignal = signal
-    ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
-    : AbortSignal.timeout(timeoutMs);
-  // the preset's own reference, registered once per server start from its cached latents
   const name = presetHit ? presetHit.id : 'altair';
   if (!registered.has(name)) {
     await qw.register(url(voice), await qw.latents(voice, name, presetHit?.file || opt(voice, 'ttsRef')));
     registered.add(name);
   }
+  return { spoken, name, presetHit, reactHit };
+}
+
+async function speech(voice, p, { seed, format, timeoutMs, signal }) {
+  const reqSignal = signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs);
   const res = await fetch(`${url(voice)}/v1/audio/speech`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(qw.speechBody(voice, { input: spoken, name, seed: seed ?? opt(voice, 'ttsSeed'), maxFrames: framesFor(spoken) })),
+    body: JSON.stringify(qw.speechBody(voice, { input: p.spoken, name: p.name, seed: seed ?? opt(voice, 'ttsSeed'), maxFrames: framesFor(p.spoken), format })),
     signal: reqSignal,
   });
   armIdle(voice);
   if (!res.ok) throw new Error(`voice: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  last = { ...last, preset: p.presetHit ? p.presetHit.id : 'default', reaction: p.reactHit?.reaction?.slot || null };
+  return res;
+}
+
+/** One line in her voice: WAV bytes (24 kHz mono), with automatic emotional preset & optional reaction clip. */
+async function synth(text, voice, { timeoutMs = 60000, seed, ...rest } = {}) {
+  const p = await prepare(text, voice, rest);
+  if (p.reactOnly) return p.reactOnly.wav;
+  const res = await speech(voice, p, { seed, format: 'wav', timeoutMs, signal: rest.signal });
   let wav = Buffer.from(await res.arrayBuffer());
-  if (reactHit) wav = concatWav(reactHit.wav, wav, { gapMs: 120 });
-  last = { ...last, preset: presetHit ? presetHit.id : 'default', reaction: reactHit?.reaction?.slot || null };
+  if (p.reactHit) wav = concatWav(p.reactHit.wav, wav, { gapMs: 120 });
   return wav;
+}
+
+/**
+ * The same line as it is made (2026-12-08): onPiece(wav) gets ~1.2 s first (she starts talking in about a second
+ * instead of after the whole sentence), then pieces growing by 1.15x, cut between words; a reaction clip comes first.
+ */
+async function synthStream(text, voice, onPiece, { timeoutMs = 60000, seed, ...rest } = {}) {
+  const p = await prepare(text, voice, rest);
+  if (p.reactOnly) return onPiece(p.reactOnly.wav);
+  if (p.reactHit) await onPiece(p.reactHit.wav);
+  const res = await speech(voice, p, { seed, format: 'pcm', timeoutMs, signal: rest.signal });
+  await qw.streamPieces(res, onPiece);
 }
 
 /** WAV -> MP3 (what the chat window and the phone already play). */
@@ -272,6 +294,6 @@ const listPresets = (voice) => presets.listPresets({ presetsDir: opt(voice, 'tts
 const listReactions = (voice) => presets.listReactions({ reactionsDir: opt(voice, 'ttsReactionsDir') });
 
 module.exports = {
-  DEFAULTS, ensure, stop, synth, toMp3, status, missing, framesFor, url, usesIgpu, engine,
+  DEFAULTS, ensure, stop, synth, synthStream, toMp3, status, missing, framesFor, url, usesIgpu, engine,
   presets, concatWav, parseWavPcm, reactionWav, listPresets, listReactions,
 };

@@ -207,3 +207,26 @@ test('reactions library & concatWav join 24 kHz mono WAVs with clean silence gap
   assert.ok(hint.includes('[voice:ID]') && hint.includes('[react:SLOT]'));
   assert.ok(hint.length < 1400, `promptHint stays compact (${hint.length} chars)`);
 });
+
+test('qwentts stream: a short first piece, then growing pieces cut at the quietest spot, nothing lost', async () => {
+  const qw = require('../src/main/voice/qwentts');
+  const SR = 24000;
+  // 10 s of "speech" with a silent 20 ms gap at 1.05 s and at 5.0 s
+  const pcm = Buffer.alloc(SR * 10 * 2);
+  for (let i = 0; i < SR * 10; i++) {
+    const t = i / SR;
+    const quiet = (t >= 1.04 && t < 1.06) || (t >= 4.99 && t < 5.01);
+    pcm.writeInt16LE(quiet ? 0 : Math.round(8000 * Math.sin(i / 7)), i * 2);
+  }
+  // the engine sends it in ~0.3 s blocks
+  const blocks = []; for (let o = 0; o < pcm.length; o += SR * 0.3 * 2) blocks.push(pcm.subarray(o, o + SR * 0.3 * 2));
+  let k = 0;
+  const res = { body: { getReader: () => ({ read: async () => (k < blocks.length ? { value: blocks[k++], done: false } : { done: true }) }) } };
+  const pieces = [];
+  await qw.streamPieces(res, async (wav) => { pieces.push(wav); }, { firstSec: 1.2, grow: 3.3 });
+  const secs = pieces.map((w) => (w.length - 44) / (SR * 2));
+  assert.ok(Math.abs(secs[0] - 1.05) < 0.02, `first piece ends in the 1.05 s gap: ${secs[0]}`);
+  assert.ok(Math.abs(secs[0] + secs[1] - 5.0) < 0.02, `second piece ends in the 5.0 s gap: ${secs[1]}`);
+  assert.strictEqual(pieces.reduce((n, w) => n + w.length - 44, 0), pcm.length); // every sample played once
+  assert.strictEqual(pieces[0].toString('ascii', 0, 4), 'RIFF');
+});
