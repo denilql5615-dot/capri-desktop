@@ -1,0 +1,9 @@
+13:01:47 hard_turbo64 cool-down 60s
+13:02:47 hard_turbo64 START
+13:22:08 hard_turbo64 END exit=0
+13:22:08 hard_poly64 cool-down 60s
+13:23:08 hard_poly64 START
+13:33:12 hard_poly64 END exit=0
+13:33:12 hard_poly128 cool-down 60s
+13:34:12 hard_poly128 START
+13:50:13 hard_poly128 END exit=0

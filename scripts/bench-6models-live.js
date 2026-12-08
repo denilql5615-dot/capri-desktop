@@ -468,12 +468,12 @@ async function sleepEyes(reason = 'bench-switch') {
   }).catch(() => {});
 }
 
-async function sleepTurbo(reason = 'bench-switch') {
+async function sleepTurbo(reason = 'bench-switch', poly = false) {
   await fetch(`http://127.0.0.1:${DEBUG_PORT}/debug/inkling-turbo`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sleep: true, reason }),
-    signal: AbortSignal.timeout(8000),
+    body: JSON.stringify({ sleep: true, reason, poly }),
+    signal: AbortSignal.timeout(30000),
   }).catch(() => {});
 }
 
@@ -915,7 +915,7 @@ async function runWaveForModels({ waveNum, items, modelsToRun, existing, outputP
         console.log(`[bench] Timeout on ${key} — flushing lingering runner so next task starts clean...`);
         await reapLeakedCamoufoxTabs(6);
         await sleepEyes('timeout-flush');
-        await sleepTurbo('timeout-flush');
+        await sleepTurbo('timeout-flush', true); // PolyStrata too: it holds the model writing the dropped answer
         await unloadAllOllama();
       } else if (!guarded.ok && guarded.stopReason !== 'memory' && /busy|terminated|прервал|занята|fetch failed|ECONNREFUSED|socket hang up/i.test(guarded.error || '')) {
         console.log(`[bench] Transient error on ${key} (${guarded.error}) — recovering & retrying once...`);

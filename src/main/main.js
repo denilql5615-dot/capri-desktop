@@ -8406,6 +8406,9 @@ async function debugHandler(route, body) {
   }
   if (route === 'inkling-turbo') {
     if (body?.sleep) await inklingTurbo.sleep(String(body.reason || 'debug'));
+    // the bench after a timeout: PolyStrata keeps writing the answer nobody waits for and holds the model,
+    // so the next task hung (2026-12-08); stopping it ends that turn
+    if (body?.sleep && body?.poly) await require('./polystrata').sleep(String(body.reason || 'debug')).catch(() => {});
     return { ok: true, status: inklingTurbo.status() };
   }
   throw new Error('unknown debug route');
