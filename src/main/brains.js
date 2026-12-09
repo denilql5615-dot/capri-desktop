@@ -19,6 +19,12 @@ const FAST = 'capri-inkling-gsq-uncensored:noproj';
 const FAST_FALLBACK = 'capri-inkling-gsq-uncensored:turbo';
 const MAIN = 'capri-qwen4-35b-a3b:noproj';
 const MAIN_FALLBACK = 'qwen4:35b-a3b';
+// the bench winner (2026-12-10): Qwen 4 Heretic v2 128K on PolyStrata is the heavy worker whenever its weights are
+// there; the Ollama Q4_K_M 16K one stays the fallback
+const MAIN_POLY = 'capri-qwen4-iq2:poly';
+const polyHereticActive = () => {
+  try { return require('./polystrata').profileFor(MAIN_POLY).ctx === 131072; } catch { return false; }
+};
 const VISION = 'capri-inkling-gsq-uncensored:noproj';
 const VISION_BUSY = 'Локальная модель занята. Повтори запрос после её ответа.';
 const ANALYSIS_PREDICT = 2048;
@@ -111,7 +117,8 @@ class Brains {
     const prevFast = this.fast;
     const prevMain = this.main;
     const nextFast = installed.includes(FAST) ? FAST : (installed.includes(FAST_FALLBACK) ? FAST_FALLBACK : this.fast);
-    const nextMain = installed.includes(MAIN) ? MAIN : (installed.includes(MAIN_FALLBACK) ? MAIN_FALLBACK : this.main);
+    const nextMain = (installed.includes(MAIN_POLY) && polyHereticActive()) ? MAIN_POLY
+      : installed.includes(MAIN) ? MAIN : (installed.includes(MAIN_FALLBACK) ? MAIN_FALLBACK : this.main);
     if (this.selected === prevFast) this.selected = nextFast;
     else if (this.selected === prevMain) this.selected = nextMain;
     this.fast = nextFast;

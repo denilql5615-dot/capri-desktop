@@ -6,8 +6,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+// these tests describe the IQ2 profiles: load them so even on a PC where the Heretic files are ready (the
+// Heretic case runs in its own process below, without this variable)
+process.env.CAPRI_POLY_QWEN_IQ2 = '1';
 const poly = require('../src/main/polystrata');
 const catalog = require('../src/main/local-catalog');
+delete process.env.CAPRI_POLY_QWEN_IQ2;
 
 test('fast Qwen 4 names map to the PolyStrata profiles, other models do not', () => {
   assert.equal(poly.isTargetModel('capri-qwen4-iq2:poly'), true);
