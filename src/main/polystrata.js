@@ -96,7 +96,9 @@ const SPECS = Object.freeze({
 // CAPRI_POLY_INKLING_PROFILE=128k CAPRI_POLY_INKLING_ARGS="--some-flag"; CAPRI_INKLING_ENGINE
 // overrides the config's inklingEngine.
 const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['256k']; // 256K by default (Danyal 2026-12-08): the same speed as 64K on short turns; 256K filled read in 11.6 min, no freezes
-const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
+// extra engine flags per model from the environment (the bench: Inkling variants, the Looped Qwen 4 adapter)
+const extraArgs = (spec) => String((spec === 'inkling' ? process.env.CAPRI_POLY_INKLING_ARGS : process.env.CAPRI_POLY_QWEN_ARGS) || '')
+  .split(/\s+/).filter(Boolean);
 const PROFILES = SPECS.qwen.profiles;
 
 // Keep the same model IDs when switching from IQ2 to Heretic.

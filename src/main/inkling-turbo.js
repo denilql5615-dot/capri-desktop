@@ -164,7 +164,8 @@ async function ensure({ profile: profileOverride, onBeforeStart } = {}) {
     '-b', '512',
     '-ub', '512',
     '-t', '8',
-    '-ot', prof.ot,
+    // a dense model run through this sidecar (the bench: Nanbeige, MedGemma) has no experts to offload
+    ...(process.env.CAPRI_INKLING_TURBO_OT === 'none' ? [] : ['-ot', prof.ot]),
     '-lm', 'none', // avoid keeping a duplicate ~5.4 GB memory-mapped copy of CUDA0 weights in CPU RAM
   ];
 
