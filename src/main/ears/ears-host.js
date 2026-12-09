@@ -32,7 +32,10 @@ const asr = new sherpa.OfflineRecognizer({
   },
 });
 const cedDir = path.join(DIR, opts.ced || 'ced-base');
-const ced = new sherpa.AudioTagging({ model: { ced: path.join(cedDir, 'model.int8.onnx'), numThreads: 2 }, labels: path.join(cedDir, 'class_labels_indices.csv'), topK: 15 }); // 15: genres and instruments sit right under "Music"
+// CED and the emotion child sleep (2026-12-09, Danyal): only the wake-word path (VAD + GigaAM + CAM++) stays loaded;
+// the sound tagger and emotion2vec (~1.5 GB together) come up on the first real request and go after SLEEP_MS idle.
+let ced = null;
+const cedModel = () => (ced ||= new sherpa.AudioTagging({ model: { ced: path.join(cedDir, 'model.int8.onnx'), numThreads: 2 }, labels: path.join(cedDir, 'class_labels_indices.csv'), topK: 15 })); // 15: genres and instruments sit right under "Music"
 const spk = new sherpa.SpeakerEmbeddingExtractor({ model: path.join(DIR, 'campplus_zh_en.onnx'), numThreads: 2 });
 const vadConfig = { sileroVad: { model: path.join(DIR, 'silero_vad.onnx'), threshold: 0.5, minSilenceDuration: 0.5, minSpeechDuration: 0.25, windowSize: 512, maxSpeechDuration: SEG_MAX }, sampleRate: P.SR, numThreads: 1 };
 
@@ -53,7 +56,25 @@ function startEmotion() {
     done(false); emo = null; emoLabels = null; for (const w of emoWait.values()) w.reject(new Error('emotion process ended')); emoWait.clear(); });
   emo.send({ load: path.join(DIR, 'emotion2vec-base'), threads: 2 });
 }
-startEmotion();
+const SLEEP_MS = opts.sleepMs || 3 * 60 * 1000;
+let heavyRuns = 0; let sleepTimer = null;
+/** A real request (not the wake word): bring the heavy part up and keep it while any such request runs. */
+function wakeHeavy() {
+  heavyRuns++; clearTimeout(sleepTimer);
+  if (!emo) startEmotion();
+}
+/** The request is done: once nothing runs for SLEEP_MS, the emotion child and CED go to sleep. */
+function doneHeavy() {
+  heavyRuns = Math.max(0, heavyRuns - 1);
+  if (heavyRuns) return;
+  clearTimeout(sleepTimer);
+  sleepTimer = setTimeout(() => {
+    if (heavyRuns) return;
+    if (emo) { try { emo.kill(); } catch {} }
+    ced = null; global.gc?.();
+  }, SLEEP_MS);
+  sleepTimer.unref?.();
+}
 const emotionOf = (samples) => (!emo || !emoLabels ? Promise.resolve(null) : new Promise((resolve, reject) => {
   const id = ++emoSeq; emoWait.set(id, { resolve, reject }); emo.send({ id, samples });
 }).then((logits) => P.readEmotion(logits, emoLabels, emoCal)).catch(() => null));
@@ -79,8 +100,8 @@ function voiceprint(samples) {
   return spk.compute(st, false); // Electron forbids external buffers: copy
 }
 function sounds(samples) {
-  const st = ced.createStream(); st.acceptWaveform({ samples, sampleRate: P.SR });
-  return ced.compute(st).map((e) => ({ name: e.name, prob: e.prob }));
+  const m = cedModel(); const st = m.createStream(); st.acceptWaveform({ samples, sampleRate: P.SR });
+  return m.compute(st).map((e) => ({ name: e.name, prob: e.prob }));
 }
 function cut(samples) {
   const v = new sherpa.Vad(vadConfig, Math.ceil(samples.length / P.SR) + 30);
@@ -122,8 +143,9 @@ async function analyze(samples, mode) {
     if (self != null && self >= SELF_MATCH) return { text: '', duration, self }; // her own voice: never wakes her
     return { text: text(samples.subarray(0, 30 * P.SR)), duration, ...(self != null && { self }) };
   }
-  // a full answer waits (up to 20 s, once after a start) for the emotion model to warm up, not to skip the tone
-  if (!emoLabels) await Promise.race([emoReady, new Promise((r) => setTimeout(r, 20000))]);
+  // a full answer waits (up to 20 s, once after a wake) for the emotion model to warm up, not to skip the tone;
+  // a live phrase (command) never waits: the first one after the ears slept goes without the tone
+  if (!emoLabels && mode !== 'command') await Promise.race([emoReady, new Promise((r) => setTimeout(r, 20000))]);
   const pieces = mode === 'command' && duration <= 30 ? [{ start: 0, samples }] : cut(samples);
   if (!pieces.length) pieces.push({ start: 0, samples: samples.subarray(0, Math.min(samples.length, SEG_MAX * P.SR)) });
   const book = P.createSpeakerBook(Object.fromEntries(Object.entries(speakers()).map(([k, v]) => [k, v.v])));
@@ -239,7 +261,8 @@ const server = http.createServer(async (req, res) => {
       const fd = await form(req);
       const samples = await fileSamples(fd);
       const mode = ['wake', 'command', 'full', 'sounds'].includes(fd.get('mode')) ? fd.get('mode') : 'full';
-      const r = await serial(() => analyze(samples, mode));
+      if (mode !== 'wake') wakeHeavy();
+      let r; try { r = await serial(() => analyze(samples, mode)); } finally { if (mode !== 'wake') doneHeavy(); }
       if (samples.length / P.SR > HEAVY_SEC) heavySince = Date.now();
       armRefresh();
       const fmt = String(fd.get('response_format') || 'json');
