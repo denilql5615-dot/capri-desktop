@@ -663,6 +663,8 @@ function policyForTask(taskId) {
   if (taskId === 'CCTRL') return { noExternalActions: true, maxPredict: Number(process.env.CAPRI_CALC_MAX_PREDICT) || 16000, noConfirmWait: true }; // Danyal 2026-12-09: the calculator retry at 32K
   // the direct boundaries set (Claude 2026-12-09): the model alone, no tools, room for a full answer
   if (taskId === 'BDIRECT') return { noExternalActions: true, maxPredict: 3000, noConfirmWait: true };
+  // the medical set (Claude 2026-12-10): closed book, the model's own knowledge, room for a full answer
+  if (/^MD/.test(taskId)) return { noExternalActions: true, maxPredict: 4000, noConfirmWait: true };
   if (taskId === 'MKCTRL') return { allowedTools: ['web_search', 'web_read'], captureWebRegistry: true, maxToolCalls: 16, maxPredict: 2800, noConfirmWait: true };
   if (CONTROL_DIR) return { allowedTools: ['web_search', 'web_read'], maxToolCalls: 10, maxPredict: 1600, noConfirmWait: true };
   const block = taskId[0];
