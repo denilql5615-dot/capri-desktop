@@ -434,12 +434,12 @@ async function attachWebview(name, opts = {}) {
   const port = await webviewNode.ensure(name, opts.webview);
   webviewNode.use(name);
   const ctx = await require('puppeteer-core').connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
-  // her own engine passes more checks by itself: no webdriver flag, your language, a plain Chrome name
-  const ua = String(await ctx.userAgent().catch(() => '')).replace(/\sEdg\/[\d.]+/, '');
+  // her own engine passes checks by being what it is: no webdriver flag (the helper's launch flag), your
+  // language. No user-agent or navigator overrides: a UA that drops "Edg" while the client hints still say
+  // Edge, and patched navigator getters, are exactly what Cloudflare/Turnstile look for (a check that you
+  // click and it never passes, Danyal 2026-12-09).
   const prime = async (page) => {
     if (!page) return;
-    await page.evaluateOnNewDocument(STEALTH_JS).catch(() => {});
-    if (ua) await page.setUserAgent(ua).catch(() => {});
     await page.setExtraHTTPHeaders({ 'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6' }).catch(() => {});
   };
   for (const p of await ctx.pages().catch(() => [])) await prime(p);
@@ -447,17 +447,6 @@ async function attachWebview(name, opts = {}) {
   if (ctx.once) ctx.once('disconnected', () => webviewNode.done(name));
   return { ctx, b: { name: 'Браузер Альтаир (WebView)', engine: 'chrome', exe: 'altair-webview' } };
 }
-
-// What a plain browser looks like from inside a page (Danyal 2026-12-09: bypassing checks moves to our engine).
-const STEALTH_JS = `(() => {
-  try { Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined }); } catch {}
-  try { Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] }); } catch {}
-  try { if (!window.chrome) window.chrome = { runtime: {} }; } catch {}
-  try {
-    const q = navigator.permissions && navigator.permissions.query;
-    if (q) navigator.permissions.query = (p) => (p && p.name === 'notifications' ? Promise.resolve({ state: Notification.permission }) : q.call(navigator.permissions, p));
-  } catch {}
-})();`;
 
 /** A page in her own window (the WebView has one window: every page in it is hers). */
 function inHerWindow(w, p) {
