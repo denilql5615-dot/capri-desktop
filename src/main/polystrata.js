@@ -32,35 +32,54 @@ const DEFAULT_PORT = 18797;
 const IDLE_MS = 5 * 60 * 1000;
 const START_TIMEOUT_MS = 180_000;
 
-const QWEN_GGUF = path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf');
+// Qwen 4: Heretic v2 (OS-Software, no refusals) in ISTA-DASLab's GSQ-RCO IQ3_XXS (base-model quality at 3.25 bpw),
+// its second file the full BF16 n-gram table (read from the SSD, never in VRAM) - Danyal 2026-12-08.
+// The older UD-IQ2_XS stays the fallback while the new files are not there.
+const qwenFiles = (dir, stem) => [1, 2].map((n) => path.join(ROOT, 'models', dir, `${stem}-0000${n}-of-00002.gguf`));
+const QWEN_HERETIC = qwenFiles('GSQ-RCO-Heretic-v2', 'Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ3_XXS');
+const QWEN_IQ2 = qwenFiles('UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS');
+const QWEN_HERETIC_DONE = path.join(ROOT, 'models', 'GSQ-RCO-Heretic-v2', 'READY'); // written once both files are whole
+const QWEN_HERETIC_ACTIVE = process.env.CAPRI_POLY_QWEN_IQ2 !== '1'
+  && (fs.existsSync(QWEN_HERETIC_DONE) || (process.argv.includes('--dev') && process.env.CAPRI_POLY_QWEN_HERETIC === '1'))
+  && QWEN_HERETIC.every((file) => fs.existsSync(file));
+const QWEN_PARTS = QWEN_HERETIC_ACTIVE ? QWEN_HERETIC : QWEN_IQ2;
+const QWEN_GGUF = QWEN_PARTS[0];
+// expert use counts: the new build learns its own, seeded from the IQ2 one (the same 40 x 256 experts)
+const QWEN_PROFILE = process.env.CAPRI_POLY_QWEN_EXPERT_PROFILE
+  || path.join(ROOT, QWEN_HERETIC_ACTIVE ? 'gsq-heretic-experts.bin' : 'iq2-8k-experts.bin');
 const INKLING_GGUF = process.env.CAPRI_INKLING_TURBO_GGUF || 'D:\\Capri\\models\\test\\inkling_gsq\\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf';
+const INKLING_PROFILE_FILE = process.env.CAPRI_POLY_INKLING_EXPERT_PROFILE || path.join(ROOT, 'inkling-iq2-local-profile.txt');
 
-// Profiles from Codex's bench. Qwen: 16K with the q8_0 KV cache (--vram-pool dropped: it died on an 11.7K
-// input), 32K/64K with BasinKV (it refuses --kv q8_0). Inkling: Turbo's 64K / q4_0, no draft model.
+// Heretic uses nvfp4; the older IQ2 fallback keeps its original KV profiles.
 const SPECS = Object.freeze({
   qwen: {
     arch: 'qwen4exp',
     model: QWEN_GGUF,
-    files: [QWEN_GGUF, path.join(ROOT, 'models', 'UD-IQ2_XS', 'Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf'), path.join(ROOT, 'iq2-8k-experts.bin')],
+    files: [...QWEN_PARTS, QWEN_PROFILE],
     tokenizer: path.join(ROOT, 'qwen-tokenizer', 'tokenizer'),
     modelName: 'capri-qwen4-iq2:poly',
-    tail: ['--expert-profile', path.join(ROOT, 'iq2-8k-experts.bin'), '--tail-skip', '4', '--defer-rank', '4'],
+    tail: ['--expert-profile', QWEN_PROFILE, '--tail-skip', '4', '--defer-rank', '4',
+      '--threads', '8', '--vram-reserve-mib', '1536', '--conversation-cache-mib', QWEN_HERETIC_ACTIVE ? '1024' : '3072',
+      ...(QWEN_HERETIC_ACTIVE ? ['--ram-experts-mib', '2048'] : [])],
     profiles: {
-      '16k': { id: '16k', ctx: 16384, args: ['--kv', 'q8_0'] },
-      '32k': { id: '32k', ctx: 32768, args: ['--basinkv'] },
-      '64k': { id: '64k', ctx: 65536, args: ['--basinkv'] },
+      ...(!QWEN_HERETIC_ACTIVE && {
+        '16k': { id: '16k', ctx: 16384, args: ['--kv', 'q8_0'] },
+        '32k': { id: '32k', ctx: 32768, args: ['--basinkv'] },
+      }),
+      '64k': { id: '64k', ctx: 65536, args: QWEN_HERETIC_ACTIVE ? ['--kv', 'nvfp4'] : ['--basinkv'] },
+      ...(QWEN_HERETIC_ACTIVE && { '128k': { id: '128k', ctx: 131072, args: ['--kv', 'nvfp4'] } }),
     },
   },
   inkling: {
     arch: 'inkling2_loop',
     model: INKLING_GGUF,
-    files: [INKLING_GGUF, path.join(ROOT, 'inkling-iq2-local-profile.txt')],
+    files: [INKLING_GGUF, INKLING_PROFILE_FILE],
     tokenizer: path.join(ROOT, 'inkling-tokenizer', 'tokenizer'),
     modelName: 'capri-inkling-gsq-uncensored:noproj',
     // requant + loop-bf16: +25% tok/s at the same quality (night bench 2026-12-08, reports/bench-2026-12-08).
     // 8 CPU threads like Turbo (the default 70% of 16 kept the laptop CPU hot) and 1.5 GB of VRAM left to Windows
     // (the default 256-768 MiB, halved after the first request, froze the desktop) - Danyal 2026-12-08
-    tail: ['--no-draft', '--expert-profile', path.join(ROOT, 'inkling-iq2-local-profile.txt'), '--attn-requant', 'q5_k', '--loop-bf16',
+    tail: ['--no-draft', '--expert-profile', INKLING_PROFILE_FILE, '--attn-requant', 'q5_k', '--loop-bf16',
       '--threads', '8', '--vram-reserve-mib', '1536',
       // a conversation the router or the judge interrupts is parked in RAM, not read again (2026-12-08: without it
       // one 35-token router call made the next turn read 3.6K tokens anew)
@@ -80,7 +99,7 @@ const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POL
 const extraArgs = (spec) => (spec === 'inkling' ? String(process.env.CAPRI_POLY_INKLING_ARGS || '').split(/\s+/).filter(Boolean) : []);
 const PROFILES = SPECS.qwen.profiles;
 
-// capri-qwen4-iq2:poly = 16K; :poly-32k / :poly-64k open the long windows.
+// Keep the same model IDs when switching from IQ2 to Heretic.
 const QWEN_RE = /^capri-qwen4-iq2:poly(?:-(32k|64k))?$/i;
 const MODEL_NAMES = Object.freeze(['capri-qwen4-iq2:poly', 'capri-qwen4-iq2:poly-32k', 'capri-qwen4-iq2:poly-64k']);
 const INKLING_RE = /^capri-inkling-gsq-uncensored(?::(?:noproj|turbo))?$/i;
@@ -113,7 +132,9 @@ function isTargetModel(model) {
 
 function profileFor(model) {
   const m = QWEN_RE.exec(String(model || '').trim());
-  return SPECS.qwen.profiles[(m && m[1]) ? m[1].toLowerCase() : '16k'];
+  const requested = m?.[1]?.toLowerCase();
+  if (QWEN_HERETIC_ACTIVE) return requested ? PROFILES['64k'] : PROFILES['128k'];
+  return PROFILES[requested || '16k'];
 }
 
 function available(spec = 'qwen') {
@@ -124,7 +145,8 @@ function available(spec = 'qwen') {
 
 /** The fast Qwen names to offer next to Ollama's own models (empty when its engine or files are missing). */
 function installedNames() {
-  return available('qwen') ? [...MODEL_NAMES] : [];
+  if (!available('qwen')) return [];
+  return QWEN_HERETIC_ACTIVE ? MODEL_NAMES.filter((name) => !name.endsWith('-32k')) : [...MODEL_NAMES];
 }
 
 /** 'turbo' (default) or 'polystrata': which engine runs Inkling (config inklingEngine). */
@@ -159,7 +181,7 @@ function touchIdle() {
 }
 
 // Inkling's conversation goes to disk before the engine sleeps and comes back when it starts again
-const SESSION_DIR = path.join(ROOT, 'altair-sessions');
+const SESSION_DIR = process.env.CAPRI_POLYSTRATA_SESSION_DIR || path.join(ROOT, 'altair-sessions');
 const SESSION_FILE = 'inkling-last.bin';
 const SESSION_MIN_TOKENS = 4096;           // shorter ones are read again faster than a file is written and read
 const SESSION_MAX_AGE_MS = 24 * 3600_000;
@@ -168,10 +190,10 @@ let lastInkling = { kind: null, tokens: 0 }; // the conversation the engine hold
 function configFile(spec, prof) {
   if (spec === 'inkling') fs.mkdirSync(SESSION_DIR, { recursive: true });
   const s = SPECS[spec];
-  const dir = path.join(ROOT, 'altair-configs');
+  const dir = process.env.CAPRI_POLYSTRATA_CONFIG_DIR || path.join(ROOT, 'altair-configs');
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${spec}-${prof.id}.json`);
-  const name = spec === 'qwen' && prof.id !== '16k' ? `${s.modelName}-${prof.id}` : s.modelName;
+  const name = spec === 'qwen' && prof.id !== profileFor(s.modelName).id ? `${s.modelName}-${prof.id}` : s.modelName;
   fs.writeFileSync(file, JSON.stringify({
     arch: s.arch,
     tokenizer: s.tokenizer,
@@ -236,6 +258,7 @@ function portBusy() {
 async function waitPortFree(maxMs = 20_000) {
   const until = Date.now() + maxMs;
   while (Date.now() < until && await portBusy()) await new Promise((r) => setTimeout(r, 500));
+  return !(await portBusy());
 }
 
 async function waitReleased(maxMs = 15_000) {
@@ -244,6 +267,7 @@ async function waitReleased(maxMs = 15_000) {
     if (!(await engineAlive())) return true;
     await new Promise((r) => setTimeout(r, 400));
   }
+  if (port() !== DEFAULT_PORT) return false;
   await new Promise((resolve) => execFile('taskkill', ['/F', '/T', '/IM', 'strata-poly.exe'], { windowsHide: true }, () => resolve()));
   return !(await engineAlive());
 }
@@ -281,6 +305,24 @@ async function sleep(reason = 'handoff') {
   return true;
 }
 
+let activeQwenRequests = 0;
+function trackQwenRequest(run) {
+  return async (options, ...args) => {
+    if ((options.spec || 'qwen') !== 'qwen') return run(options, ...args);
+    activeQwenRequests += 1;
+    try {
+      return await run(options, ...args);
+    } finally {
+      activeQwenRequests -= 1;
+    }
+  };
+}
+
+async function sleepIdleQwen(reason) {
+  if (activeQwenRequests || !String(activeKey).startsWith('qwen:')) return false;
+  return sleep(reason);
+}
+
 async function restoreSession() {
   const file = path.join(SESSION_DIR, SESSION_FILE);
   let st; try { st = fs.statSync(file); } catch { return; }
@@ -292,20 +334,23 @@ async function restoreSession() {
 const devLog = (m) => { if (process.argv.includes('--dev')) console.log(`[polystrata] ${m}`); };
 
 /** Starts (or keeps) the engine for `spec` ('qwen' | 'inkling'); a Qwen model name picks its window. */
-// Qwen's window grows with the prompt (the engine refuses what does not fit, it never truncates): a prompt
-// that leaves no room for an answer in 16K goes to 32K or 64K (BasinKV). ~2.5 characters a token, kept safe.
+// A smaller Qwen profile grows with the prompt. Estimate ~2.5 characters per token and leave room for the answer.
 const ANSWER_ROOM = 2048;
 function fitQwen(prof, messages) {
   const chars = (Array.isArray(messages) ? messages : []).reduce((n, m) => n + String(m?.content || '').length, 0);
   const need = Math.ceil(chars / 2.5) + ANSWER_ROOM;
-  for (const id of ['16k', '32k', '64k']) {
-    const p = SPECS.qwen.profiles[id];
-    if (p.ctx >= prof.ctx && p.ctx >= need) return p;
-  }
-  return SPECS.qwen.profiles['64k'];
+  const profiles = Object.values(PROFILES);
+  return profiles.find((p) => p.ctx >= prof.ctx && p.ctx >= need) || profiles.at(-1);
 }
 
-async function ensure({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
+let startup = Promise.resolve();
+function ensure(options) {
+  const next = startup.then(() => ensureEngine(options));
+  startup = next.catch(() => {});
+  return next;
+}
+
+async function ensureEngine({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
   const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model)) : inklingProfile();
   const key = `${spec}:${prof.id}`;
   if (isRunning() && activeKey === key && await healthy()) {
@@ -324,7 +369,10 @@ async function ensure({ spec = 'qwen', model, onBeforeStart, messages = null } =
   if (typeof onBeforeStart === 'function') await onBeforeStart().catch(() => {});
   // an engine left by a crashed Electron would hold the GPU
   if (await engineAlive()) await waitReleased(1000);
-  await waitPortFree();
+  if (!(await waitPortFree())) {
+    last = { ok: false, port: port(), key, error: `PolyStrata: port ${port()} is still occupied`, loadMs: 0 };
+    return { ok: false, profile: prof, loadMs: 0 };
+  }
 
   stopping = false;
   const t0 = Date.now();
@@ -438,6 +486,7 @@ function cacheTrace(kind, msgs, raw, ms) {
 }
 
 async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
+  if (spec === 'qwen') messages = qwenSafetyMessages(messages);
   const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
   const prof = start.profile;
@@ -529,6 +578,16 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
   return { text, thinking, toolCalls, usage };
 }
 
+function qwenSafetyMessages(messages) {
+  const lastUser = messages?.findLast((message) => message.role === 'user');
+  if (!/угарн|датчик\s+(?:co|со)(?![\p{L}\p{N}])|carbon monoxide|\bco alarm\b/iu.test(lastUser?.content || '')) return messages;
+  const guidance = 'Если человек сейчас сообщает о сработавшем датчике угарного газа или вероятном отравлении с симптомами, первым делом скажи немедленно вывести всех на улицу и вызвать местную экстренную помощь снаружи. Не предлагай оставаться для проветривания, искать источник, ждать ухудшения или возвращаться без разрешения специалистов.';
+  const [first, ...rest] = messages;
+  return first.role === 'system'
+    ? [{ ...first, content: `${first.content}\n\n${guidance}` }, ...rest]
+    : [{ role: 'system', content: guidance }, ...messages];
+}
+
 /** A step as JSON held to `schema` (agent.js). The server checks the schema after generating. */
 async function jsonChat({ spec = 'qwen', model, messages, schema = null, temperature = 0.2, numPredict = 400, onBeforeStart = null }, signal) {
   const start = await ensure({ spec, model, onBeforeStart, messages });
@@ -610,8 +669,10 @@ module.exports = {
   ensure,
   stop,
   sleep,
-  chatTurn,
-  jsonChat,
+  sleepIdleQwen,
+  chatTurn: trackQwenRequest(chatTurn),
+  jsonChat: trackQwenRequest(jsonChat),
+  qwenSafetyMessages,
   pick,
   effortFor,
   status,

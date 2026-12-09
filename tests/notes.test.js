@@ -70,6 +70,8 @@ test('she reads only the best matching excerpts from the Obsidian vault', () => 
   assert.ok(found.every((n) => !n.file.startsWith('.obsidian')));
   assert.doesNotMatch(found[1].text, /Лишняя строка/);
   assert.match(notes.vaultPrompt(found), /Relevant excerpts[\s\S]*- Решения: # Решения Рендерер Капри/);
+  assert.deepEqual(notes.searchVault(dir, ' решения ', 1, { exactTitle: true }).map((n) => n.title), ['Решения']);
+  assert.deepEqual(notes.searchVault(dir, 'рендерер', 3, { exactTitle: true }), []);
 });
 
 test('her model\'s facts are checked; an answer that isn\'t JSON gives none', () => {

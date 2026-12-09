@@ -1,0 +1,3 @@
+﻿commit 0f4a07f5ca8bb400b4d4450b00d67c6e4a30b85a (main, 09.12.2026)
+SKILL.md blob 7624823a8c18839174a8f590b9a0fcf8b4f8e83b (version 2.3.0)
+source https://github.com/theclaymethod/unslop

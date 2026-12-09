@@ -5,11 +5,26 @@
 // never the same one twice; one chance to fix; a raw call that stays is cut out and marked.
 const test = require('node:test');
 const assert = require('node:assert');
-const { ToolHarness, parseTextToolCall, hasRawToolCall, stripRawToolCall } = require('../src/main/tool-harness');
+const { ToolHarness, buildToolRegistry, parseTextToolCall, hasRawToolCall, stripRawToolCall } = require('../src/main/tool-harness');
+const { registry } = require('../scripts/control-checks/marketing-check');
 
 const tools = new Map([['web_search', {}], ['web_read', {}]]);
 const QWEN_BROKEN = '<tool_call>\n<function=\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=\n</parameter>\n</function>\n</tool_call>';
 const INKLING_WEB = '<|message_model|>web_read<|content_invoke_tool_json|>{"name":"web_read","args":{"url":"https://www.rockcor.ru/news/news_music/813-gruppa-ametist.html"}}';
+
+test('marketing captures opened sources while ordinary tool results omit the registry', async () => {
+  const url = 'https://example.com/public-report';
+  const deps = { webSearch: async () => ({
+    results: [{ url, title: 'Public report', snippet: 'Primary source' }],
+    pages: [{ url, title: 'Public report', text: 'Public source. Published 2026-12-09. '.repeat(12) }],
+  }) };
+  const normal = buildToolRegistry(deps).find((tool) => tool.name === 'web_search');
+  const marketing = buildToolRegistry(deps, { benchPolicy: { captureWebRegistry: true } })
+    .find((tool) => tool.name === 'web_search');
+  assert.equal((await normal.execute({ query: 'public market' })).benchSources, undefined);
+  const result = await marketing.execute({ query: 'public market' });
+  assert.deepEqual(registry([result.benchSources]).map(({ url, opened }) => ({ url, opened })), [{ url, opened: true }]);
+});
 
 test('Qwen XML: a valid call parses; an empty function name does not, but counts as raw syntax', () => {
   const ok = parseTextToolCall('Ищу.\n<tool_call>\n<function=web_search>\n<parameter=query>\nThis is Хорошо 306\n</parameter>\n</function>\n</tool_call>', tools);

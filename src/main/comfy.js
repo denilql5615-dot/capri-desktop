@@ -658,9 +658,15 @@ class Comfy {
     if (!where) throw new Error('ComfyUI не найден: поставь Comfy Desktop');
     progress?.({ phase: 'startup', text: 'Запускаю ComfyUI' });
     this.starting = (async () => {
+      const local = this.d.isolatedDir;
+      const input = local ? path.join(local, 'input') : where.input;
+      const output = local ? path.join(local, 'output') : where.output;
+      const temp = local && path.join(local, 'temp');
+      if (local) for (const dir of [input, output, temp]) fs.mkdirSync(dir, { recursive: true });
       const args = ['-s', path.join('ComfyUI', 'main.py'), '--listen', '127.0.0.1', '--port', String(PORT), '--disable-auto-launch',
-        '--extra-model-paths-config', where.models, '--input-directory', where.input, '--output-directory', where.output];
-      const extra = extraModelPaths(where.models);
+        '--extra-model-paths-config', where.models, '--input-directory', input, '--output-directory', output];
+      if (local) args.push('--temp-directory', temp, '--disable-pinned-memory');
+      const extra = extraModelPaths(where.models, local || undefined);
       if (extra) args.push('--extra-model-paths-config', extra);
       this.proc = spawn(where.python, args, { cwd: where.root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
       let tail = '';
@@ -916,11 +922,13 @@ class Comfy {
   // the GPU for the job, from ComfyUI: Comfy Desktop's while it's open (you trying your workflow: the same
   // models and nodes, a second one wouldn't fit in 8 GB beside it), else her own, started now
   async session(work, progress) {
+    const isolated = Boolean(this.d.isolatedDir);
+    if (isolated && !this.proc && await this.alive()) throw new Error('ComfyUI benchmark port is already in use');
     if (this.d.beforeJob) progress?.({ phase: 'gpu', text: 'Освобождаю видеопамять от моделей Ollama' });
     await this.d.beforeJob?.();
     const desktop = `http://127.0.0.1:${desktopPort(this.d.appData)}`;
     const own = this.base;
-    if (!this.proc && await this.aliveAt(desktop)) this.base = desktop;
+    if (!isolated && !this.proc && await this.aliveAt(desktop)) this.base = desktop;
     else await this.up(progress);
     try {
       return await work();
@@ -929,7 +937,12 @@ class Comfy {
       await this.api('/free', { method: 'POST', body: { unload_models: true, free_memory: true }, timeout: 5000 }).catch(() => {});
       const borrowed = this.base !== own;
       this.base = own;
-      if (!borrowed) {
+      if (isolated && this.proc) {
+        const exit = once(this.proc, 'exit').catch(() => {});
+        this.stop();
+        await Promise.race([exit, wait(8000, undefined, { ref: false })]);
+        if (await this.alive()) throw new Error('Isolated ComfyUI did not release its port');
+      } else if (!borrowed) {
         clearTimeout(this.idleTimer);
         this.idleTimer = setTimeout(() => this.stop(), IDLE_MS);
       }

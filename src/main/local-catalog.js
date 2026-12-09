@@ -1,5 +1,9 @@
 'use strict';
 
+const { profileFor } = require('./polystrata');
+const qwenPolyContext = profileFor().ctx;
+const qwenPolyHeretic = qwenPolyContext === 131072;
+
 const LOCAL_FAMILIES = Object.freeze([
   { id: 'inkling', label: 'Inkling', subtitle: 'Thinking Machines · Основная база 64K Turbo', icon: 'inkling' },
   { id: 'qwen', label: 'Qwen', subtitle: 'Alibaba · Резервный воркер Qwen 4 и архив', icon: 'qwen' },
@@ -101,19 +105,19 @@ const LOCAL_MODEL_CATALOG = Object.freeze([
     defaultEffort: 'low',
     efforts: QWEN4_EFFORTS,
   },
-  // The same Qwen 4 on PolyStrata (UD-IQ2_XS, polystrata.js): ~3x faster on documents, picked by hand.
+  // The default profile follows the active Qwen weights; legacy IDs stay valid in saved settings.
   {
     id: 'qwen4_poly',
     family: 'qwen',
     familyLabel: 'Qwen',
     icon: 'qwen',
     title: 'Qwen 4 · быстрый',
-    subtitle: 'PolyStrata IQ2 · эксперимент · 16K',
+    subtitle: qwenPolyHeretic ? 'PolyStrata Heretic v2 · 128K' : 'PolyStrata IQ2 · эксперимент · 16K',
     modelName: 'capri-qwen4-iq2:poly',
     aliases: ['capri-qwen4-iq2:poly'],
     role: 'auxiliary',
     engine: 'polystrata',
-    defaultCtx: 16384,
+    defaultCtx: qwenPolyContext,
     useMmap: false,
     retired: false,
     auxiliary: true,
@@ -127,13 +131,13 @@ const LOCAL_MODEL_CATALOG = Object.freeze([
     family: 'qwen',
     familyLabel: 'Qwen',
     icon: 'qwen',
-    title: 'Qwen 4 · быстрый 32K',
-    subtitle: 'PolyStrata IQ2 · эксперимент · 32K',
+    title: qwenPolyHeretic ? 'Qwen 4 · быстрый 64K' : 'Qwen 4 · быстрый 32K',
+    subtitle: qwenPolyHeretic ? 'PolyStrata Heretic v2 · прежний ID 32K' : 'PolyStrata IQ2 · эксперимент · 32K',
     modelName: 'capri-qwen4-iq2:poly-32k',
     aliases: ['capri-qwen4-iq2:poly-32k'],
     role: 'auxiliary',
     engine: 'polystrata',
-    defaultCtx: 32768,
+    defaultCtx: qwenPolyHeretic ? 65536 : 32768,
     useMmap: false,
     retired: false,
     auxiliary: true,
@@ -148,7 +152,7 @@ const LOCAL_MODEL_CATALOG = Object.freeze([
     familyLabel: 'Qwen',
     icon: 'qwen',
     title: 'Qwen 4 · быстрый 64K',
-    subtitle: 'PolyStrata IQ2 · эксперимент · 64K',
+    subtitle: qwenPolyHeretic ? 'PolyStrata Heretic v2 · 64K' : 'PolyStrata IQ2 · эксперимент · 64K',
     modelName: 'capri-qwen4-iq2:poly-64k',
     aliases: ['capri-qwen4-iq2:poly-64k'],
     role: 'auxiliary',

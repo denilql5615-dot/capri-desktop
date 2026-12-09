@@ -120,6 +120,15 @@ function parseTextToolCall(text, byName) {
     const xml = parseQwenXmlCall(t, byName, spans);
     if (xml) return xml;
   }
+  const tagged = t.trim().match(/^<\|message_model\|>(web_search|web_read)<\|content_invoke_tool_json\|>(\{[\s\S]*\})$/);
+  if (tagged && byName?.has(tagged[1])) {
+    try {
+      const args = JSON.parse(tagged[2]);
+      if (args[tagged[1] === 'web_search' ? 'query' : 'url'] !== undefined) {
+        return { call: { function: { name: tagged[1], arguments: args } }, before: '' };
+      }
+    } catch { return null; }
+  }
   const m = t.match(/\{\s*"(?:action|name|tool|tool_name)"\s*:\s*"([A-Za-z0-9_]+)"\s*,\s*"(?:action_input|arguments|parameters|args|input)"\s*:\s*"?\s*(?=\{)/);
   if (!m || !byName?.has(m[1]) || inQuote(spans, m.index)) return null;
   let args = null;
@@ -849,7 +858,8 @@ function buildToolRegistry(deps = {}, ctx = {}) {
         const activityLabel = `${engine} · найдено ${found?.results?.length || 0}${engines ? ` · ${engines}` : ''}`;
         if (!results.length) return { ok: true, activityLabel, ...(darkLogo && { logoId: darkLogo }), output: 'Поиск ничего не нашёл. Переформулируй запрос и поищи ещё раз.' };
         const rows = results.map((r, i) => `${i + 1}. ${r.title || r.url}\n   ${r.url}${r.snippet ? `\n   ${String(r.snippet).slice(0, 320)}` : ''}`);
-        const pages = (found?.pages || []).filter((p) => p?.text && !p.blocked).slice(0, 2)
+        const readPages = (found?.pages || []).filter((p) => p?.text && !p.blocked).slice(0, 2);
+        const pages = readPages
           .map((p) => `--- Текст страницы: ${p.title || ''} (${p.url})\n${String(p.text).slice(0, 4500)}`);
         const blockedPages = (found?.pages || [])
           .filter((p) => p?.blocked)
@@ -869,7 +879,16 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           ...pages,
           tailInstruction,
         ].join('\n');
-        return { ok: true, activityLabel, ...(darkLogo && { logoId: darkLogo }), output, links: results.map((r) => ({ url: r.url, title: r.title || r.url })) };
+        return {
+          ok: true, activityLabel, ...(darkLogo && { logoId: darkLogo }), output,
+          links: results.map((r) => ({ url: r.url, title: r.title || r.url })),
+          ...(ctx.benchPolicy?.captureWebRegistry && {
+            benchSources: {
+              results: results.map(({ url, title, snippet }) => ({ url, title, snippet: String(snippet || '').slice(0, 320) })),
+              pages: readPages.map(({ url, title, text }) => ({ url, title, text: String(text).slice(0, 4500) })),
+            },
+          }),
+        };
       },
     });
   }
@@ -981,6 +1000,9 @@ function buildToolRegistry(deps = {}, ctx = {}) {
             ...mediaLines,
           ].filter((x) => x !== '').join('\n'),
           links: [{ url: href, title: page.title || href }],
+          ...(ctx.benchPolicy?.captureWebRegistry && {
+            benchSources: { pages: [{ url: href, title: page.title, text: chunk.slice(0, 4500) }] },
+          }),
         };
       },
     });
@@ -1245,17 +1267,25 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       connectorId: 'obsidian',
       icon: 'memory',
       label: 'Obsidian Vault',
-      description: 'Search the user memory: in a private or 18+ chat this is that branch\'s own memory (his preferences, saved facts), elsewhere his Obsidian notes.',
+      description: 'Search the user memory: in a private or 18+ chat this is that branch\'s own memory, elsewhere his Obsidian notes. If the request names a specific note, use its full title as query and exactTitle: true. An unrelated note cannot verify the requested state.',
       parameters: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Search topic or keywords.' },
+          exactTitle: { type: 'boolean', description: 'Return only hits whose full title equals the query.' },
         },
         required: ['query'],
       },
       async execute(args, { progress } = {}) {
         progress?.({ phase: 'search', text: `Obsidian · ищу «${args.query}»` });
-        const hits = await obsidianSearch(args.query, { scope: ctx?.scope });
+        let hits = await obsidianSearch(args.query, { scope: ctx?.scope, exactTitle: args.exactTitle });
+        if (args.exactTitle && Array.isArray(hits)) {
+          const title = args.query.trim().toLowerCase();
+          hits = hits.filter((hit) => {
+            const name = hit.title || String(hit.file || '').split(/[\\/]/).at(-1).replace(/\.md$/i, '');
+            return name.trim().toLowerCase() === title;
+          });
+        }
         const text = Array.isArray(hits) && hits.length
           ? hits.slice(0, 5).map((h) => `[${h.title || h.file || 'Заметка'}]\n${h.text || h.excerpt || ''}`).join('\n\n')
           : 'В заметках Obsidian по этому запросу совпадений нет.';
@@ -2066,6 +2096,7 @@ class ToolHarness {
     const thinkingParts = [];
     let lastCallKey = '';
     let repeatCount = 0;
+    const webReads = new Map();
     let untrusted = Boolean(ctx.untrusted);
     const declined = new Set(); // calls Danyal refused in this turn
     let promiseNudges = 0;
@@ -2206,10 +2237,13 @@ class ToolHarness {
 
           const callKey = `${fnName}:${JSON.stringify(coerced.args || {})}`;
           const isScrollRead = fnName === 'web_read' && Number(coerced.args?.scrollSteps) > 0;
+          const cacheKey = fnName === 'web_search' ? `search:${coerced.args.query}`
+            : fnName === 'web_read' && !isScrollRead ? `read:${coerced.args.url}:${Number(coerced.args.offset) || 0}` : null;
           if (callKey === lastCallKey) repeatCount += 1;
           else { lastCallKey = callKey; repeatCount = 1; }
 
           let execRes;
+          let cacheHit = false;
           if (benchPolicy?.maxToolCalls != null && toolEvents.length >= benchPolicy.maxToolCalls) {
             toolLimitHit = true;
             execRes = {
@@ -2272,11 +2306,19 @@ class ToolHarness {
               if (showCommand) detail = { ...detail, command: safeText(String(coerced.args.command), 300) };
               let lastProgressLogoId = null;
               try {
-                execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
-                  const update = detail.command ? cleanProgress({ ...progress, text: `PowerShell · ${detail.command.split('\n')[0]}` }) : progress;
-                  if (update?.logoId) lastProgressLogoId = update.logoId;
-                  onActivity({ ...activityItem, ...(update?.logoId && { logoId: update.logoId }), state: 'running', detail: { ...detail, progress: update } });
-                }));
+                if (fnName === 'web_act' || isScrollRead) webReads.clear();
+                if (cacheKey && webReads.has(cacheKey)) {
+                  const cached = webReads.get(cacheKey);
+                  cacheHit = true;
+                  execRes = { ...cached, output: 'Результат уже получен в этом ходе. Используй его или измени запрос.\n\n' + cached.output };
+                } else {
+                  execRes = await executeTool(toolDef, coerced.args, signal, onActivity && ((progress) => {
+                    const update = detail.command ? cleanProgress({ ...progress, text: `PowerShell · ${detail.command.split('\n')[0]}` }) : progress;
+                    if (update?.logoId) lastProgressLogoId = update.logoId;
+                    onActivity({ ...activityItem, ...(update?.logoId && { logoId: update.logoId }), state: 'running', detail: { ...detail, progress: update } });
+                  }));
+                  if (cacheKey && execRes?.ok && typeof execRes.output === 'string') webReads.set(cacheKey, execRes);
+                }
               } catch (err) {
                 const msg = String(err?.message || err);
                 execRes = { ok: false, output: `Ошибка выполнения ${fnName}: ${msg}`, error: msg };
@@ -2296,8 +2338,10 @@ class ToolHarness {
             name: fnName,
             args: coerced.args || {},
             ok: Boolean(execRes?.ok),
+            ...(cacheHit && { cacheHit: true }),
             error: execRes?.error || null,
             outputPreview: typeof execRes?.output === 'string' ? execRes.output.slice(0, 400) : '',
+            ...(benchPolicy?.captureWebRegistry && execRes?.benchSources),
           });
           const finalConnId = execRes?.connectorId || stepConnId;
           const finalIcon = execRes?.icon || stepIcon;

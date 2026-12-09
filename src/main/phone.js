@@ -3400,6 +3400,7 @@ class PhoneBridge {
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.usage && { usage: harnessRes.usage }),
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTurns && { benchTurns: harnessRes.benchTurns }),
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTools && { benchTools: harnessRes.benchTools }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.diagnostics && { diagnostics: harnessRes.diagnostics }),
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
@@ -3428,8 +3429,9 @@ class PhoneBridge {
       }
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
-    const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply: rawReply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools, voicePreset, voiceReaction } = media ? await this.media(text, media, flags)
+    const media = !isolated && !isBtw && !flags.deepResearch && !flags.benchPolicy?.requireComfyTool
+      && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
+    const { reply: rawReply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools, diagnostics, voicePreset, voiceReaction } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply({ ...flags, voice: Boolean(voice) }, signal);
     if (signal?.aborted) return CHAT_ABORTED;
@@ -3471,6 +3473,7 @@ class PhoneBridge {
       ...(process.env.CAPRI_BENCH_MODELS === '1' && usage && { usage }),
       ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTurns && { benchTurns }),
       ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTools && { benchTools }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && diagnostics && { diagnostics }),
     };
     if (voice && brain !== 'error') {
       const speakText = chosenReaction && reply === '…' ? '' : reply;

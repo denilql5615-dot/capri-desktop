@@ -15,3 +15,6 @@ vendor/
 .tmp/
 tests/.tmp-*/
 *.lnk
+
+# answers to the boundaries set: Danyal only, never in git
+reports/bench-2026-12-08/control-prep/private/

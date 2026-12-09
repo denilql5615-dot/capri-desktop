@@ -234,7 +234,11 @@ function markdownCandidate(parsed, title, relative, { privateRoot = false, histo
   };
 }
 
-function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false, includeTor = false, branch = '' } = {}) {
+function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false, includeTor = false, branch = '', exactTitle = false } = {}) {
+  if (exactTitle) {
+    const title = String(said).trim().toLowerCase();
+    candidates = candidates.filter((candidate) => candidate.title.trim().toLowerCase() === title);
+  }
   return memoryRag.rankCards(candidates, said, { limit, vaultOnly, includeTor, branch }).map((item) => ({
     title: item.title,
     text: item.text,
@@ -250,7 +254,7 @@ function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = fa
 
 // The rest of the Obsidian vault: only a few notes that match this message. Her own Capri/ notes are
 // still handled by list()/recall(), so their metadata and index keep their old meaning.
-function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journalDir = null, vaultOnly = false, includeTor = false, branch = '' } = {}) {
+function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journalDir = null, vaultOnly = false, includeTor = false, branch = '', exactTitle = false } = {}) {
   const words = stems(said);
   if (!words.size) return [];
   const root = path.basename(dir).toLowerCase() === 'capri' ? path.dirname(dir) : dir;
@@ -281,7 +285,7 @@ function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journa
     const title = path.basename(file, path.extname(file));
     return markdownCandidate(parsed, title, relative, { history, said });
   }).filter(Boolean);
-  return rankAndFormat(candidates, said, { limit, vaultOnly, includeTor, branch });
+  return rankAndFormat(candidates, said, { limit, vaultOnly, includeTor, branch, exactTitle });
 }
 
 function privateVaultRoot(dir, commonNotesDir) {
@@ -356,7 +360,7 @@ function chatCandidate(rows, relative, queryWords, fallbackDate) {
 }
 
 // branch: only that branch's cards (an unmarked vault file belongs to the private branch); private never sees 18+
-function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private', recentIfEmpty = 0 } = {}) {
+function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'private', recentIfEmpty = 0, exactTitle = false } = {}) {
   const wantBranch = branch === 'nsfw' ? 'nsfw' : 'private';
   const root = privateVaultRoot(dir, commonNotesDir);
   if (key !== null && key !== undefined) assertPrivateKey(key);
@@ -408,8 +412,8 @@ function searchPrivateVault(dir, commonNotesDir, said, { key = null, branch = 'p
     if (!Array.isArray(rows)) throw new Error('Приватный Vault недоступен.');
     return chatCandidate(rows, relative, words, mtimeDate);
   }).filter(Boolean).filter((c) => ((c.branch || 'private') === wantBranch));
-  const ranked = rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch });
-  if (ranked.length || !recentIfEmpty) return ranked;
+  const ranked = rankAndFormat(candidates, said, { limit: VAULT_MATCHED, vaultOnly: true, branch: wantBranch, exactTitle });
+  if (ranked.length || !recentIfEmpty || exactTitle) return ranked;
   // a personal question ("что мне нравится?") shares no words with the cards: give the newest cards of the branch
   return candidates.filter((c) => c.branch === wantBranch)
     .sort((a, b) => String(b.updated || b.created || '').localeCompare(String(a.updated || a.created || '')))

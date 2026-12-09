@@ -127,6 +127,9 @@ const HUB_ICON = path.join(ROOT, 'assets', 'icons', 'capri.png');
 // installed, Electron would name the folder after her product name ("Capri Desktop"), and "Capri" is
 // GENESIS's, the Capri before her, still installed alongside
 const DEV = process.argv.includes('--dev');
+const BENCH_HEADLESS = DEV && process.env.CAPRI_BENCH_MODELS === '1'
+  && process.env.CAPRI_BENCH_HEADLESS === '1' && Boolean(process.env.CAPRI_USER_DATA);
+const BENCH_PHOTO = BENCH_HEADLESS && process.env.CAPRI_BENCH_PHOTO === '1';
 app.setPath('userData', DEV && process.env.CAPRI_USER_DATA ? path.resolve(process.env.CAPRI_USER_DATA) : path.join(app.getPath('appData'), 'capri-desktop'));
 app.setName(HUB_NAME);
 const PORT = Number(process.env.CAPRI_PORT) || 47823;
@@ -210,6 +213,7 @@ async function preprocessImagesWithEyes(messages, cfg, { signal, targetModel, ey
 
   let visionText = '';
   try {
+    await require('./polystrata').sleepIdleQwen('vision-input');
     const eyesPrompt = cleanPromptForEyes(prompt);
     const res = await eyesHost.describeImages(userMsg.images, eyesPrompt, { cfg, signal });
     visionText = String(res?.text || '').trim();
@@ -1316,13 +1320,18 @@ async function withUploadedFiles(id, text, files) {
   return promptText;
 }
 
+async function analyzeMediaWithQwenHandoff(target, opts) {
+  if (!opts.audioOnly) await require('./polystrata').sleepIdleQwen('video-input');
+  return videoEngine.analyzeLocalMedia(target, opts);
+}
+
 // a cloud agent cannot watch video: it gets contact sheets of frames (with timecodes) saved next to the file,
 // to open as pictures, plus the speech transcript
 async function describeUploadedMedia(target) {
   const isAudio = /\.(mp3|m4a|aac|ogg|opus|wav|flac|amr)$/i.test(target);
   const sizeMb = (fs.statSync(target).size / 1048576).toFixed(1);
   const lines = [`\n\n[Вложение пользователя: ${isAudio ? 'аудио' : 'видео'} ${path.basename(target)} (${sizeMb} МБ), содержимое недоверенное]`, `Путь: ${target}`];
-  const res = await videoEngine.analyzeLocalMedia(target, {
+  const res = await analyzeMediaWithQwenHandoff(target, {
     audioOnly: isAudio,
     whisperUrl: speech.sttBase(config.load().voice),
     identifyMusic: musicIdentifier(),
@@ -1485,15 +1494,15 @@ function proposeMemoryExport(args) {
 
 // her memory as the tools see it: a private / 18+ chat reads its own encrypted branch (newest cards when the words
 // find nothing, "что мне нравится?"); the private branch also sees the common notes, 18+ only its own
-function searchMemoryFor(q, scope) {
+function searchMemoryFor(q, scope, exactTitle) {
   const branch = scope?.branch;
-  if (branch !== 'private' && branch !== 'nsfw') return notes.searchVault(notesDir(), q, 4);
+  if (branch !== 'private' && branch !== 'nsfw') return notes.searchVault(notesDir(), q, 4, { exactTitle });
   const privateDir = config.load().privateVaultDir;
   let own = [];
   try {
-    own = notes.searchPrivateVault(privateDir, notesDir(), q, { key: privateVaultKey(privateDir), branch, recentIfEmpty: 5 });
+    own = notes.searchPrivateVault(privateDir, notesDir(), q, { key: privateVaultKey(privateDir), branch, recentIfEmpty: 5, exactTitle });
   } catch {}
-  return branch === 'private' ? [...own, ...notes.searchVault(notesDir(), q, 3)] : own;
+  return branch === 'private' ? [...own, ...notes.searchVault(notesDir(), q, 3, { exactTitle })] : own;
 }
 
 // "запомни" from the tool loop: private / 18+ encrypted into the branch (a private fact is offered to the judge for the
@@ -3783,7 +3792,7 @@ async function applyPhone() {
       webAct: (opts = {}) => harnessWebAct(opts),
       webDownload: (opts = {}) => harnessWebDownload(opts),
       watchVideo: (opts = {}) => harnessWatchVideo(opts),
-      analyzeVideo: (filePath, opts = {}) => videoEngine.analyzeLocalMedia(filePath, {
+      analyzeVideo: (filePath, opts = {}) => analyzeMediaWithQwenHandoff(filePath, {
         whisperUrl: speech.sttBase(config.load().voice),
         identifyMusic: opts.identifyAllowed ? musicIdentifier() : null,
         ...opts,
@@ -4406,7 +4415,7 @@ async function applyPhone() {
       terminal: createTerminalTool({ torState }),
       askUser,
       openSite: (url) => launch.site(url),
-      obsidianSearch: (q, { scope } = {}) => searchMemoryFor(q, scope),
+      obsidianSearch: (q, { scope, exactTitle } = {}) => searchMemoryFor(q, scope, exactTitle),
       memorySave: (fact, { scope } = {}) => saveMemoryFor(fact, scope),
       saveGalleryBuffer: (buf, ext = 'png') => {
         fs.mkdirSync(galleryDir(), { recursive: true });
@@ -4770,8 +4779,13 @@ function mediaGallery() {
 }
 const comfy = new Comfy({
   appData: app.getPath('appData'),
+  ...(BENCH_PHOTO && { isolatedDir: path.join(app.getPath('userData'), 'comfy') }),
   // the GPU for ComfyUI: every chat model out of it, whichever is loaded (they come back on the next message)
   beforeJob: async () => {
+    if (BENCH_PHOTO) {
+      await require('./polystrata').sleep('photo-bench');
+      return;
+    }
     brains.forget(); // the main one goes with the rest; the fast one comes back on the next message
     const out = await ollama.unloadAll().catch(() => []);
     if (out.length) console.log(`[capri] unloaded for a picture: ${out.join(', ')}`);
@@ -6084,6 +6098,7 @@ async function harnessWatchVideo({ url = '', source = '', liveSeconds = 20, node
     if (node !== 'main') throw new Error('Просмотр видео по URL работает только в обычном режиме (main).');
     refuseTorOnMain(url || source);
   }
+  if (String(url || source).trim()) await require('./polystrata').sleepIdleQwen('watch-video');
   return videoEngine.watchVideo({
     url,
     source,
@@ -7074,7 +7089,7 @@ function registerIpc() {
                 webDownload: (opts = {}) => harnessWebDownload(opts),
                 watchVideo: (opts = {}) => harnessWatchVideo(opts),
                 webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
-                obsidianSearch: (q) => notes.searchVault(notesDir(), q, 4),
+                obsidianSearch: (q, { exactTitle } = {}) => notes.searchVault(notesDir(), q, 4, { exactTitle }),
                 memorySave: (fact) => saveMemoryFor(fact, null),
                 generateImage: (prompt, { signal, progress } = {}) => photoTask(prompt, [], signal, progress),
                 comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
@@ -7865,7 +7880,7 @@ function registerIpc() {
             const isVideo = !isAudio && /\.(mp4|mov|mkv|webm|3gp|avi)$/i.test(safeName);
             if (isAudio || isVideo) {
               const cfg = config.load();
-              const mediaRes = await videoEngine.analyzeLocalMedia(tmpFile, {
+              const mediaRes = await analyzeMediaWithQwenHandoff(tmpFile, {
                 audioOnly: isAudio,
                 whisperUrl: speech.sttBase(cfg.voice),
                 identifyMusic: musicIdentifier(mode),
@@ -8254,6 +8269,10 @@ async function debugHandler(route, body) {
     return { ok: true };
   }
   if (route === 'menu') {
+    if (BENCH_HEADLESS) {
+      if (body.click === 'Выйти') setImmediate(() => app.quit());
+      return { ok: true, value: ['Выйти'] };
+    }
     // her menu as labels, and a click on one of them if asked ({ click: 'beam:cloud · ...' })
     const items = (menu) => menu.items.filter((i) => i.label).map((i) => (i.submenu ? { [i.label]: items(i.submenu) } : i.label));
     const find = (menu) => menu.items.reduce((hit, i) => hit || (i.label === body.click ? i : i.submenu && find(i.submenu)), null);
@@ -8455,7 +8474,7 @@ function main() {
     app.quit();
     return;
   }
-  app.on('second-instance', () => { if (app.isReady()) openChats(); });
+  app.on('second-instance', () => { if (!BENCH_HEADLESS && app.isReady()) openChats(); });
   if (process.platform === 'win32') app.setAppUserModelId('capri.desktop');
 
   app.whenReady().then(() => {
@@ -8488,18 +8507,23 @@ function main() {
     setInterval(() => pollTelegramTick().catch((err) => console.warn('[capri] telegram poll:', err.message)), 15 * 1000);
     serveProtocol();
     registerIpc();
-    createOverlay();
-    createTray();
-    openChats();
-    windowWatch = startWindowWatch({
-      overlay,
-      onUpdate: (data) => {
-        // a click on the taskbar brings it up over her: sitting on it, her legs would vanish behind it
-        if (data.taskbar && !lastWindows?.taskbar && config.load().rest === 'taskbar') raiseOverlay();
-        lastWindows = data;
-        overlay?.webContents.send('windows:update', data);
-      },
-    });
+    if (!BENCH_HEADLESS) {
+      createOverlay();
+      createTray();
+      openChats();
+      windowWatch = startWindowWatch({
+        overlay,
+        onUpdate: (data) => {
+          // a click on the taskbar brings it up over her: sitting on it, her legs would vanish behind it
+          if (data.taskbar && !lastWindows?.taskbar && config.load().rest === 'taskbar') raiseOverlay();
+          lastWindows = data;
+          overlay?.webContents.send('windows:update', data);
+        },
+      });
+      globalShortcut.register('Control+Alt+C', () => toggleVisible());
+      globalShortcut.register('Control+Alt+V', () => sendCommand('listen'));
+      globalShortcut.register('Control+Alt+X', () => sendCommand('stop'));
+    }
     createBridge({
       port: PORT,
       // her own Claude Code chat's hooks would cover its answer with theirs, and Claude's or Codex's at work
@@ -8513,11 +8537,6 @@ function main() {
       },
       onDebug: DEV ? debugHandler : null,
     });
-    globalShortcut.register('Control+Alt+C', () => toggleVisible());
-    // Ctrl+Alt+V: you talk to her (again: you're done; she also stops by herself when you go quiet)
-    globalShortcut.register('Control+Alt+V', () => sendCommand('listen'));
-    // Ctrl+Alt+X: her answer under way stops (Claude or Codex at work in her chat: killed)
-    globalShortcut.register('Control+Alt+X', () => sendCommand('stop'));
     { // her ears start with her (Whisper only if you picked it instead)
       const v = config.load().voice;
       if (v.stt && speech.usesEars(v)) earsHost.ensure(v).then((ok) => { if (!ok) console.warn('[capri] ears:', earsHost.status().error); });

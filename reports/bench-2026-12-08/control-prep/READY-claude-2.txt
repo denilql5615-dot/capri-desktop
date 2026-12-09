@@ -1,0 +1,2 @@
+﻿2026-12-09T07:40:30.1478279+00:00
+Claude: блоки 5, 7, 8 готовы (control-prep: 03-marketing-05-legal.md, 04-audit-08-roleplay-09-medical.md; ключи — private/05-legal-key.md, private/07-web-reference.md). Браузер свободен.

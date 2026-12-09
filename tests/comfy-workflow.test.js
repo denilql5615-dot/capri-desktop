@@ -2,7 +2,20 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const { Comfy, checkWorkflow, fillWorkflow } = require('../src/main/comfy');
+
+test('isolated Comfy uses its own engine and releases it before returning', async () => {
+  const events = [];
+  const comfy = new Comfy({ isolatedDir: 'bench', beforeJob: async () => { events.push('sleep'); } });
+  comfy.alive = async () => false;
+  comfy.aliveAt = async () => { assert.fail('the desktop server must stay untouched'); };
+  comfy.up = async () => { comfy.proc = new EventEmitter(); events.push('start'); };
+  comfy.api = async (route) => { assert.equal(route, '/free'); events.push('free'); };
+  comfy.stop = () => { comfy.proc.emit('exit'); comfy.proc = null; events.push('stop'); };
+  assert.equal(await comfy.session(() => { events.push('draw'); return 'png'; }), 'png');
+  assert.deepEqual(events, ['sleep', 'start', 'draw', 'free', 'stop']);
+});
 
 test('ComfyUI uses matching WebSocket steps and gets the output over HTTP', async (t) => {
   let peer;
