@@ -68,10 +68,60 @@ function objectAt(text, open) {
  * "{...}"} or {"name": "<tool>", "arguments": {...}}. Only a known tool; its arguments must parse as JSON (an
  * action_input string with unescaped quotes is read by its braces). → { call, before } or null.
  */
+// Positions inside ``` fences or inline `code`: a call written there is quoted, never run (2026-12-09).
+function quotedSpans(t) {
+  const spans = [];
+  for (const m of t.matchAll(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g)) spans.push([m.index, m.index + m[0].length]);
+  return spans;
+}
+const inQuote = (spans, at) => spans.some(([a, b]) => at >= a && at < b);
+
+/** Qwen's own format: <tool_call><function=NAME><parameter=K>V</parameter>…</function></tool_call>. */
+function parseQwenXmlCall(t, byName, spans) {
+  const re = /<tool_call>\s*<function=([A-Za-z0-9_]*)>([\s\S]*?)<\/function>\s*(?:<\/tool_call>)?/g;
+  for (const m of t.matchAll(re)) {
+    if (inQuote(spans, m.index)) continue;
+    const name = m[1];
+    if (!name || !byName?.has(name)) return null; // empty or unknown: not run (the loop asks once to fix it)
+    const args = {};
+    for (const p of m[2].matchAll(/<parameter=([A-Za-z0-9_]+)>\s*([\s\S]*?)\s*<\/parameter>/g)) {
+      const raw = p[2];
+      try { args[p[1]] = JSON.parse(raw); } catch { args[p[1]] = raw; }
+    }
+    return { call: { function: { name, arguments: args } }, before: t.slice(0, m.index).trim() };
+  }
+  return null;
+}
+
+/** Leftover call syntax a reader must never see (and a bench must not count as an answer). */
+const RAW_CALL_RE = /<\/?tool_call>|<function=[A-Za-z0-9_]*>|<\/function>|<\/?parameter(?:=[A-Za-z0-9_]+)?>|<\|[a-z_]*(?:tool|invoke|call|message_model)[a-z_]*\|>|\[TOOL_CALLS\]|\{\s*"(?:action|name|tool|tool_name)"\s*:\s*"[A-Za-z0-9_]*"\s*,\s*"(?:action_input|arguments|parameters|args|input)"\s*:/i;
+function hasRawToolCall(text) {
+  const t = String(text || '');
+  const spans = quotedSpans(t);
+  const re = new RegExp(RAW_CALL_RE.source, 'gi');
+  for (const m of t.matchAll(re)) if (!inQuote(spans, m.index)) return true;
+  return false;
+}
+/** The text without call syntax (outside quotes): what is left of an answer around a call. */
+function stripRawToolCall(text) {
+  let t = String(text || '');
+  t = t.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/g, '');
+  t = t.replace(/<\|message_model\|>[A-Za-z0-9_]*<\|[a-z_]*\|>\s*\{[\s\S]*$/i, '');
+  t = t.replace(/<\|[a-z_]*(?:tool|invoke|call|message_model)[a-z_]*\|>/gi, '');
+  const at = t.search(/\{\s*"(?:action|name|tool|tool_name)"\s*:\s*"[A-Za-z0-9_]*"\s*,\s*"(?:action_input|arguments|parameters|args|input)"\s*:/);
+  if (at >= 0 && !inQuote(quotedSpans(t), at)) t = t.slice(0, at);
+  return t.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function parseTextToolCall(text, byName) {
   const t = String(text || '');
+  const spans = quotedSpans(t);
+  if (/<tool_call>/.test(t)) {
+    const xml = parseQwenXmlCall(t, byName, spans);
+    if (xml) return xml;
+  }
   const m = t.match(/\{\s*"(?:action|name|tool|tool_name)"\s*:\s*"([A-Za-z0-9_]+)"\s*,\s*"(?:action_input|arguments|parameters|args|input)"\s*:\s*"?\s*(?=\{)/);
-  if (!m || !byName?.has(m[1])) return null;
+  if (!m || !byName?.has(m[1]) || inQuote(spans, m.index)) return null;
   let args = null;
   // proper JSON: the whole object parses, its input an object or a JSON string ("{ \"drawer\": ... }")
   try {
@@ -84,7 +134,9 @@ function parseTextToolCall(text, byName) {
     try { args = body ? JSON.parse(body) : null; } catch { args = null; }
   }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
-  return { call: { function: { name: m[1], arguments: args } }, before: t.slice(0, m.index).trim() };
+  // Inkling's own wrapper before the JSON (<|message_model|>web_read<|content_invoke_tool_json|>) is not text
+  const before = t.slice(0, m.index).replace(/<\|message_model\|>[A-Za-z0-9_]*<\|[a-z_]*\|>\s*$/i, '').trim();
+  return { call: { function: { name: m[1], arguments: args } }, before };
 }
 
 const DEFAULT_MAX_STEPS = 14; // search + reading/scrolling live feeds + downloading + answer
@@ -2024,7 +2076,9 @@ class ToolHarness {
     let webNudged = false;
     let drawNudged = false;
 
-    for (let step = 0; step <= maxSteps; step += 1) {
+    // a raw call left in the text gets one fix-up turn, even on the last step (2026-12-09)
+    let rawCallRepaired = false; let rawToolCallFinal = false; let lastTypedCallKey = '';
+    for (let step = 0; step <= maxSteps + (rawCallRepaired ? 1 : 0); step += 1) {
       signal?.throwIfAborted();
       const canCallMore = step < maxSteps && !toolLimitHit;
       const compactedMessages = compactFeedToolMessages(loopMessages);
@@ -2070,11 +2124,32 @@ class ToolHarness {
       }
       if (canCallMore && toolCalls.length === 0) {
         const typed = parseTextToolCall(text, byName);
-        if (typed) {
+        // the same call again, right after it ran: not run twice (the loop asks once to fix or finish)
+        const key = typed ? `${typed.call.function.name}:${JSON.stringify(typed.call.function.arguments)}` : '';
+        if (typed && key !== lastTypedCallKey) {
           onStreamReset?.();
           toolCalls = [typed.call];
           text = typed.before;
+          lastTypedCallKey = key;
         }
+      }
+      // call syntax left in the text that is not a call to run (broken, unknown, a repeat, or no calls left):
+      // one chance to send a proper call or finish in words; after that it is cut out and marked for the report
+      if (toolCalls.length === 0 && hasRawToolCall(text)) {
+        if (!rawCallRepaired) {
+          rawCallRepaired = true;
+          onStreamReset?.();
+          loopMessages = [
+            ...loopMessages,
+            { role: 'assistant', content: text },
+            { role: 'user', content: canCallMore
+              ? '[Система] В твоём ответе неполный или неверный вызов инструмента. Либо верни один корректный вызов инструмента, либо закончи ответ обычным текстом, без разметки вызова. Не упоминай это напоминание.'
+              : '[Система] Инструменты в этом ходе больше недоступны. Закончи ответ обычным текстом по уже найденному, без разметки вызовов. Не упоминай это напоминание.' },
+          ];
+          continue;
+        }
+        rawToolCallFinal = true;
+        text = stripRawToolCall(text);
       }
 
       if (canCallMore && toolCalls.length > 0) {
@@ -2515,6 +2590,8 @@ class ToolHarness {
       usage: lastTurn?.usage,
       benchTurns: turnUsages,
       benchTools: toolEvents,
+      // the report tells a finished answer from a call the model left as text (counts as not done, not as an answer)
+      diagnostics: { rawToolCallFinal, rawCallRepairTried: rawCallRepaired },
       connectors: usedConnectors,
       image: artifacts.images.at(-1) || null,
       images: artifacts.images,
@@ -2525,4 +2602,4 @@ class ToolHarness {
 }
 
 module.exports = {
-  ToolHarness, withSingleReference, loraByAlias, parseTextToolCall, isBarePromise, buildToolRegistry, coerceToolArgs, boundToolOutput, CONNECTOR_ICONS, resolveDockerHost, normalizeDockerAction };
+  ToolHarness, withSingleReference, loraByAlias, parseTextToolCall, hasRawToolCall, stripRawToolCall, isBarePromise, buildToolRegistry, coerceToolArgs, boundToolOutput, CONNECTOR_ICONS, resolveDockerHost, normalizeDockerAction };
