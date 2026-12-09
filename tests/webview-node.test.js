@@ -51,3 +51,21 @@ test('a check nobody passed in time: false, window hidden, the request withdrawn
   const ok = await humanPass({ anchor, webview: 'main' }, 'https://x.example', async (r) => asked.push(r), 30, { pollMs: 5, show: () => shown.push('s'), hide: () => shown.push('h') });
   assert.equal(ok, false); assert.deepEqual(shown, ['s', 'h']); assert.equal(asked.at(-1).open, false);
 });
+
+test('remote control of her page from the phone: frame, tap at a fraction, text, only known keys', async () => {
+  const calls = [];
+  const page = {
+    async evaluate() { return { w: 1000, h: 800, title: 'Check' }; },
+    async screenshot() { return Buffer.from([1, 2, 3]); },
+    mouse: { async click(x, y) { calls.push(['click', x, y]); }, async wheel(o) { calls.push(['wheel', o.deltaY]); } },
+    keyboard: { async type(t) { calls.push(['type', t]); }, async press(k) { calls.push(['key', k]); } },
+  };
+  const f = await W.remote('main', 'frame', {}, { page });
+  assert.equal(f.ok, true); assert.equal(f.width, 1000); assert.equal(f.jpeg.length, 3);
+  assert.equal((await W.remote('main', 'tap', { x: 0.5, y: 0.25 }, { page })).ok, true);
+  assert.equal((await W.remote('main', 'tap', { x: 9, y: -1 }, { page })).ok, true); // clamped into the page
+  await W.remote('main', 'type', { text: 'abc' }, { page });
+  assert.equal((await W.remote('main', 'key', { key: 'rm -rf' }, { page })).ok, false);
+  await W.remote('main', 'key', { key: 'Enter' }, { page });
+  assert.deepEqual(calls, [['click', 500, 200], ['click', 1000, 0], ['type', 'abc'], ['key', 'Enter']]);
+});

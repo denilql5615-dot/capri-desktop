@@ -95,7 +95,45 @@ async function guard(name = 'main', opts = {}, deps = {}) {
   return { restarted: true, mb };
 }
 
+// Her window's page from afar (the phone, 2026-12-09): a frame, a tap, text, a key, a scroll — so you pass a
+// check from the phone and the cookies stay where she needs them, on the PC. Only the page she showed you.
+const remoteLinks = new Map(); // name -> puppeteer Browser
+async function anchorPage(name) {
+  const e = running.get(name);
+  if (!e?.ready) return null;
+  const port = await e.ready;
+  let b = remoteLinks.get(name);
+  if (!b || !b.connected) {
+    b = await require('puppeteer-core').connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+    remoteLinks.set(name, b);
+    b.once?.('disconnected', () => { if (remoteLinks.get(name) === b) remoteLinks.delete(name); });
+  }
+  return (await b.pages())[0] || null;
+}
+
+async function remote(name, what, body = {}, { page: given } = {}) {
+  const page = given || await anchorPage(name).catch(() => null);
+  if (!page) return { ok: false, error: 'браузер Альтаир сейчас не открыт' };
+  const size = await page.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight, title: document.title })).catch(() => ({ w: 0, h: 0, title: '' }));
+  const clamp = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+  try {
+    if (what === 'frame') {
+      const jpeg = await page.screenshot({ type: 'jpeg', quality: 60 });
+      return { ok: true, jpeg: Buffer.from(jpeg), width: size.w, height: size.h, title: size.title };
+    }
+    if (what === 'tap') { await page.mouse.click(clamp(body.x) * size.w, clamp(body.y) * size.h); return { ok: true }; }
+    if (what === 'type') { await page.keyboard.type(String(body.text || '').slice(0, 500), { delay: 30 }); return { ok: true }; }
+    if (what === 'key') {
+      const key = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Space'].includes(body.key) ? body.key : null;
+      if (!key) return { ok: false, error: 'неизвестная клавиша' };
+      await page.keyboard.press(key === 'Space' ? ' ' : key); return { ok: true };
+    }
+    if (what === 'scroll') { await page.mouse.wheel({ deltaY: Math.max(-2000, Math.min(2000, Number(body.dy) || 0)) }); return { ok: true }; }
+  } catch (err) { return { ok: false, error: String(err?.message || err).slice(0, 200) }; }
+  return { ok: false, error: 'неизвестное действие' };
+}
+
 const use = (name) => { const e = running.get(name); if (e) e.users++; };
 const done = (name) => { const e = running.get(name); if (e) e.users = Math.max(0, e.users - 1); };
 
-module.exports = { ensure, show, hide, isVisible, stop, stopAll, memoryMB, guard, use, done, NODES, DEFAULTS, _running: running };
+module.exports = { ensure, show, hide, isVisible, stop, stopAll, memoryMB, guard, use, done, remote, NODES, DEFAULTS, _running: running };

@@ -3724,6 +3724,8 @@ async function applyPhone() {
   if (!phoneBridge) {
     phoneBridge = new phone.PhoneBridge({
       token: phoneToken,
+      browserHelp: () => browserHelpNow,
+      browserRemote: (what, body) => require('./webview-node').remote('main', what, body),
       persona: phonePersona,
       modeRules: (mode) => modeRulesText(mode),
       comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
@@ -6183,7 +6185,9 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
 
 // her browser settings for browser.js: which browser, and your profile with its control port when set
 // A check her browser can't pass: the badge on the hub's browser button, a note on the PC; done -> both go.
+let browserHelpNow = null; // the check she waits for you to pass: { open, host, url, since } (the phone polls it)
 function askBrowserHelp(req = {}) {
+  browserHelpNow = req.open ? { open: true, host: req.host || '', url: req.url || '', since: Date.now() } : null;
   chatsWin?.webContents.send('browser:help', req);
   if (!req.open) return;
   try {

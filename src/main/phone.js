@@ -1120,7 +1120,24 @@ class PhoneBridge {
           altaiLink: typeof this.d.linkPairing === 'function',
           showNsfw: Boolean(this.d.control?.().showNsfw),
           contextLimits,
+          // her browser waits for you to pass a check (2026-12-09): the phone shows it and lets you do it there
+          browserHelp: typeof this.d.browserHelp === 'function' ? (this.d.browserHelp() || null) : null,
         });
+      }
+      // her PC browser's page, live, for a check you pass from the phone: a frame, your taps, your text
+      if (url.pathname.startsWith('/browser/') && typeof this.d.browserRemote === 'function') {
+        const r = this.d.browserRemote;
+        if (req.method === 'GET' && url.pathname === '/browser/frame') {
+          const f = await r('frame', {});
+          if (!f?.jpeg) return this.send(res, 404, { error: 'браузер Альтаир сейчас не открыт' });
+          res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': f.jpeg.length, 'cache-control': 'no-store', 'x-page-width': String(f.width || 0), 'x-page-height': String(f.height || 0), 'x-page-title': encodeURIComponent(f.title || '') });
+          return res.end(f.jpeg);
+        }
+        if (req.method === 'POST' && ['/browser/tap', '/browser/type', '/browser/key', '/browser/scroll'].includes(url.pathname)) {
+          const body = await this.readJson(req).catch(() => ({}));
+          const out = await r(url.pathname.slice(9), body || {});
+          return this.send(res, out?.ok ? 200 : 409, out || { ok: false });
+        }
       }
       // ALTAI:RE link: the phone takes the onion address and its client key once (behind the bridge token)
       if (req.method === 'GET' && url.pathname === '/link/pair') {
