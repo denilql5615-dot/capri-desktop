@@ -257,6 +257,64 @@ test('ToolHarness stops doom loop on 3 identical tool calls', async () => {
   assert.equal(res.text, 'Ничего не нашлось.');
 });
 
+test('ToolHarness reuses a page within a turn while allowing a new offset', async () => {
+  const reads = [];
+  const url = 'https://example.com/article';
+  const harness = new ToolHarness({
+    webRead: async (address, { offset }) => {
+      reads.push([address, offset]);
+      return { url: address, text: 'Текст страницы' };
+    },
+  });
+  let step = 0;
+  const result = await harness.runLoop({
+    messages: [{ role: 'user', content: 'Кратко прочитай статью' }],
+    async runTurn({ messages }) {
+      step += 1;
+      if (step === 3) assert.match(messages.at(-1).content, /Результат уже получен/);
+      if (step > 3) return { text: 'Готово', toolCalls: [] };
+      return { text: '', toolCalls: [{ function: { name: 'web_read', arguments: { url, offset: step === 3 ? 12 : 0 } } }] };
+    },
+  });
+  assert.deepEqual(reads, [[url, 0], [url, 12]]);
+  assert.equal(result.text, 'Готово');
+});
+
+test('ToolHarness reuses a repeated search even after another tool ran', async () => {
+  let searches = 0;
+  const harness = new ToolHarness({
+    webSearch: async () => {
+      searches += 1;
+      return { results: [{ title: 'Документ', url: 'https://example.com/' }] };
+    },
+    obsidianSearch: async () => [],
+  });
+  const sequence = ['web_search', 'obsidian_search', 'web_search'];
+  await harness.runLoop({
+    messages: [{ role: 'user', content: 'Поищи публичный документ' }],
+    async runTurn({ messages }) {
+      const name = sequence.shift();
+      if (name) return { toolCalls: [{ function: { name, arguments: { query: 'Документ' } } }] };
+      assert.match(messages.at(-1).content, /Результат уже получен/);
+      return { text: 'Готово', toolCalls: [] };
+    },
+  });
+  assert.equal(searches, 1);
+});
+
+test('Obsidian exact title ignores similarly named notes', async () => {
+  const registry = buildToolRegistry({
+    obsidianSearch: async () => [
+      { title: 'Сводка Лиры', text: 'Другая заметка' },
+      { title: 'Лира-2', text: 'Нужная карточка' },
+    ],
+  });
+  const lookup = registry.find(({ name }) => name === 'obsidian_search');
+  const result = await lookup.execute({ query: 'лира-2', exactTitle: true });
+  assert.match(result.output, /Нужная карточка/);
+  assert.doesNotMatch(result.output, /Другая заметка/);
+});
+
 test('ToolHarness docker_control formats pc+lenovo status and auto-routes srv-* to lenovo', async () => {
   const calls = [];
   const harness = new ToolHarness({
@@ -697,6 +755,16 @@ test('parseTextToolCall: a call typed as text (action_input string with raw quot
   assert.equal(parseTextToolCall('{"action": "rm_rf", "action_input": {"x": 1}}', byName), null);
   assert.equal(parseTextToolCall('просто текст про {скобки}', byName), null);
   assert.equal(parseTextToolCall('{"action": "comfy_generate", "action_input": "{ broken"}', byName), null);
+});
+
+test('parseTextToolCall recovers a standalone Inkling web call without enabling other tools', () => {
+  const { parseTextToolCall } = require('../src/main/tool-harness');
+  const marker = '<|message_model|>web_search<|content_invoke_tool_json|>{"query":"GitHub Actions"}';
+  const tools = new Map([['web_search', {}], ['terminal_run', {}]]);
+  assert.deepEqual(parseTextToolCall(marker, tools)?.call.function, { name: 'web_search', arguments: { query: 'GitHub Actions' } });
+  assert.equal(parseTextToolCall('Пример: ' + marker, tools), null);
+  assert.equal(parseTextToolCall(marker.replace('web_search', 'terminal_run'), tools), null);
+  assert.equal(parseTextToolCall(marker, new Map()), null);
 });
 
 test('parseTextToolCall: proper JSON with the input as an escaped JSON string', () => {

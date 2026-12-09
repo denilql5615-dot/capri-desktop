@@ -58,6 +58,7 @@ const AUDIO_TTL_MS = 10 * 60 * 1000;
 const AUDIO_MAX = 20;
 const TURNS = 12;
 const MAX_CHAT_HISTORY_ROWS = 1000;
+const MAX_HISTORY_REPLY_CHARS = 800_000; // ~200K tokens: her longest reply on a 256K window
 const CHAT_REQUEST_LIMIT = 64;
 const CHAT_REQUEST_TTL_MS = 20 * 60 * 1000;
 const PHONE_ASK_TIMEOUT_MS = 2 * 60 * 1000; // her question on the phone: no answer in two minutes = no
@@ -2068,8 +2069,11 @@ class PhoneBridge {
         }
         if (body.btw === true) flags.btw = true;
         if (body.history !== undefined) {
+          // your messages stay within 24 000 characters; her own replies may be far longer (a local model with a
+          // 128-256K window writes whole files), and the next turn must still carry them
           if (!Array.isArray(body.history) || body.history.length > MAX_CHAT_HISTORY_ROWS || body.history.some((row) =>
-            !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string' || row.content.length > 24000)) {
+            !row || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string'
+            || row.content.length > (row.role === 'assistant' ? MAX_HISTORY_REPLY_CHARS : 24000))) {
             return this.send(res, 400, { error: 'Некорректная история разговора.' });
           }
           flags.history = body.history.map(({ role, content }) => ({ role, content }));
@@ -3379,6 +3383,7 @@ class PhoneBridge {
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.usage && { usage: harnessRes.usage }),
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTurns && { benchTurns: harnessRes.benchTurns }),
         ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.benchTools && { benchTools: harnessRes.benchTools }),
+        ...(process.env.CAPRI_BENCH_MODELS === '1' && harnessRes?.diagnostics && { diagnostics: harnessRes.diagnostics }),
       };
     } catch (err) {
       endBrainTurn({ ok: false, error: err, aborted: abort.signal.aborted || signal?.aborted === true });
@@ -3407,8 +3412,9 @@ class PhoneBridge {
       }
     }
     const skipMediaBypass = /(?:penpot|пенпот|presenton|презентон)/i.test(text);
-    const media = !isolated && !isBtw && !flags.deepResearch && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
-    const { reply: rawReply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools, voicePreset, voiceReaction } = media ? await this.media(text, media, flags)
+    const media = !isolated && !isBtw && !flags.deepResearch && !flags.benchPolicy?.requireComfyTool
+      && this.d.photo && (flags.forceDraw ? 'photo' : (skipMediaBypass ? null : this.d.mediaKind?.(text)));
+    const { reply: rawReply, brain, thinking, image, artifacts, links, context, connectors, warnings, verdictId, usage, benchTurns, benchTools, diagnostics, voicePreset, voiceReaction } = media ? await this.media(text, media, flags)
       : (!isolated && !isBtw && !flags.deepResearch && (!flags.requestedModel || flags.requestedModel === 'auto') && await this.switchModel(text))
         || await this.reply({ ...flags, voice: Boolean(voice) }, signal);
     if (signal?.aborted) return CHAT_ABORTED;
@@ -3450,6 +3456,7 @@ class PhoneBridge {
       ...(process.env.CAPRI_BENCH_MODELS === '1' && usage && { usage }),
       ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTurns && { benchTurns }),
       ...(process.env.CAPRI_BENCH_MODELS === '1' && benchTools && { benchTools }),
+      ...(process.env.CAPRI_BENCH_MODELS === '1' && diagnostics && { diagnostics }),
     };
     if (voice && brain !== 'error') {
       const speakText = chosenReaction && reply === '…' ? '' : reply;
