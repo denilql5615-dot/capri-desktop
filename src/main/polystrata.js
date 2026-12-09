@@ -472,7 +472,10 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
   let finish = '';
   let raw = null;
   const calls = new Map();
+  let lastTouch = Date.now();
   for await (const chunk of res.body) {
+    // a reply longer than IDLE_MS must not count as idle: the sleep timer would kill the engine mid-answer
+    if (Date.now() - lastTouch > 10_000) { touchIdle(); lastTouch = Date.now(); }
     buffer += decoder.decode(chunk, { stream: true });
     let nl;
     while ((nl = buffer.indexOf('\n')) >= 0) {
