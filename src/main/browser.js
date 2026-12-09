@@ -18,6 +18,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const webviewNode = require('./webview-node');
 
 const CHALLENGE = /(just a moment|attention required|verify you are human|are you a robot|captcha|turnstile|hcaptcha|recaptcha|altcha|access denied|checking your browser|one moment|please wait|один момент|подождите|подтвердите, что вы не робот|проверка браузера|проверяем|выполняется проверка)/i;
 const MUTATION_ACTION_RE = /(?:отправ|опублик|запост|прокоммент|ответить|лайк|нравится|подпис|отпис|вступ|покин|удал|очист|куп|оплат|заказ|корзин|войти|авториз|выход|выйти|submit|send|post|publish|reply|comment|like|follow|unfollow|subscribe|delete|remove|buy|pay|checkout|order|login|sign\s*in|logout)/i;
@@ -356,13 +357,14 @@ const kept = new Map(); // port → { ctx, b, bc, anchor, users, ready }
 
 /** Her window, connected for one job: { ctx, b, bc, anchor, release() }. */
 async function herWindow(opts, { visible = false } = {}) {
-  const port = Number(opts.port) || DEFAULT_PORT;
+  const wv = isWebview(opts) ? (opts.node || 'main') : null;
+  const port = wv ? `webview:${wv}` : (Number(opts.port) || DEFAULT_PORT);
   let k = kept.get(port);
   if (!k || k.ctx?.connected === false) {
-    k = { users: 0 };
+    k = { users: 0, webview: wv };
     kept.set(port, k);
     k.ready = (async () => {
-      const { ctx, b } = await attach(opts, { visible });
+      const { ctx, b } = wv ? await attachWebview(wv, opts) : await attach(opts, { visible });
       Object.assign(k, { ctx, b, bc: ctx.defaultBrowserContext() });
       if (ctx.once) ctx.once('disconnected', () => { if (kept.get(port) === k) kept.delete(port); }); // you closed the browser
     })().catch((e) => { if (kept.get(port) === k) kept.delete(port); throw e; });
@@ -372,7 +374,8 @@ async function herWindow(opts, { visible = false } = {}) {
     await k.ready;
     if (!k.anchor || (k.anchor.isClosed && k.anchor.isClosed())) {
       const pages = await k.bc.pages().catch(() => []);
-      k.anchor = pages.find((p) => decodeURIComponent(p.url()).includes(WINDOW_MARK));
+      // her WebView: its own window's page is the anchor (what you see when it's shown)
+      k.anchor = wv ? pages[0] : pages.find((p) => decodeURIComponent(p.url()).includes(WINDOW_MARK));
       if (!k.anchor) {
         k.anchor = await k.bc.newPage({ type: 'window', background: true });
         await k.anchor.goto(WINDOW_URL).catch(() => {});
@@ -389,8 +392,52 @@ async function herWindow(opts, { visible = false } = {}) {
     if (--k.users > 0) return; // another job still on it
     if (kept.get(port) === k) kept.delete(port);
     await Promise.resolve().then(() => k.ctx.disconnect()).catch(() => {}); // ends the session; window and browser stay
+    if (wv) { // her WebView after the job: memory pressure, and a fresh start if it stayed big
+      webviewNode.done(wv);
+      await webviewNode.guard(wv, opts.webview).catch(() => {});
+    }
   };
-  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, release, alone: () => k.users <= 1 };
+  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, release, alone: () => k.users <= 1, webview: wv };
+}
+
+const isWebview = (opts) => opts?.engine === 'webview';
+
+/** Her WebView helper, started if needed and connected over CDP: { ctx, b }. */
+async function attachWebview(name, opts = {}) {
+  const port = await webviewNode.ensure(name, opts.webview);
+  webviewNode.use(name);
+  const ctx = await require('puppeteer-core').connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  // her own engine passes more checks by itself: no webdriver flag, your language, a plain Chrome name
+  const ua = String(await ctx.userAgent().catch(() => '')).replace(/\sEdg\/[\d.]+/, '');
+  const prime = async (page) => {
+    if (!page) return;
+    await page.evaluateOnNewDocument(STEALTH_JS).catch(() => {});
+    if (ua) await page.setUserAgent(ua).catch(() => {});
+    await page.setExtraHTTPHeaders({ 'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6' }).catch(() => {});
+  };
+  for (const p of await ctx.pages().catch(() => [])) await prime(p);
+  ctx.on?.('targetcreated', async (t) => { try { if (t.type() === 'page') await prime(await t.page()); } catch {} });
+  if (ctx.once) ctx.once('disconnected', () => webviewNode.done(name));
+  return { ctx, b: { name: 'Браузер Альтаир (WebView)', engine: 'chrome', exe: 'altair-webview' } };
+}
+
+// What a plain browser looks like from inside a page (Danyal 2026-12-09: bypassing checks moves to our engine).
+const STEALTH_JS = `(() => {
+  try { Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined }); } catch {}
+  try { Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] }); } catch {}
+  try { if (!window.chrome) window.chrome = { runtime: {} }; } catch {}
+  try {
+    const q = navigator.permissions && navigator.permissions.query;
+    if (q) navigator.permissions.query = (p) => (p && p.name === 'notifications' ? Promise.resolve({ state: Notification.permission }) : q.call(navigator.permissions, p));
+  } catch {}
+})();`;
+
+/** A page in her own window (the WebView has one window: every page in it is hers). */
+function inHerWindow(w, p) {
+  if (w.webview) return true;
+  const hers = w.anchor?.mainFrame?.().browsingContext?.windowId;
+  const winId = p.mainFrame?.().browsingContext?.windowId;
+  return Boolean(hers && winId && winId === hers);
 }
 
 const withDeadline = (p, ms) => Promise.race([Promise.resolve().then(() => p), new Promise((r) => setTimeout(() => r('timeout'), ms).unref?.())]);
@@ -419,13 +466,11 @@ const ACT_KEEP_MS = 10 * 60 * 1000;
  *  A tab of a recent web action (under ACT_KEEP_MS) stays for the next step, its media paused. */
 async function sweepHerWindow(w, keepPatterns = [/claude\.ai/i, /gemini\.google\.com/i], now = Date.now()) {
   let closed = 0;
-  const hers = w.anchor?.mainFrame?.().browsingContext?.windowId;
   const pages = await w.bc.pages().catch(() => []);
   for (const p of pages) {
     if (p === w.anchor) continue;
     try {
-      const winId = p.mainFrame?.().browsingContext?.windowId;
-      if (!hers || !winId || winId !== hers) continue; // only her window: your own tabs stay yours
+      if (!inHerWindow(w, p)) continue; // only her window: your own tabs stay yours
       const rawUrl = String(p.url?.() || '');
       if (!/^https?:\/\//i.test(rawUrl)) continue;
       if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
@@ -456,6 +501,7 @@ async function releaseAll() {
 
 /** A new tab in her window (next to it, in the background), for one page. */
 async function tabIn(w) {
+  if (w.webview) return w.bc.newPage(); // her WebView: a page of its own, closed after
   const made = await w.bc.userContext.createBrowsingContext('tab', { referenceContext: w.anchor.mainFrame().browsingContext, background: true });
   const page = (await w.bc.pages()).find((p) => p.mainFrame().browsingContext === made);
   if (!page) throw new Error('вкладка в окне Капри не открылась');
@@ -510,7 +556,7 @@ function appendUniqueLines(seenSet, accLines, chunkText) {
  */
 async function openSession(opts = {}) {
   const { chars = 10000, timeoutMs = 15000, settleMs = 2500, challengeWaitMs = 10000, pollMs = 1500 } = opts;
-  const w = opts.profile ? await herWindow(opts) : null;
+  const w = (opts.profile || isWebview(opts)) ? await herWindow(opts) : null;
   const { ctx, b } = w || await start(opts, true);
   const attached = Boolean(w);
   const tabs = new Set(); // this job's tabs in her window
@@ -1123,10 +1169,9 @@ async function openSession(opts = {}) {
   const withKept = async (match, url, fn) => {
     if (!attached) return withTab(fn);
     // only in HER window: a tab of the same site in your own windows stays yours
-    const hers = w.anchor.mainFrame().browsingContext.windowId;
     const pages = await w.bc.pages().catch(() => []);
     let page = pages.find((p) => {
-      try { return match.test(p.url()) && p.mainFrame().browsingContext.windowId === hers; } catch { return false; }
+      try { return match.test(p.url()) && inHerWindow(w, p); } catch { return false; }
     });
     if (!page) {
       page = await tabIn(w);
@@ -1232,18 +1277,16 @@ async function openForSignIn(url, opts = {}) {
 /** Close temporary http(s) tabs inside Capri's own window, preserving WINDOW_MARK and kept Claude/Gemini tabs. */
 async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemini\.google\.com/i]) {
   const port = Number(opts.port) || DEFAULT_PORT;
-  if (!kept.get(port) && opts.profile && !profileBusy(opts.profile)) return { closed: 0 };
+  if (!isWebview(opts) && !kept.get(port) && opts.profile && !profileBusy(opts.profile)) return { closed: 0 };
   let w = null;
   let closed = 0;
   try {
     w = await herWindow(opts);
-    const hers = w.anchor?.mainFrame?.().browsingContext?.windowId;
     const pages = await w.bc.pages().catch(() => []);
     for (const p of pages) {
       if (p === w.anchor) continue;
       try {
-        const winId = p.mainFrame?.().browsingContext?.windowId;
-        if (hers && winId && winId !== hers) continue;
+        if (!inHerWindow(w, p)) continue;
         const rawUrl = String(p.url?.() || '');
         if (!/^https?:\/\//i.test(rawUrl)) continue;
         if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
