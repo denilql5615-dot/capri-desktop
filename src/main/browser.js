@@ -402,6 +402,33 @@ async function herWindow(opts, { visible = false } = {}) {
 
 const isWebview = (opts) => opts?.engine === 'webview';
 
+/**
+ * A check she can't pass: her window shows the page, you are told (badge on the browser button, her note),
+ * she waits until the page is past the check or the time is out. true: passed.
+ */
+async function humanPass(w, url, askHuman, waitMs = 5 * 60 * 1000, { pollMs = 2000, show = webviewNode.show, hide = webviewNode.hide } = {}) {
+  let host = '';
+  try { host = new URL(url).hostname; } catch {}
+  const page = w.anchor;
+  if (!page) return false;
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  show(w.webview);
+  try { await askHuman({ open: true, host, url }); } catch {}
+  let passed = false;
+  try {
+    for (let t = 0; t < waitMs; t += pollMs) {
+      await pause(pollMs);
+      const s = await page.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').slice(0, 3000) })).catch(() => null);
+      if (s && !CHALLENGE.test(s.title) && !(s.text.length < 400 && CHALLENGE.test(s.text)) && s.text.length > 200) { passed = true; break; }
+    }
+  } finally {
+    try { await askHuman({ open: false, host, url, passed }); } catch {}
+    await page.goto('about:blank').catch(() => {});
+    hide(w.webview);
+  }
+  return passed;
+}
+
 /** Her WebView helper, started if needed and connected over CDP: { ctx, b }. */
 async function attachWebview(name, opts = {}) {
   const port = await webviewNode.ensure(name, opts.webview);
@@ -676,6 +703,15 @@ async function openSession(opts = {}) {
       for (let waited = 0; seen.check && waited < challengeWaitMs; waited += pollMs) {
         await pause(pollMs);
         seen = await look();
+      }
+      // still there, in her own WebView: she asks you to pass it in her window (Danyal 2026-12-09), then reads
+      // again with the cookies the check left; she never clicks a check herself
+      if (seen.check && w?.webview && typeof opts.askHuman === 'function') {
+        if (await humanPass(w, url, opts.askHuman, opts.humanWaitMs)) {
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
+          await pause(settleMs);
+          seen = await look();
+        }
       }
       const scrollSteps = Math.max(0, Math.min(6, Math.trunc(Number(readOpts.scrollSteps) || 0)));
       const scrollDelayMs = Number(readOpts.scrollDelayMs ?? 900);
@@ -1301,6 +1337,6 @@ async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemi
 }
 
 module.exports = {
-  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, shutTab, sweepHerWindow, actTabs, ACT_KEEP_MS, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
+  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, shutTab, sweepHerWindow, actTabs, ACT_KEEP_MS, humanPass, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
   engineOf, kindOf, classifyWebActionRisk, CHALLENGE, KNOWN, MODES,
 };

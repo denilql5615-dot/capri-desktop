@@ -130,6 +130,9 @@ contextBridge.exposeInMainWorld('host', {
   agentsQuota: (request) => ipcRenderer.invoke('agents:quota', request),
   agentsQuotaSnapshot: (request) => ipcRenderer.invoke('agents:quota-snapshot', request),
   openQuotas: () => ipcRenderer.send('quotas:open'),
+  // her browser (WebView): show its window; she asks you there to pass a check she can't
+  browserShow: () => ipcRenderer.send('browser:show'),
+  onBrowserHelp: (fn) => ipcRenderer.on('browser:help', (_e, req) => fn(req)),
   quotasSnapshot: () => ipcRenderer.invoke('quotas:snapshot'),
   quotasRefresh: (group) => ipcRenderer.invoke('quotas:refresh', group),
   quotasShown: (context) => ipcRenderer.invoke('quotas:shown', context),

@@ -37,6 +37,36 @@
   color: currentColor;
 }
 
+/* ---------- Header browser button (her WebView, 2026-12-09) ---------- */
+.hud .panel__action.hud__browser-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #1E1F20;
+  color: #C4C7C5;
+  -webkit-app-region: no-drag;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.hud .panel__action.hud__browser-btn:hover:not(:disabled) { background: #282A2C; color: #E3E3E3; border-color: rgba(255, 255, 255, 0.14); }
+.hud__browser-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #F28B82;
+  color: #1E1F20;
+  font: 700 11px/16px var(--gem-font-sans, 'Google Sans', 'Segoe UI', system-ui, sans-serif);
+  text-align: center;
+}
+
 /* ---------- Focus mode (/focus) ---------- */
 .hud.is-slash-focus {
   grid-template-columns: minmax(0, 1fr);

@@ -35,6 +35,18 @@ const lang = new URLSearchParams(location.search).get('lang') || 'en';
 const t = T[lang] || T.en;
 const host = window.host;
 document.querySelector('#open-quotas').onclick = () => host.openQuotas();
+// her browser: the window opens on her page; a check she asked you to pass shows as a badge until done
+{
+  const btn = document.querySelector('#open-browser');
+  const badge = btn?.querySelector('.hud__browser-badge');
+  if (btn) btn.onclick = () => { host.browserShow?.(); if (badge) badge.hidden = true; };
+  host.onBrowserHelp?.((req) => {
+    if (!badge) return;
+    badge.hidden = !req?.open;
+    badge.textContent = req?.open ? '!' : '';
+    btn.title = req?.open ? `Нужна твоя помощь: ${req.host || 'проверка'} — открой и пройди её` : 'Браузер Альтаир';
+  });
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);

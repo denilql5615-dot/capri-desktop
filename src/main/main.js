@@ -5726,6 +5726,9 @@ function torOpts(cfg) {
   return {
     app, browser: cfg.capriBrowser, profile: cfg.torProfile || path.join(app.getPath('userData'), 'tor-profile'), profileName: 'TOR',
     port: cfg.torBrowserPort, searchUrl: tor.ONION_DDG, ahmiaUrl: tor.AHMIA, verifyUrl: tor.CHECK_URL, timeoutMs: 30000, chars: 8000,
+    // her Tor WebView (2026-12-09): its own profile and helper, everything (DNS too) through Tor's SOCKS;
+    // it still proves it is on Tor first (verifyUrl), and never shows you a check (no askHuman)
+    ...(cfg.capriBrowserEngine !== 'camoufox' ? { engine: 'webview', node: 'tor' } : {}),
   };
 }
 
@@ -6179,9 +6182,22 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
 }
 
 // her browser settings for browser.js: which browser, and your profile with its control port when set
+// A check her browser can't pass: the badge on the hub's browser button, a note on the PC; done -> both go.
+function askBrowserHelp(req = {}) {
+  chatsWin?.webContents.send('browser:help', req);
+  if (!req.open) return;
+  try {
+    const n = new (require('electron').Notification)({ title: 'Альтаир: нужна твоя помощь', body: `Проверка «не робот» на ${req.host || 'сайте'}. Пройди её в её браузере — окно уже открыто.`, silent: false });
+    n.on('click', () => require('./webview-node').show('main'));
+    n.show();
+  } catch {}
+}
+
 function browserOpts(cfg) {
   return {
     app, browser: cfg.capriBrowser,
+    // her own browser (Danyal 2026-12-09): the WebView helper unless the config names the old engine
+    ...(cfg.capriBrowserEngine !== 'camoufox' ? { engine: 'webview', node: 'main', askHuman: askBrowserHelp } : {}),
     probeDownloads: true,
     // the search page in her browser: our SearXNG on the home server, no safe search (Danyal 2026-11-27:
     // DuckDuckGo cut too much; it stays only for Tor, through its onion)
@@ -7580,6 +7596,7 @@ function registerIpc() {
     ensureQuotaHub().refresh({ force: true, groups: [group] }).catch(() => {});
   });
   ipcMain.on('quotas:open', openQuotaWindow);
+  ipcMain.on('browser:show', () => { const wv = require('./webview-node'); wv.ensure('main').then(() => wv.show('main')).catch((e) => console.warn('[capri] browser:', e.message)); });
   ipcMain.handle('quotas:snapshot', () => ensureQuotaHub().snapshot());
   ipcMain.handle('quotas:refresh', (_e, group) =>
     ensureQuotaHub().refresh({ force: true, groups: QUOTA_GROUPS.some(({ id }) => id === group) ? [group] : null }));
@@ -8561,6 +8578,7 @@ function main() {
     try { brainShadowHook?.close(); } catch {}
     try { routerJournalInstance?.close(); } catch {}
     capriBrowser.releaseAll(); // her control session in your browser ended, so the next Capri can attach
+    require('./webview-node').stopAll(); // her WebView helpers go with her
     agentSessions?.stopAll();
     workers.stopAgyWorkers?.();
     globalShortcut.unregisterAll();

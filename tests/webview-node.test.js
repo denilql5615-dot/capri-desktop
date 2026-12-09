@@ -29,3 +29,25 @@ test('the Tor node has its own port and goes through Tor', () => {
   assert.notEqual(W.NODES.tor.port, W.NODES.main.port);
   assert.match(W.NODES.tor.proxy, /^socks5:\/\/127\.0\.0\.1:9050$/);
 });
+
+test('a check she cannot pass: window shown, you are asked, she waits until it is gone, then hides', async () => {
+  const { humanPass } = require('../src/main/browser');
+  let n = 0; const shown = []; const asked = [];
+  const anchor = {
+    async goto() {}, async evaluate() { n++; return n < 3 ? { title: 'Just a moment...', text: 'Checking your browser' } : { title: 'Reddit', text: 'x'.repeat(500) }; },
+  };
+  const ok = await humanPass({ anchor, webview: 'main' }, 'https://www.reddit.com/r/x', async (r) => asked.push(r), 60000,
+    { pollMs: 5, show: (w) => shown.push(`show:${w}`), hide: (w) => shown.push(`hide:${w}`) });
+  assert.equal(ok, true);
+  assert.deepEqual(shown, ['show:main', 'hide:main']);
+  assert.equal(asked[0].open, true); assert.equal(asked[0].host, 'www.reddit.com');
+  assert.equal(asked.at(-1).open, false); assert.equal(asked.at(-1).passed, true);
+});
+
+test('a check nobody passed in time: false, window hidden, the request withdrawn', async () => {
+  const { humanPass } = require('../src/main/browser');
+  const asked = []; const shown = [];
+  const anchor = { async goto() {}, async evaluate() { return { title: 'Attention Required', text: 'captcha' }; } };
+  const ok = await humanPass({ anchor, webview: 'main' }, 'https://x.example', async (r) => asked.push(r), 30, { pollMs: 5, show: () => shown.push('s'), hide: () => shown.push('h') });
+  assert.equal(ok, false); assert.deepEqual(shown, ['s', 'h']); assert.equal(asked.at(-1).open, false);
+});
