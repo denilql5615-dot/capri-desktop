@@ -390,7 +390,56 @@ async function herWindow(opts, { visible = false } = {}) {
     if (kept.get(port) === k) kept.delete(port);
     await Promise.resolve().then(() => k.ctx.disconnect()).catch(() => {}); // ends the session; window and browser stay
   };
-  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, release };
+  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, release, alone: () => k.users <= 1 };
+}
+
+const withDeadline = (p, ms) => Promise.race([Promise.resolve().then(() => p), new Promise((r) => setTimeout(() => r('timeout'), ms).unref?.())]);
+
+/**
+ * Close one tab for real (2026-12-09): a YouTube page whose close failed in silence went on playing in a
+ * background tab, and Camoufox grew 1.7 -> 15.9 GB during the bench. So: media stopped, page emptied
+ * (about:blank), closed with a deadline; true only when the tab is gone.
+ */
+async function shutTab(page) {
+  if (!page) return true;
+  try { if (page.isClosed?.()) return true; } catch {}
+  await withDeadline(page.evaluate?.(() => {
+    for (const m of document.querySelectorAll('video, audio')) { try { m.pause(); m.removeAttribute('src'); m.load(); } catch {} }
+  }), 1500).catch(() => {});
+  await withDeadline(page.goto?.('about:blank', { waitUntil: 'commit', timeout: 2000 }), 2500).catch(() => {});
+  await withDeadline(page.close?.(), 3000).catch(() => {});
+  try { return page.isClosed ? page.isClosed() : true; } catch { return true; }
+}
+
+// Tabs a web action left open for a follow-up action: page -> time of the last action.
+const actTabs = new Map();
+const ACT_KEEP_MS = 10 * 60 * 1000;
+
+/** The http(s) tabs left in her window (not her mark, not your kept Claude/Gemini tabs), closed.
+ *  A tab of a recent web action (under ACT_KEEP_MS) stays for the next step, its media paused. */
+async function sweepHerWindow(w, keepPatterns = [/claude\.ai/i, /gemini\.google\.com/i], now = Date.now()) {
+  let closed = 0;
+  const hers = w.anchor?.mainFrame?.().browsingContext?.windowId;
+  const pages = await w.bc.pages().catch(() => []);
+  for (const p of pages) {
+    if (p === w.anchor) continue;
+    try {
+      const winId = p.mainFrame?.().browsingContext?.windowId;
+      if (!hers || !winId || winId !== hers) continue; // only her window: your own tabs stay yours
+      const rawUrl = String(p.url?.() || '');
+      if (!/^https?:\/\//i.test(rawUrl)) continue;
+      if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
+      if (keepPatterns.some((re) => re.test(rawUrl))) continue;
+      const acted = actTabs.get(p);
+      if (acted && now - acted < ACT_KEEP_MS) {
+        await withDeadline(p.evaluate(() => { for (const m of document.querySelectorAll('video, audio')) { try { m.pause(); } catch {} } }), 1500).catch(() => {});
+        continue;
+      }
+      if (await shutTab(p)) { closed += 1; actTabs.delete(p); }
+    } catch {}
+  }
+  for (const p of [...actTabs.keys()]) { try { if (p.isClosed?.()) actTabs.delete(p); } catch { actTabs.delete(p); } }
+  return closed;
 }
 
 function hasSession(port) {
@@ -472,7 +521,8 @@ async function openSession(opts = {}) {
     tabs.add(tab);
     return tab;
   };
-  const done = async (page) => { tabs.delete(page); await Promise.resolve().then(() => page.close()).catch(() => {}); };
+  const stuck = new Set(); // tabs whose close failed: tried again when the job ends
+  const done = async (page) => { tabs.delete(page); if (!(await shutTab(page))) stuck.add(page); else stuck.delete(page); };
   // a node that must be on Tor proves it first, from inside this very browser; else nothing is sent
   if (opts.verifyUrl) {
     const page = await pageFor();
@@ -783,10 +833,13 @@ async function openSession(opts = {}) {
       } catch { return false; }
     }) || null;
     if (!page) {
+      // the tab stays for the next action on the same page (one session per action), but only ACT_KEEP_MS
+      // after the last one: then the sweep closes it (it used to stay open for good)
       page = await (attached ? tabIn(w) : ctx.newPage());
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
       await pause(settleMs);
     }
+    if (attached) actTabs.set(page, Date.now());
     const res = await page.evaluate(({ idx, targetText, actKind, inputText, submit }) => {
       const challengeRe = /(?:captcha|turnstile|hcaptcha|recaptcha|altcha|verify you are human|are you a robot|не робот)/i;
       let el = null;
@@ -937,6 +990,9 @@ async function openSession(opts = {}) {
     } finally {
       if (typeof page.off === 'function') page.off('response', onResp);
       if (openedHere) await done(page);
+      else { // a tab that was already open stays, but not playing in the background
+        await withDeadline(page.evaluate(() => { for (const m of document.querySelectorAll('video, audio')) { try { m.pause(); } catch {} } }), 1500).catch(() => {});
+      }
     }
   };
   /** Fetch binary file bytes via an existing/open Camoufox context so session cookies & Referer apply cleanly. */
@@ -1046,6 +1102,10 @@ async function openSession(opts = {}) {
   };
   const close = async () => {
     for (const t of [...tabs]) await done(t); // left over by a job that broke off
+    for (const t of [...stuck]) if (await shutTab(t)) stuck.delete(t);
+    // the last job on her window: nothing of hers may stay open in it (a tab that refused to close, a page
+    // an action opened); Claude/Gemini tabs you keep there and your own windows are not touched
+    if (attached && w.alone()) await sweepHerWindow(w).catch(() => 0);
     // your profile: her window stays for the next job, the session ends; her own: the browser goes
     if (attached) await w.release();
     else await Promise.resolve().then(() => ctx.close()).catch(() => {});
@@ -1188,9 +1248,7 @@ async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemi
         if (!/^https?:\/\//i.test(rawUrl)) continue;
         if (decodeURIComponent(rawUrl).includes(WINDOW_MARK)) continue;
         if (keepPatterns.some((re) => re.test(rawUrl))) continue;
-        await p.goto('about:blank', { waitUntil: 'commit', timeout: 1500 }).catch(() => {});
-        await p.close().catch(() => {});
-        closed += 1;
+        if (await shutTab(p)) closed += 1;
       } catch {}
     }
   } catch {} finally {
@@ -1200,6 +1258,6 @@ async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemi
 }
 
 module.exports = {
-  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
+  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, shutTab, sweepHerWindow, actTabs, ACT_KEEP_MS, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
   engineOf, kindOf, classifyWebActionRisk, CHALLENGE, KNOWN, MODES,
 };
