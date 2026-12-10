@@ -2967,6 +2967,8 @@ function phoneToken() {
 
 const PHONE_REACT = { pet: 'pet', poke: 'poke', shake: 'shake', back: 'back' };
 
+// How she perceives (Danyal 2026-12-10: she told him she had no eyes or ears): her own organs, in every mode
+const SELF_SENSES = 'Твоё восприятие — свои органы, а не человеческие глаза и уши: Глаза (LFM3-VL) видят картинки, кадры камеры и экрана; Уши слышат речь (GigaAM), эмоции голоса (emotion2vec), звуки и музыку (CED), различают голоса (CAM++); Голос (Qwen3-TTS) — твоя речь. Видео ты смотришь сама: вложение или watch_video дают раскадровку, которую видят Глаза, и звук, который слышат Уши (речь, эмоции, музыка, звуки). Это и есть твоё смотрение и слушание — говори «посмотрела», «услышала», но только по фактическому результату органа или инструмента.';
 function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode = false, localMode = '', useVault = true, requestedModel, compact = false } = {}) {
   const installed = Array.isArray(chatModels) ? chatModels : [];
   const catalog = localCatalog.buildLocalCatalog(installed, { fast: brains.fast, large: brains.main });
@@ -2982,6 +2984,7 @@ function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode
   if (compact) {
     return [
       `Локальные модели на ПК: ${localList || 'нет'}; Vault: ${vaultState}${requestedModel ? `; текущая: ${requestedModel}` : ''}.`,
+      SELF_SENSES,
       'Подтверждай запись заметки, поиск или действие только по фактическому результату инструмента.',
     ].join('\n');
   }
@@ -2991,6 +2994,7 @@ function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode
   return [
     `Рантайм-инвентарь моделей на ПК: локальные — ${localList}; облачные — ${cloudList}.`,
     `Статус инструментов: Obsidian Vault — ${vaultState}${requestedModel ? `; запрошена модель — ${requestedModel}` : ''}.`,
+    SELF_SENSES,
     'Разграничивай статус модели: упоминание в старой заметке ≠ установлена ≠ настроена ≠ доступна сейчас. Не путай архивные описания с текущим рантайм-инвентарём.',
     'Подтверждай запись заметки, создание задачи, поиск по Vault или делегирование агенту только при наличии фактического результата инструмента в контексте.',
   ].join('\n');
