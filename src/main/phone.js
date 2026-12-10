@@ -383,7 +383,7 @@ const DEFAULT_SUGGESTIONS = {
   ],
 };
 
-const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean', chatModel: 'string', localThinkingEffort: 'object' };
+const CONTROL_KEYS = { voice: 'boolean', router: 'boolean', worker: 'string', showNsfw: 'boolean', chatModel: 'string', localThinkingEffort: 'object', thinkMode: 'string' };
 function controlPatch(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   for (const [k, v] of Object.entries(body)) {

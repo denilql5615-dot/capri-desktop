@@ -4342,6 +4342,10 @@ async function applyPhone() {
             if (typeof eff === 'string') applyLocalEffortSelection(mId, eff);
           }
         }
+        // the phone sends the state it wants ('flash' | 'brain' | ''), not a toggle
+        if (typeof patch.thinkMode === 'string' && patch.thinkMode.trim() !== brainsLib.thinkMode(config.load())) {
+          applyThinkMode(patch.thinkMode.trim());
+        }
         rebuildTray();
         chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload());
         return phoneControl();
