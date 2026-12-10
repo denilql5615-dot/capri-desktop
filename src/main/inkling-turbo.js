@@ -81,6 +81,15 @@ function isRunning() {
   return Boolean(child && child.exitCode === null);
 }
 
+/** Sampling for another model through this sidecar, JSON in CAPRI_INKLING_TURBO_SAMPLING (Nanbeige: its own
+ *  temperature, top-p, top-k and a presence penalty against thinking loops); it overrides Inkling's numbers. */
+function sidecarSampling() {
+  try {
+    const v = JSON.parse(process.env.CAPRI_INKLING_TURBO_SAMPLING || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+
 function baseUrl() {
   const port = Number(process.env.CAPRI_INKLING_TURBO_PORT) || DEFAULT_PORT;
   return `http://127.0.0.1:${port}`;
@@ -167,6 +176,9 @@ async function ensure({ profile: profileOverride, onBeforeStart } = {}) {
     // a dense model run through this sidecar (the bench: Nanbeige, MedGemma) has no experts to offload
     ...(process.env.CAPRI_INKLING_TURBO_OT === 'none' ? [] : ['-ot', prof.ot]),
     '-lm', 'none', // avoid keeping a duplicate ~5.4 GB memory-mapped copy of CUDA0 weights in CPU RAM
+    // extra flags for another model through this sidecar (the bench, 2026-12-10: Nanbeige's DFlash2 draft, its
+    // window and KV type, its sampling defaults); later flags win in llama-server, so these override the profile
+    ...String(process.env.CAPRI_INKLING_TURBO_ARGS || '').split(/\s+/).filter(Boolean),
   ];
 
   const t0 = Date.now();
@@ -278,6 +290,7 @@ async function chatTurn({
     reasoning_effort: effortKey,
     chat_template_kwargs: { reasoning_effort: effortKey },
     ...(Array.isArray(tools) && tools.length ? { tools } : {}),
+    ...sidecarSampling(),
   };
 
   const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
