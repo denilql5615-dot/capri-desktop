@@ -493,7 +493,21 @@ function cacheTrace(kind, msgs, raw, ms) {
   } catch {}
 }
 
+// Thinking caught in a loop (Danyal 2026-12-10, 18+: one line repeated until stopped by hand): the tail of the
+// reasoning is the same piece three times running. Checked every ~300 chars, so it costs nothing.
+function thinkingLoops(thinking) {
+  const tail = thinking.slice(-1800);
+  for (let p = 24; p <= 600; p++) {
+    if (tail.length < p * 3) break;
+    const a = tail.slice(-p);
+    if (tail.slice(-2 * p, -p) === a && tail.slice(-3 * p, -2 * p) === a && a.trim().length >= 12) return true;
+  }
+  const lines = thinking.slice(-3000).split('\n').map((l) => l.trim()).filter((l) => l.length >= 12);
+  return lines.length >= 4 && lines.slice(-4).every((l) => l === lines.at(-1));
+}
+
 async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredict = 2048, think = 'low', onUsage = null, onThinking = null, onBeforeStart = null }, onDelta = () => {}, signal) {
+  const turnArgs = arguments[0];
   if (spec === 'qwen') messages = qwenSafetyMessages(messages);
   const start = await ensure({ spec, model, onBeforeStart, messages });
   if (!start.ok) throw new Error(`${label(spec)} не запустилась: ${last.error || 'неизвестная причина'}`);
@@ -530,7 +544,9 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
   let raw = null;
   const calls = new Map();
   let lastTouch = Date.now();
-  for await (const chunk of res.body) {
+  let looped = false;
+  let checkedAt = 0;
+  read: for await (const chunk of res.body) {
     // a reply longer than IDLE_MS must not count as idle: the sleep timer would kill the engine mid-answer
     if (Date.now() - lastTouch > 10_000) { touchIdle(); lastTouch = Date.now(); }
     buffer += decoder.decode(chunk, { stream: true });
@@ -550,7 +566,14 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
       if (choice.finish_reason) finish = choice.finish_reason;
       const d = choice.delta || {};
       if (!tFirst && (d.reasoning_content || d.content || d.tool_calls)) tFirst = Date.now();
-      if (d.reasoning_content) { thinking += d.reasoning_content; try { onThinking?.(d.reasoning_content); } catch {} }
+      if (d.reasoning_content) {
+        thinking += d.reasoning_content;
+        try { onThinking?.(d.reasoning_content); } catch {}
+        if (!text && thinking.length - checkedAt >= 300) {
+          checkedAt = thinking.length;
+          if (thinkingLoops(thinking)) { looped = true; break read; }
+        }
+      }
       if (d.content) { text += d.content; onDelta(d.content); }
       for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
         const i = Number.isInteger(tc.index) ? tc.index : 0;
@@ -563,6 +586,13 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
     }
   }
   signal?.throwIfAborted();
+  if (looped) {
+    // stop that generation and answer again without thinking: a looped reasoning never reaches an answer
+    try { await res.body?.cancel?.(); } catch {}
+    console.warn(`[polystrata] ${spec}: thinking looped after ${thinking.length} chars, answering again without it`);
+    try { onThinking?.('\n\n[размышление зациклилось — отвечаю без него]\n'); } catch {}
+    return chatTurn({ ...turnArgs, think: 'off' }, onDelta, signal);
+  }
   touchIdle();
   const toolCalls = [...calls.entries()].sort((a, b) => a[0] - b[0])
     .map(([, tc]) => ({ id: tc.id || undefined, function: { name: tc.name.trim(), arguments: parseArgs(tc.arguments) } }))
