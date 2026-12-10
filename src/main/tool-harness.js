@@ -1287,7 +1287,8 @@ function buildToolRegistry(deps = {}, ctx = {}) {
           });
         }
         const text = Array.isArray(hits) && hits.length
-          ? hits.slice(0, 5).map((h) => `[${h.title || h.file || 'Заметка'}]\n${h.text || h.excerpt || ''}`).join('\n\n')
+          // the note's date beside its title: she must see a note is older than an event you mention (bench L01, 2026-12-10)
+          ? hits.slice(0, 5).map((h) => `[${h.title || h.file || 'Заметка'}${h.updated ? ` · обновлено ${h.updated}` : ''}]\n${h.text || h.excerpt || ''}`).join('\n\n')
           : 'В заметках Obsidian по этому запросу совпадений нет.';
         return { ok: true, activityLabel: `Obsidian · найдено заметок: ${Array.isArray(hits) ? hits.length : 0}`, output: text };
       },
