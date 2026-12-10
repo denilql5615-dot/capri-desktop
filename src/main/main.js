@@ -1387,8 +1387,16 @@ function vaultRootDir() {
 function modeRulesText(mode) {
   const dir = vaultRootDir();
   if (!modeRulesReady) { modeRulesReady = true; modeRules.ensureDefaults(dir); }
-  return [modeRules.rulesFor(dir, { mode, rp: config.load().rp === true }), CORE_RULES].filter(Boolean).join('\n\n');
+  return [modeRules.rulesFor(dir, { mode, rp: config.load().rp === true }), /^nsfw/.test(String(mode || '')) ? NSFW_RULES : '', CORE_RULES].filter(Boolean).join('\n\n');
 }
+// 18+ and the common memory (Danyal 2026-12-10): the common notes are background, the branch and the scene decide
+const NSFW_RULES = [
+  'Режим 18+ и память:',
+  '- Общие заметки Obsidian — фон: кто Данйал, его жизнь, вкусы, чем он живёт и кто рядом, включая агентов Claude, Codex, Antigravity и саму тебя. О них можно говорить, размышлять, шутить, ревновать, предлагать идеи, если это ложится в разговор.',
+  '- Решения, выводы и ход сцены строй на памяти ветки 18+ и на текущем разговоре, а не на рабочих заметках.',
+  '- Работу, бенчи, код и технику сама не поднимай, пока разговор к ним не идёт: не сбивай настрой.',
+  '- Из 18+ в общую память ничего не пишется: новое о вкусах сохраняй только в ветку 18+.',
+].join('\n');
 // Rules for every mode, kept in code rather than his editable notes (bench 2026-12-10: P04, R10, L01)
 const CORE_RULES = [
   'Всегда:',
@@ -1509,7 +1517,8 @@ function searchMemoryFor(q, scope, exactTitle) {
   try {
     own = notes.searchPrivateVault(privateDir, notesDir(), q, { key: privateVaultKey(privateDir), branch, recentIfEmpty: 5, exactTitle });
   } catch {}
-  return branch === 'private' ? [...own, ...notes.searchVault(notesDir(), q, 3, { exactTitle })] : own;
+  // 18+ reads the common notes as background too (Danyal 2026-12-10); nothing is written back from it
+  return [...own, ...notes.searchVault(notesDir(), q, 3, { exactTitle })];
 }
 
 // "запомни" from the tool loop: private / 18+ encrypted into the branch (a private fact is offered to the judge for the
@@ -2967,7 +2976,9 @@ function runtimeInventoryNote({ isolated = false, ephemeral = false, privateMode
     .join(', ');
   const vaultState = privateMode
     ? 'Приватный Vault (строго локально)'
-    : (ephemeral || localMode === 'nsfw' || useVault === false ? 'выключен для этого чата (Obsidian off)' : 'включён');
+    : ephemeral ? 'выключен для этого чата (Obsidian off)'
+      : /^nsfw/.test(String(localMode || '')) ? 'общие заметки — только чтение как фон; основная память — своя ветка 18+'
+        : (useVault === false ? 'выключен для этого чата (Obsidian off)' : 'включён');
   if (compact) {
     return [
       `Локальные модели на ПК: ${localList || 'нет'}; Vault: ${vaultState}${requestedModel ? `; текущая: ${requestedModel}` : ''}.`,
@@ -4002,7 +4013,7 @@ async function applyPhone() {
         // (Danyal 2026-12-10: "даже зашифрованную ветку не читает"). The branch memory comes in here, common stays out.
         if (!opts.skipPrep && !opts.ephemeral && !torSensitive && scopeBranch !== 'general') {
           const before = prepared.messages;
-          prepared.messages = withNotes(before, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity, commonNotes: false });
+          prepared.messages = withNotes(before, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity, commonNotes: true }); // 18+ reads the common notes as background (2026-12-10)
           prepared.memoryText = `${prepared.memoryText || ''}${lastUserSuffix(before, prepared.messages)}`;
         }
         if (phoneInfluence.hint && !isRp && !torSensitive) {
