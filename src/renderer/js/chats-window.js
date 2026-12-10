@@ -1648,6 +1648,29 @@ function renderLocalButton(cat) {
   }
 }
 
+// ⚡ «Флеш» in Inkling's box: Inkling answers alone (no Qwen, no cloud); 🧠 «Мозг» in Qwen's box: Qwen takes every
+// task but chat, with the T=3 loop. One at a time; lit yellow when on; the same button again turns it off.
+const THINK_MODE_BUTTONS = {
+  inkling: { mode: 'flash', glyph: '⚡', title: 'Флеш: отвечает только Inkling, без Qwen и облака — быстрее' },
+  qwen: { mode: 'brain', glyph: '🧠', title: 'Мозг: задачи идут к Qwen с петлёй T=3 — дольше, но качественнее' },
+};
+function thinkModeButton(modelItem) {
+  const spec = THINK_MODE_BUTTONS[modelItem?.family];
+  if (!spec || typeof host?.chatsSetThinkMode !== 'function') return null;
+  const on = localCatalog?.thinkMode === spec.mode;
+  const btn = el('button', `gem-think-mode${on ? ' is-on' : ''}`, spec.glyph);
+  btn.type = 'button';
+  btn.title = spec.title;
+  btn.setAttribute('aria-label', spec.title);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const next = await host.chatsSetThinkMode(spec.mode).catch(() => null);
+    if (next?.ok) applyLocalCatalog(next);
+  });
+  return btn;
+}
+
 function buildEffortBox(modelItem, currentEffort) {
   if (!modelItem || modelItem.thinkingMode === 'none' || !Array.isArray(modelItem.efforts) || !modelItem.efforts.length) return null;
   const box = el('div', 'gem-effort-box');
@@ -1655,6 +1678,8 @@ function buildEffortBox(modelItem, currentEffort) {
   const activeSpec = modelItem.efforts[curIdx] || modelItem.efforts[0];
   const head = el('div', 'gem-effort-box__head');
   head.append(el('span', '', 'Размышления'), el('span', 'gem-effort-box__sub', activeSpec.label));
+  const modeBtn = thinkModeButton(modelItem);
+  if (modeBtn) head.append(modeBtn);
   const track = el('div', 'gem-effort-track');
   modelItem.efforts.forEach((eff, idx) => {
     const dot = el('button', `gem-effort-dot${idx < curIdx ? ' is-filled' : ''}${idx === curIdx ? ' is-active' : ''}`);
@@ -1780,6 +1805,12 @@ function renderLocalPopover() {
     const curEffort = localCatalog.efforts?.[effortTarget.id] ?? effortTarget.defaultEffort;
     const effortBox = buildEffortBox(effortTarget, curEffort);
     if (effortBox) nodes.push(el('div', 'gem-popover__divider'), effortBox);
+  }
+  // in «Авто» the worker's box as well: its 🧠 button sits there
+  const workerModel = isAuto ? allSelectable.find((m) => m.family === 'qwen') : null;
+  if (workerModel && workerModel !== effortTarget) {
+    const workerBox = buildEffortBox(workerModel, localCatalog.efforts?.[workerModel.id] ?? workerModel.defaultEffort);
+    if (workerBox) nodes.push(el('div', 'gem-popover__divider'), workerBox);
   }
   localModelPop.replaceChildren(...nodes);
 }

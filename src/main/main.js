@@ -3014,8 +3014,29 @@ function localCatalogPayload(cfg = config.load()) {
     selectedId: currentLocalModelId(cfg),
     chatModel: cfg.chatModel || 'auto',
     efforts: { ...(cfg.localThinkingEffort || {}) },
+    thinkMode: brainsLib.thinkMode(cfg),
     ...localCatalog.buildLocalCatalog(chatModels || [], { fast: brains.fast, large: brains.main }),
   };
+}
+
+/** 🧠 «Мозг» runs Qwen with the T=3 loop: the engine reads this when it starts (polystrata.js). */
+function syncQwenLoop(cfg = config.load()) {
+  process.env.CAPRI_POLY_QWEN_LOOP = brainsLib.thinkMode(cfg) === 'brain' ? '3' : '';
+}
+
+/** ⚡ / 🧠 in the "Авто" picker: one at a time, the same button again turns it off. */
+function applyThinkMode(mode) {
+  const cur = brainsLib.thinkMode(config.load());
+  const next = brainsLib.THINK_MODES.includes(mode) && mode !== cur ? mode : '';
+  updateConfig({ thinkMode: next });
+  const cfg = config.load();
+  syncQwenLoop(cfg);
+  // a Qwen engine started without (or with) the loop is put to sleep; the next heavy task starts it the right way
+  if ((cur === 'brain') !== (next === 'brain')) {
+    try { require('./polystrata').sleepIdleQwen('think-mode').catch(() => {}); } catch {}
+  }
+  chatsWin?.webContents.send('chats:local-catalog', localCatalogPayload(cfg));
+  return { ok: true, ...localCatalogPayload(cfg) };
 }
 
 function resolveChatThink(cfg, modelName, { voice = false, explicitEffort } = {}) {
@@ -5452,7 +5473,15 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
   const auto = rolesReady && brains.isAuto(cfg.chatModel, chatModels);
   const torCtx = torState.isQuarantined() || messagesHaveTor(messages);
   const analysis = brainsLib.analysisMode(cfg, { rolesReady, auto, tor: torCtx, text: said });
-  if (auto && !explicitModel) {
+  syncQwenLoop(cfg);
+  const byMode = (auto && !explicitModel) ? brainsLib.modeBrain(brainsLib.thinkMode(cfg), {
+    said,
+    smallTalk: shortTalk,
+    explicitMain: brainsLib.wantsMain(said) || brainsLib.wantsLocal(said),
+    explicitFast: brainsLib.wantsFast(said),
+  }) : null;
+  if (byMode) await brains.use(byMode);
+  else if (auto && !explicitModel) {
     if (!main && !hasImages && brainsLib.wantsFast(said)) await brains.release();
     else if (main || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
     else await brains.use('fast');
@@ -6704,6 +6733,10 @@ function registerIpc() {
         routerVersion: ROUTER_VERSION,
       });
       abort.signal.throwIfAborted();
+      // ⚡ flash: the cloud workers only when you name them yourself; the router's own pick stays with Inkling
+      if (brainsLib.thinkMode(cfg) === 'flash' && ['claude', 'codex', 'gemini'].includes(route.worker) && route.route_path !== 'pre_named') {
+        route = { ...route, worker: null, fallback_reason: 'flash_mode' };
+      }
       const { worker } = route;
       const hands = await handsFor(worker, route.computer, abort.signal);
       abort.signal.throwIfAborted();
@@ -7408,6 +7441,8 @@ function registerIpc() {
   });
   ipcMain.handle('chats:set-local-model', (_e, modelId) => applyLocalModelSelection(String(modelId || 'auto')));
   ipcMain.handle('chats:set-local-effort', (_e, { modelId, effort } = {}) => applyLocalEffortSelection(String(modelId || ''), effort));
+  ipcMain.handle('chats:set-think-mode', (_e, { mode } = {}) => applyThinkMode(String(mode || '')));
+  syncQwenLoop();
   ipcMain.handle('chats:rename', (_e, { id, title } = {}) => {
     const store = chatLog.read(chatsFile());
     const chat = chatLog.rename(store, id, title);

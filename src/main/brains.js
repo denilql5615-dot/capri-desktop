@@ -269,4 +269,19 @@ class Brains {
   }
 }
 
-module.exports = { Brains, FAST, FAST_FALLBACK, MAIN, MAIN_FALLBACK, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, isEmbeddingModel, isNonBlockingOllamaModel, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp };
+// Danyal's two buttons in the "Авто" picker (2026-12-10), only one at a time:
+// ⚡ flash — Inkling answers alone: no Qwen and no cloud worker unless you name them yourself;
+// 🧠 brain — Qwen takes every task but chat and the lightest asks, and runs with the T=3 loop.
+const THINK_MODES = Object.freeze(['flash', 'brain']);
+const LIGHT_CHARS = 40;
+function thinkMode(cfg) {
+  return THINK_MODES.includes(cfg?.thinkMode) ? cfg.thinkMode : '';
+}
+/** Which brain the mode wants for this turn: 'main', 'fast' or null (no mode: the usual auto rules). */
+function modeBrain(mode, { said = '', smallTalk = false, explicitMain = false, explicitFast = false } = {}) {
+  if (mode === 'flash') return explicitMain ? 'main' : 'fast';
+  if (mode === 'brain') return (explicitFast || smallTalk || String(said || '').trim().length < LIGHT_CHARS) ? 'fast' : 'main';
+  return null;
+}
+
+module.exports = { Brains, FAST, FAST_FALLBACK, MAIN, MAIN_FALLBACK, VISION, VISION_BUSY, LEGACY, RP_PROMPT, ANALYSIS_PREDICT, ANALYSIS_CHARS, THINK_MODES, isEmbeddingModel, isNonBlockingOllamaModel, wantsMain, wantsLocal, wantsFast, wantsAnalysis, analysisMode, isEmergency, rpCommand, withRp, thinkMode, modeBrain };

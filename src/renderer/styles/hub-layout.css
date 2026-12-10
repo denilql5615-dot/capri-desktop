@@ -672,6 +672,37 @@ body:has(> .hud) {
   color: var(--hub-muted);
   font: 400 11.5px/1.2 var(--gem-font-sans);
 }
+.hud .gem-effort-box__sub { margin-left: auto; }
+/* ⚡ «Флеш» / 🧠 «Мозг»: grey until on, then lit yellow with a short glow */
+.hud .gem-think-mode {
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--hub-border, rgba(255, 255, 255, 0.12));
+  border-radius: 50%;
+  background: transparent;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  filter: grayscale(1) opacity(0.55);
+  transition: filter 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease, transform 0.15s ease;
+}
+.hud .gem-think-mode:hover { filter: grayscale(0.4) opacity(0.85); }
+.hud .gem-think-mode:active { transform: scale(0.9); }
+.hud .gem-think-mode.is-on {
+  filter: sepia(1) saturate(7) hue-rotate(5deg) brightness(1.15); /* both glyphs lit the same yellow */
+  border-color: #f5c518;
+  background: rgba(245, 197, 24, 0.14);
+  box-shadow: 0 0 0 0 rgba(245, 197, 24, 0.6);
+  animation: gem-think-mode-on 0.6s ease-out;
+}
+@keyframes gem-think-mode-on {
+  0% { transform: scale(0.8); box-shadow: 0 0 0 0 rgba(245, 197, 24, 0.7); }
+  60% { transform: scale(1.12); box-shadow: 0 0 0 8px rgba(245, 197, 24, 0); }
+  100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(245, 197, 24, 0); }
+}
+@media (prefers-reduced-motion: reduce) { .hud .gem-think-mode.is-on { animation: none; } }
 .hud .gem-effort-track {
   position: relative;
   height: 28px;

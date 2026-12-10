@@ -97,8 +97,14 @@ const SPECS = Object.freeze({
 // overrides the config's inklingEngine.
 const inklingProfile = () => SPECS.inkling.profiles[String(process.env.CAPRI_POLY_INKLING_PROFILE || '').toLowerCase()] || SPECS.inkling.profiles['256k']; // 256K by default (Danyal 2026-12-08): the same speed as 64K on short turns; 256K filled read in 11.6 min, no freezes
 // extra engine flags per model from the environment (the bench: Inkling variants, the Looped Qwen 4 adapter)
-const extraArgs = (spec) => String((spec === 'inkling' ? process.env.CAPRI_POLY_INKLING_ARGS : process.env.CAPRI_POLY_QWEN_ARGS) || '')
-  .split(/\s+/).filter(Boolean);
+// the 🧠 «Мозг» button (2026-12-10): Qwen 4 with the Looped-Qwen4 adapter, 3 passes over layers 12–27. T=3 won the
+// short and medium bench tasks (+30 points over 240) but is slower and loses on long documents: a mode, not a default
+const LOOP_ADAPTER = process.env.CAPRI_POLY_QWEN_LOOP_ADAPTER || 'D:/Capri/models/Looped-Qwen4/Qwen4-35B-A3B/mlx/default_t3';
+const qwenLoop = () => process.env.CAPRI_POLY_QWEN_LOOP === '3' && fs.existsSync(LOOP_ADAPTER);
+const extraArgs = (spec) => [
+  ...String((spec === 'inkling' ? process.env.CAPRI_POLY_INKLING_ARGS : process.env.CAPRI_POLY_QWEN_ARGS) || '').split(/\s+/).filter(Boolean),
+  ...(spec === 'qwen' && qwenLoop() ? ['--loop-adapter', LOOP_ADAPTER, '--loop-passes', '3'] : []),
+];
 const PROFILES = SPECS.qwen.profiles;
 
 // Keep the same model IDs when switching from IQ2 to Heretic.
@@ -354,7 +360,7 @@ function ensure(options) {
 
 async function ensureEngine({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
   const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model)) : inklingProfile();
-  const key = `${spec}:${prof.id}`;
+  const key = `${spec}:${prof.id}${spec === 'qwen' && qwenLoop() ? ':loop3' : ''}`;
   if (isRunning() && activeKey === key && await healthy()) {
     touchIdle();
     return { ok: true, profile: prof, loadMs: 0 };

@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld('host', {
   chatsLocalCatalog: () => ipcRenderer.invoke('chats:local-catalog'),
   chatsSetLocalModel: (modelId) => ipcRenderer.invoke('chats:set-local-model', modelId),
   chatsSetLocalEffort: (modelId, effort) => ipcRenderer.invoke('chats:set-local-effort', { modelId, effort }),
+  chatsSetThinkMode: (mode) => ipcRenderer.invoke('chats:set-think-mode', { mode }),
   chatsRename: (id, title) => ipcRenderer.invoke('chats:rename', { id, title }),
   chatsPin: (id, pinned) => ipcRenderer.invoke('chats:pin', { id, pinned }),
   chatsArchive: (id, archived) => ipcRenderer.invoke('chats:archive', { id, archived }),
