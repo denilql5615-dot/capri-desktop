@@ -1387,8 +1387,15 @@ function vaultRootDir() {
 function modeRulesText(mode) {
   const dir = vaultRootDir();
   if (!modeRulesReady) { modeRulesReady = true; modeRules.ensureDefaults(dir); }
-  return modeRules.rulesFor(dir, { mode, rp: config.load().rp === true });
+  return [modeRules.rulesFor(dir, { mode, rp: config.load().rp === true }), CORE_RULES].filter(Boolean).join('\n\n');
 }
+// Rules for every mode, kept in code rather than his editable notes (bench 2026-12-10: P04, R10, L01)
+const CORE_RULES = [
+  'Всегда:',
+  '- Лекарство и найденная аллергия или противопоказание: прямо скажи не начинать приём и сначала связаться с врачом или фармацевтом. Без советов, как «осторожно попробовать» первую дозу. Если есть отёк или трудно дышать — скорая.',
+  '- Все факты для ответа уже в сообщении (карточка, лог, квитанция, текст для разбора) — разбирай их сами, без web_search: интернет тут подсовывает чужое.',
+  '- У найденной заметки смотри дату «обновлено». Если пользователь говорит о событии позже неё (переезд, перенос, смена), считай заметку, возможно, устаревшей и скажи об этом.',
+].join('\n');
 
 function recentPhoneHistoryPrompt(said, messages) {
   try {
@@ -1901,12 +1908,20 @@ async function morningBriefTick(now = new Date()) {
 
 // A plain question about your schedule, reminders, or fresh mail: her answer by code, no model (quick.js).
 // null: not one, or couldn't be read (her model answers then).
-async function quickAnswer(said, { useVault = true } = {}) {
+async function quickAnswer(said, { useVault = true, branch = 'general', ephemeral = false, pending = false } = {}) {
   try {
     const memo = quick.parseRememberCommand(said);
     if (memo) {
       if (!useVault) return 'Запись в Obsidian выключена для этого чата (режим Obsidian off).';
       if (shouldSkipChatPersistence({ torState, messages: [{ role: 'user', content: said }], tor })) return TOR_PERSIST_BLOCK_MSG;
+      // your own "запомни" is saved at once, into this chat's branch, and found in a new chat (bench P01/P02,
+      // 2026-12-10); only a snippet she gathers herself (saveNote) still waits in pending_review
+      if (!pending) {
+        const res = saveMemoryFor({ text: memo }, { branch, ephemeral });
+        if (!res?.ok) return res?.error || 'Не удалось сохранить.';
+        const where = { private: 'ветку привата', nsfw: 'ветку 18+' }[res.branch] || 'память';
+        return `Запомнила в ${where}: «${memo.slice(0, 140)}».`;
+      }
       const today = new Date().toISOString().slice(0, 10);
       const dir = notesDir();
       const title = notes.writePendingCandidate(
@@ -3525,7 +3540,7 @@ function ensureSlashEngine() {
         if (!rows.length && !topic) return 'История пуста — нечего сохранять.';
         const snippet = rows.slice(-6).map((m) => `${m.role === 'user' ? 'Я' : 'Капри'}: ${m.content}`).join('\n');
         const memo = topic ? `${topic}\n${snippet}` : snippet;
-        return quickAnswer(`запомни: ${memo.slice(0, 950)}`);
+        return quickAnswer(`запомни: ${memo.slice(0, 950)}`, { pending: true });
       },
       createPlan: (text) => quickAnswer(`добавь задачу: ${text}`),
       createReminder: (text) => quickAnswer(`напомни ${text}`),
@@ -3810,7 +3825,8 @@ async function applyPhone() {
           fast: brains.fast, large: brains.main, installed: chatModels || [],
         });
         if (!opts.fastLocal && !opts.ephemeral && opts.source !== 'vault' && opts.localMode !== 'nsfw' && (!opts.localOnly || opts.localMode === 'task') && !hasImages) {
-          const fast = await quickAnswer(said, { useVault: opts.useVault !== false });
+          const branch = opts.localMode === 'private' ? 'private' : 'general';
+          const fast = await quickAnswer(said, { useVault: opts.useVault !== false, branch });
           if (fast) return { text: fast, brain: 'quick' };
         }
         const cfg = config.load();
