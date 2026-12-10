@@ -1,6 +1,7 @@
 'use strict';
 
-const USAGE_URL = 'https://gemini.google.com/usage';
+const AUTHUSER = String(process.env.CAPRI_GEMINI_AUTHUSER || '').trim(); // same account as gemini.js
+const USAGE_URL = /^[1-9]\d*$/.test(AUTHUSER) ? `https://gemini.google.com/u/${AUTHUSER}/usage` : 'https://gemini.google.com/usage';
 const MONTHS_RU = 'янв фев мар апр май июн июл авг сен окт ноя дек'.split(' ');
 const MONTHS_EN = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
 const PERIODS = /текущее использование|недельный лимит|current usage|weekly limit/i;

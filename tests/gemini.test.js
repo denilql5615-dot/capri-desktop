@@ -291,3 +291,12 @@ test('Task mode: when it is nowhere, the error says so and names the buttons on 
   page.evaluate = async (fn, arg) => (String(fn).includes('TOOLS') ? { on: false, labels: ['Новый чат', 'Deep Research'] } : ev(fn, arg));
   await assert.rejects(gemini.askIn(page, 'Привет', { task: true, pollMs: 1 }), /не нашлось режима «Задача».*на странице: Новый чат · Deep Research/);
 });
+
+test('CAPRI_GEMINI_AUTHUSER opens Gemini in that signed-in account', () => {
+  const { execFileSync } = require('node:child_process');
+  const out = execFileSync(process.execPath, ['-e', `
+    const g = require(${JSON.stringify(require.resolve('../src/main/gemini'))});
+    console.log(JSON.stringify({ url: g.GEMINI_URL, tab: g.GEMINI_TAB.test('https://gemini.google.com/u/1/notebook/0795e8d1-ee89-4cc7-9efa-eb972faf79bc') }));
+  `], { env: { ...process.env, CAPRI_GEMINI_AUTHUSER: '1' }, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out.trim().split('\n').pop()), { url: 'https://gemini.google.com/u/1/app', tab: true });
+});

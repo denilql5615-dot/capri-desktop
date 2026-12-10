@@ -17,8 +17,12 @@ const path = require('path');
 const { readUsageIn } = require('./gemini-usage');
 const { activityPhase } = require('./activity-phase');
 
-const GEMINI_URL = 'https://gemini.google.com/app';
-const GEMINI_TAB = /^https:\/\/gemini\.google\.com\/(?:app|notebook)(?:[/?#]|$)/i; // its chat or notebook, not hidden helper frames
+// Which signed-in Google account Gemini runs in: CAPRI_GEMINI_AUTHUSER=1 opens /u/1/ (the second account in her
+// browser), so the notebook account can differ from the first one (the claude.ai sign-in lives there).
+const AUTHUSER = String(process.env.CAPRI_GEMINI_AUTHUSER || '').trim();
+const GEMINI_BASE = /^[1-9]\d*$/.test(AUTHUSER) ? `https://gemini.google.com/u/${AUTHUSER}` : 'https://gemini.google.com';
+const GEMINI_URL = `${GEMINI_BASE}/app`;
+const GEMINI_TAB = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?(?:app|notebook)(?:[/?#]|$)/i; // its chat or notebook, not hidden helper frames
 const DEFAULT_NOTEBOOK = 'genesis hub';
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const notebookCache = new Map();
@@ -141,9 +145,9 @@ async function inlineFiles(files, { extract, read = (f) => fs.readFileSync(f, 'u
 function notebookUrlFor(target) {
   const raw = String(target || '').trim();
   if (!raw) return null;
-  if (/^https:\/\/gemini\.google\.com\/notebook\/[0-9a-f-]+/i.test(raw)) return raw;
+  if (/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?notebook\/[0-9a-f-]+/i.test(raw)) return raw;
   const m = raw.match(/(?:^|\/notebook\/)([0-9a-f]{8}-[0-9a-f-]{12,})$/i);
-  return m ? `https://gemini.google.com/notebook/${m[1]}` : null;
+  return m ? `${GEMINI_BASE}/notebook/${m[1]}` : null;
 }
 
 /**
@@ -205,7 +209,7 @@ async function openNotebook(page, target, { pollMs = 1000, cache = notebookCache
       return { waiting: true };
     }, key);
     if (r?.found) {
-      const full = r.found.startsWith('http') ? r.found : `https://gemini.google.com${r.found}`;
+      const full = r.found.startsWith('http') ? r.found : `${/^\/u\/\d+\//.test(r.found) ? 'https://gemini.google.com' : GEMINI_BASE}${r.found}`;
       cache.set(key, full);
       await page.goto(full, { waitUntil: 'domcontentloaded', timeout: 60000 });
       await page.waitForSelector('rich-textarea .ql-editor', { timeout: 30000 });
