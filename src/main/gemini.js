@@ -166,7 +166,7 @@ async function openNotebook(page, target, { pollMs = 1000, cache = notebookCache
       path: location.pathname,
       hasChip: Boolean(document.querySelector('gem-source-list-chip')),
     }));
-    if (/^\/notebook\//i.test(landed.path) || landed.hasChip) return cached;
+    if (/^\/(?:u\/\d+\/)?notebook\//i.test(landed.path) || landed.hasChip) return cached; // /u/N/: the ntrxlm42 account
     cache.delete(key);
   }
 
