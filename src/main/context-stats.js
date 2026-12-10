@@ -211,6 +211,18 @@ function getContextLimits({ ctxFor = ollama.ctxFor } = {}) {
       limits['capri-qwen38-heretic:latest'] = qwen38Live;
     }
   }
+  // PolyStrata's real windows (Danyal 2026-12-10: the phone still showed 64K / 16K from the Ollama days)
+  try {
+    const poly = require('./polystrata');
+    const ink = poly.inklingOnPoly?.('capri-inkling-gsq-uncensored:noproj') ? toPosInt(poly.inklingContext?.()) : 0;
+    const qwen = toPosInt(poly.profileFor?.('')?.ctx);
+    if (ink) {
+      for (const k of ['auto', 'inkling', FAST, 'capri-inkling-gsq-uncensored:noproj', 'capri-inkling-gsq-uncensored:turbo']) limits[k] = ink;
+    }
+    if (qwen && poly.available?.('qwen')) {
+      for (const k of ['qwen4', 'analyst', MAIN, 'capri-qwen4-35b-a3b:noproj', 'qwen4:35b-a3b', ...(poly.installedNames?.() || [])]) limits[k] = qwen;
+    }
+  } catch {}
   return limits;
 }
 

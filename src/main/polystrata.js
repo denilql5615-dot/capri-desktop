@@ -693,6 +693,7 @@ function status() {
 
 module.exports = {
   PROFILES,
+  inklingContext: () => inklingProfile().ctx,
   MODEL_NAMES,
   isTargetModel,
   profileFor,

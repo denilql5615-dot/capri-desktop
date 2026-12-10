@@ -5,7 +5,7 @@ const qwenPolyContext = profileFor().ctx;
 const qwenPolyHeretic = qwenPolyContext === 131072;
 
 const LOCAL_FAMILIES = Object.freeze([
-  { id: 'inkling', label: 'Inkling', subtitle: 'Thinking Machines · Основная база 64K Turbo', icon: 'inkling' },
+  { id: 'inkling', label: 'Inkling', subtitle: 'Thinking Machines · Основная база 256K PolyStrata', icon: 'inkling' },
   { id: 'qwen', label: 'Qwen', subtitle: 'Alibaba · Резервный воркер Qwen 4 и архив', icon: 'qwen' },
   { id: 'gemma', label: 'Gemma', subtitle: 'Google DeepMind · архив (отключены)', icon: 'gemma' },
 ]);
@@ -44,7 +44,7 @@ const LOCAL_MODEL_CATALOG = Object.freeze([
     familyLabel: 'Inkling',
     icon: 'inkling',
     title: 'Inkling 2 Mini GSQ-RCO',
-    subtitle: 'Основная база · 64K Turbo · шкала усилий',
+    subtitle: 'Основная база · 256K PolyStrata · шкала усилий',
     modelName: DEFAULT_INKLING,
     aliases: [
       DEFAULT_INKLING,
