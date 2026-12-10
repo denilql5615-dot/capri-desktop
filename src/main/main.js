@@ -3997,6 +3997,14 @@ async function applyPhone() {
               useVault: opts.useVault,
               onActivity: opts.onActivity,
             });
+        // 18+ / private outside Tor: the phone's useVault:false turned off the common notes AND, through prepLocal,
+        // the branch's own memory too — she knew nothing of the 18+ branch unless she searched it herself
+        // (Danyal 2026-12-10: "даже зашифрованную ветку не читает"). The branch memory comes in here, common stays out.
+        if (!opts.skipPrep && !opts.ephemeral && !torSensitive && scopeBranch !== 'general') {
+          const before = prepared.messages;
+          prepared.messages = withNotes(before, { vaultOnly: scopeBranch === 'private', branch, onActivity: opts.onActivity, commonNotes: false });
+          prepared.memoryText = `${prepared.memoryText || ''}${lastUserSuffix(before, prepared.messages)}`;
+        }
         if (phoneInfluence.hint && !isRp && !torSensitive) {
           prepared.messages = [...prepared.messages, { role: 'system', content: phoneInfluence.hint, brainHint: true }];
         }
@@ -8446,6 +8454,18 @@ async function debugHandler(route, body) {
     const said = String(body.text || '');
     const added = (await withPim([{ role: 'user', content: said }], said))[0].content.slice(said.length);
     return { ok: true, value: { chars: added.length, lines: added.split('\n').filter((l) => l.startsWith('- ')).length, empty: /Nothing is scheduled/.test(added) } };
+  }
+  if (route === 'memsearch') {
+    // a branch search as her tool runs it: how many hits and the error, never their text (2026-12-10)
+    const branch = body.branch === 'private' ? 'private' : 'nsfw';
+    const privateDir = config.load().privateVaultDir;
+    try {
+      const key = privateVaultKey(privateDir);
+      const hits = notes.searchPrivateVault(privateDir, notesDir(), String(body.q || ''), { key, branch, recentIfEmpty: 5 });
+      return { ok: true, value: { hits: hits.length, kinds: hits.map((h) => String(h.file || '').split(/[\\/]/).slice(-2, -1)[0] || '?') } };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err), stack: String(err?.stack || '').split('\n').slice(0, 4).join(' | ') };
+    }
   }
   if (route === 'eval') {
     // a look inside the overlay (app.js puts what's there on window.dev in --dev), or her hub ({ hub: true })
