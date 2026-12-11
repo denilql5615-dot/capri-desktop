@@ -3786,7 +3786,7 @@ async function applyPhone() {
     phoneBridge = new phone.PhoneBridge({
       token: phoneToken,
       browserHelp: () => browserHelpNow,
-      browserRemote: (what, body) => require('./webview-node').remote('main', what, body),
+      browserRemote: (what, body) => capriBrowser.remoteBrowser(interactiveBrowserOpts(), what, body),
       persona: phonePersona,
       modeRules: (mode) => modeRulesText(mode),
       comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
@@ -6272,15 +6272,19 @@ function councilMembers(cfg, only, { signal, notifyActivity, rector } = {}) {
 }
 
 // her browser settings for browser.js: which browser, and your profile with its control port when set
-// A check her browser can't pass: the badge on the hub's browser button, a note on the PC; done -> both go.
-let browserHelpNow = null; // the check she waits for you to pass: { open, host, url, since } (the phone polls it)
+// A check her browser can't pass: the badge and notification let the user open it on either device.
+let browserHelpNow = null;
+function interactiveBrowserOpts() {
+  const cfg = config.load();
+  return browserHelpNow?.node === 'tor' ? torOpts(cfg) : browserOpts(cfg);
+}
 function askBrowserHelp(req = {}) {
-  browserHelpNow = req.open ? { open: true, host: req.host || '', url: req.url || '', since: Date.now() } : null;
+  browserHelpNow = req.open ? { open: true, host: req.host || '', url: req.url || '', node: req.node, since: Date.now() } : null;
   chatsWin?.webContents.send('browser:help', req);
   if (!req.open) return;
   try {
-    const n = new (require('electron').Notification)({ title: 'Альтаир: нужна твоя помощь', body: `Проверка «не робот» на ${req.host || 'сайте'}. Пройди её в её браузере — окно уже открыто.`, silent: false });
-    n.on('click', () => require('./webview-node').show('main'));
+    const n = new (require('electron').Notification)({ title: 'Альтаир: нужна твоя помощь', body: `Проверка «не робот» на ${req.host || 'сайте'}. Открой браузер Альтаир, чтобы её пройти.`, silent: false });
+    n.on('click', () => capriBrowser.showBrowser(interactiveBrowserOpts()).catch((e) => console.warn('[capri] browser:', e.message)));
     n.show();
   } catch {}
 }
@@ -7694,7 +7698,7 @@ function registerIpc() {
     ensureQuotaHub().refresh({ force: true, groups: [group] }).catch(() => {});
   });
   ipcMain.on('quotas:open', openQuotaWindow);
-  ipcMain.on('browser:show', () => { const wv = require('./webview-node'); wv.ensure('main').then(() => wv.show('main')).catch((e) => console.warn('[capri] browser:', e.message)); });
+  ipcMain.on('browser:show', () => capriBrowser.showBrowser(interactiveBrowserOpts()).catch((e) => console.warn('[capri] browser:', e.message)));
   ipcMain.handle('quotas:snapshot', () => ensureQuotaHub().snapshot());
   ipcMain.handle('quotas:refresh', (_e, group) =>
     ensureQuotaHub().refresh({ force: true, groups: QUOTA_GROUPS.some(({ id }) => id === group) ? [group] : null }));

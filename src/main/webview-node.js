@@ -4,8 +4,7 @@
 // helper (native/altair-webview, built to D:\Capri\tools\altair-webview). It replaces Camoufox: one engine
 // on the PC (and the same WebView on the phone), started by her, ~0.14 GB at rest instead of 2-3 GB.
 // One helper per node: 'main' (the open web) and 'tor' (its own profile, everything through Tor's SOCKS).
-// The helper's window stays hidden; you see it from her hub's browser button, or when she asks you to pass a
-// check (a captcha) for her. After every job: tabs closed, memory pressure; past the limit, a restart
+// The helper's window stays hidden until you open it. After every job: tabs closed, memory pressure; past the limit, a restart
 // (~1-2 s, the profile and your sign-ins stay).
 
 const path = require('node:path');
@@ -60,7 +59,13 @@ function send(name, line) {
   const e = running.get(name);
   try { e?.proc?.stdin?.write(`${line}\n`); return Boolean(e); } catch { return false; }
 }
-const show = (name = 'main') => send(name, 'show');
+function show(name = 'main') {
+  const entry = running.get(name);
+  if (!send(name, 'show')) return false;
+  // Protect an explicitly opened window from idle recycling before the helper acknowledges it.
+  entry.visible = true;
+  return true;
+}
 const hide = (name = 'main') => send(name, 'hide');
 const isVisible = (name = 'main') => Boolean(running.get(name)?.visible);
 

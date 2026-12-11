@@ -364,8 +364,8 @@ async function herWindow(opts, { visible = false } = {}) {
     k = { users: 0, webview: wv };
     kept.set(port, k);
     k.ready = (async () => {
-      const { ctx, b } = wv ? await attachWebview(wv, opts) : await attach(opts, { visible });
-      Object.assign(k, { ctx, b, bc: ctx.defaultBrowserContext() });
+      const { ctx, b, doneWebview } = wv ? await attachWebview(wv, opts) : await attach(opts, { visible });
+      Object.assign(k, { ctx, b, doneWebview, bc: ctx.defaultBrowserContext() });
       if (ctx.once) ctx.once('disconnected', () => { if (kept.get(port) === k) kept.delete(port); }); // you closed the browser
     })().catch((e) => { if (kept.get(port) === k) kept.delete(port); throw e; });
   }
@@ -393,7 +393,7 @@ async function herWindow(opts, { visible = false } = {}) {
     if (kept.get(port) === k) kept.delete(port);
     await Promise.resolve().then(() => k.ctx.disconnect()).catch(() => {}); // ends the session; window and browser stay
     if (wv) { // her WebView after the job: memory pressure, and a fresh start if it stayed big
-      webviewNode.done(wv);
+      k.doneWebview();
       await webviewNode.guard(wv, opts.webview).catch(() => {});
     }
   };
@@ -401,39 +401,77 @@ async function herWindow(opts, { visible = false } = {}) {
 }
 
 const isWebview = (opts) => opts?.engine === 'webview';
+const browserChecks = new Map(); // node -> background check, with an optional desktop page chosen by the user
+
+async function showBrowser(opts = {}) {
+  const node = opts.node || 'main';
+  await webviewNode.ensure(node, opts.webview);
+  if (!webviewNode.show(node)) throw new Error('Окно браузера Альтаир недоступно.');
+  const check = browserChecks.get(node);
+  if (check?.anchor && !check.desktop) {
+    const desktop = { page: null };
+    check.desktop = desktop;
+    await check.anchor.goto(check.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    if (check.desktop === desktop) desktop.page = check.anchor;
+  }
+  return true;
+}
+
+async function remoteBrowser(opts, what, body) {
+  const node = opts.node || 'main';
+  if (what === 'frame') await webviewNode.ensure(node, opts.webview).catch(() => {});
+  return webviewNode.remote(node, what, body, { page: browserChecks.get(node)?.page });
+}
 
 /**
- * A check she can't pass: her window shows the page, you are told (badge on the browser button, her note),
- * she waits until the page is past the check or the time is out. true: passed.
+ * A check she can't pass: notify the user and leave the page in the background until they open it.
  */
-async function humanPass(w, url, askHuman, waitMs = 5 * 60 * 1000, { pollMs = 2000, show = webviewNode.show, hide = webviewNode.hide } = {}) {
+async function humanPass(w, page, url, askHuman, waitMs = 5 * 60 * 1000, { pollMs = 2000 } = {}) {
+  const node = w.webview;
+  if (!page || browserChecks.has(node)) return false;
+  const check = { page, anchor: w.anchor, url, desktop: null };
+  browserChecks.set(node, check);
   let host = '';
   try { host = new URL(url).hostname; } catch {}
-  const page = w.anchor;
-  if (!page) return false;
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-  show(w.webview);
-  try { await askHuman({ open: true, host, url }); } catch {}
+  try { await askHuman({ open: true, host, url, node }); } catch {}
   let passed = false;
   try {
     for (let t = 0; t < waitMs; t += pollMs) {
       await pause(pollMs);
-      const s = await page.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').slice(0, 3000) })).catch(() => null);
-      if (s && !CHALLENGE.test(s.title) && !(s.text.length < 400 && CHALLENGE.test(s.text)) && s.text.length > 200) { passed = true; break; }
+      const pages = [check.desktop?.page, page].filter(Boolean);
+      for (const candidate of pages) {
+        const s = await candidate.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').slice(0, 3000) })).catch(() => null);
+        if (s && !CHALLENGE.test(s.title) && !(s.text.length < 400 && CHALLENGE.test(s.text)) && s.text.length > 200) {
+          passed = true;
+          return true;
+        }
+      }
     }
   } finally {
-    try { await askHuman({ open: false, host, url, passed }); } catch {}
-    await page.goto('about:blank').catch(() => {});
-    hide(w.webview);
+    browserChecks.delete(node);
+    try { await askHuman({ open: false, host, url, node, passed }); } catch {}
   }
-  return passed;
+  return false;
 }
 
 /** Her WebView helper, started if needed and connected over CDP: { ctx, b }. */
 async function attachWebview(name, opts = {}) {
   const port = await webviewNode.ensure(name, opts.webview);
   webviewNode.use(name);
-  const ctx = await require('puppeteer-core').connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  let used = true;
+  const doneWebview = () => {
+    if (!used) return;
+    used = false;
+    webviewNode.done(name);
+  };
+  const connect = opts.connect || require('puppeteer-core').connect;
+  let ctx;
+  try {
+    ctx = await connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  } catch (error) {
+    doneWebview();
+    throw error;
+  }
   // her own engine passes checks by being what it is: no webdriver flag (the helper's launch flag), your
   // language. No user-agent or navigator overrides: a UA that drops "Edg" while the client hints still say
   // Edge, and patched navigator getters, are exactly what Cloudflare/Turnstile look for (a check that you
@@ -444,8 +482,8 @@ async function attachWebview(name, opts = {}) {
   };
   for (const p of await ctx.pages().catch(() => [])) await prime(p);
   ctx.on?.('targetcreated', async (t) => { try { if (t.type() === 'page') await prime(await t.page()); } catch {} });
-  if (ctx.once) ctx.once('disconnected', () => webviewNode.done(name));
-  return { ctx, b: { name: 'Браузер Альтаир (WebView)', engine: 'chrome', exe: 'altair-webview' } };
+  ctx.once?.('disconnected', doneWebview);
+  return { ctx, doneWebview, b: { name: 'Браузер Альтаир (WebView)', engine: 'chrome', exe: 'altair-webview' } };
 }
 
 /** A page in her own window (the WebView has one window: every page in it is hers). */
@@ -517,7 +555,7 @@ async function releaseAll() {
 
 /** A new tab in her window (next to it, in the background), for one page. */
 async function tabIn(w) {
-  if (w.webview) return w.bc.newPage(); // her WebView: a page of its own, closed after
+  if (w.webview) return w.bc.newPage({ background: true });
   const made = await w.bc.userContext.createBrowsingContext('tab', { referenceContext: w.anchor.mainFrame().browsingContext, background: true });
   const page = (await w.bc.pages()).find((p) => p.mainFrame().browsingContext === made);
   if (!page) throw new Error('вкладка в окне Капри не открылась');
@@ -576,7 +614,8 @@ async function openSession(opts = {}) {
   const { ctx, b } = w || await start(opts, true);
   const attached = Boolean(w);
   const tabs = new Set(); // this job's tabs in her window
-  const allPages = async () => ((w ? w.bc.pages() : ctx.pages()).catch(() => []));
+  const allPages = async () => (await (w ? w.bc.pages() : ctx.pages()).catch(() => []))
+    .filter((page) => !w?.webview || page !== w.anchor);
   const pageFor = async () => {
     if (!attached) return ctx.newPage();
     const tab = await tabIn(w);
@@ -696,7 +735,7 @@ async function openSession(opts = {}) {
       // still there, in her own WebView: she asks you to pass it in her window (Danyal 2026-12-09), then reads
       // again with the cookies the check left; she never clicks a check herself
       if (seen.check && w?.webview && typeof opts.askHuman === 'function') {
-        if (await humanPass(w, url, opts.askHuman, opts.humanWaitMs)) {
+        if (await humanPass(w, page, url, opts.askHuman, opts.humanWaitMs)) {
           await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
           await pause(settleMs);
           seen = await look();
@@ -1284,6 +1323,18 @@ async function readRenderedMany(urls, opts = {}) {
 /** Opens her browser in a visible window: to sign in, or (your profile) to start it with her control port. */
 async function openForSignIn(url, opts = {}) {
   const target = /^https?:\/\//i.test(String(url)) ? url : 'about:blank';
+  if (isWebview(opts)) {
+    const w = await herWindow(opts);
+    try {
+      const check = browserChecks.get(w.webview);
+      if (check) check.desktop = null;
+      if (!webviewNode.show(w.webview)) throw new Error('Окно браузера Альтаир недоступно.');
+      if (target !== 'about:blank') await w.anchor.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    } finally {
+      await w.release();
+    }
+    return true;
+  }
   if (opts.profile) {
     const w = await herWindow(opts, { visible: true }); // started with her port if it wasn't; her window kept
     try {
@@ -1326,6 +1377,6 @@ async function closeExtraHerTabs(opts = {}, keepPatterns = [/claude\.ai/i, /gemi
 }
 
 module.exports = {
-  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, shutTab, sweepHerWindow, actTabs, ACT_KEEP_MS, humanPass, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
+  readRendered, readRenderedMany, openSession, attach, herWindow, hasSession, releaseAll, closeExtraHerTabs, shutTab, sweepHerWindow, actTabs, ACT_KEEP_MS, humanPass, showBrowser, remoteBrowser, ahmiaResults, profilePids, barePids, noWindowsRestart, searchAt, forgetWindows: () => kept.clear(), WINDOW_MARK, profileBusy, duckResults, searxResults, DEFAULT_PORT, openForSignIn, profileDir, candidates, resolve, installed, registered, systemDefault,
   engineOf, kindOf, classifyWebActionRisk, CHALLENGE, KNOWN, MODES,
 };

@@ -30,26 +30,86 @@ test('the Tor node has its own port and goes through Tor', () => {
   assert.match(W.NODES.tor.proxy, /^socks5:\/\/127\.0\.0\.1:9050$/);
 });
 
-test('a check she cannot pass: window shown, you are asked, she waits until it is gone, then hides', async () => {
-  const { humanPass } = require('../src/main/browser');
-  let n = 0; const shown = []; const asked = [];
+test('a background check stays off the desktop until the user opens it', async (t) => {
+  const { humanPass, showBrowser, remoteBrowser } = require('../src/main/browser');
+  const shown = []; const asked = [];
+  const visited = [];
   const anchor = {
-    async goto() {}, async evaluate() { n++; return n < 3 ? { title: 'Just a moment...', text: 'Checking your browser' } : { title: 'Reddit', text: 'x'.repeat(500) }; },
+    async goto(url) { visited.push(url); },
+    async evaluate() { return { title: 'Reddit', text: 'x'.repeat(500) }; },
   };
-  const ok = await humanPass({ anchor, webview: 'main' }, 'https://www.reddit.com/r/x', async (r) => asked.push(r), 60000,
-    { pollMs: 5, show: (w) => shown.push(`show:${w}`), hide: (w) => shown.push(`hide:${w}`) });
+  const page = { async evaluate() { return { title: 'Just a moment...', text: 'Checking your browser' }; } };
+  t.mock.method(W, 'ensure', async () => 19440);
+  t.mock.method(W, 'show', (w) => { shown.push(w); return true; });
+  t.mock.method(W, 'hide', () => assert.fail('completion must not hide the desktop'));
+  t.mock.method(W, 'remote', async (_node, _what, _body, opts) => opts.page);
+  const url = 'https://www.reddit.com/r/x';
+  const ok = await humanPass({ anchor, webview: 'main' }, page, url, async (r) => {
+    asked.push(r);
+    if (!r.open) return;
+    assert.deepEqual(shown, []);
+    assert.equal(await remoteBrowser({}, 'frame', {}), page);
+    assert.deepEqual(visited, []);
+    assert.deepEqual(shown, []);
+    await showBrowser({});
+  }, 200, { pollMs: 5 });
   assert.equal(ok, true);
-  assert.deepEqual(shown, ['show:main', 'hide:main']);
+  assert.deepEqual(shown, ['main']);
+  assert.deepEqual(visited, [url]);
   assert.equal(asked[0].open, true); assert.equal(asked[0].host, 'www.reddit.com');
   assert.equal(asked.at(-1).open, false); assert.equal(asked.at(-1).passed, true);
 });
 
-test('a check nobody passed in time: false, window hidden, the request withdrawn', async () => {
+test('an unattended check expires without changing the open window', async (t) => {
   const { humanPass } = require('../src/main/browser');
-  const asked = []; const shown = [];
+  const asked = [];
+  t.mock.method(W, 'show', () => assert.fail('background check raised the window'));
+  t.mock.method(W, 'hide', () => assert.fail('background check hid the window'));
   const anchor = { async goto() {}, async evaluate() { return { title: 'Attention Required', text: 'captcha' }; } };
-  const ok = await humanPass({ anchor, webview: 'main' }, 'https://x.example', async (r) => asked.push(r), 30, { pollMs: 5, show: () => shown.push('s'), hide: () => shown.push('h') });
-  assert.equal(ok, false); assert.deepEqual(shown, ['s', 'h']); assert.equal(asked.at(-1).open, false);
+  const ok = await humanPass({ anchor, webview: 'main' }, anchor, 'https://x.example', async (r) => asked.push(r), 30, { pollMs: 5 });
+  assert.equal(ok, false); assert.equal(asked.at(-1).open, false);
+});
+
+test('WebView2 sign-in uses the visible anchor and work opens a background page', async (t) => {
+  const browser = require('../src/main/browser');
+  const seen = [];
+  const anchor = {
+    url: () => 'about:blank',
+    setExtraHTTPHeaders: async () => {},
+    goto: async (url) => { seen.push(['navigate-anchor', url]); },
+  };
+  const taskPage = {
+    goto: async () => {},
+    evaluate: async () => ({ kind: 'searx', rows: [] }),
+    close: async () => {},
+  };
+  const bc = {
+    pages: async () => [anchor],
+    newPage: async (opts) => { seen.push(['new-page', opts]); return taskPage; },
+  };
+  t.mock.method(W, 'ensure', async () => 19440);
+  t.mock.method(W, 'guard', async () => {});
+  t.mock.method(W, 'show', (node) => { seen.push(['show', node]); return true; });
+  const opts = {
+    engine: 'webview',
+    connect: async () => ({ pages: bc.pages, defaultBrowserContext: () => bc, disconnect() {} }),
+  };
+  const session = await browser.openSession(opts);
+  try { await session.search('example'); } finally { await session.close(); }
+  assert.deepEqual(seen, [['new-page', { background: true }]]);
+  assert.equal(await browser.openForSignIn('https://signin.example/', opts), true);
+  assert.deepEqual(seen.slice(1), [['show', 'main'], ['navigate-anchor', 'https://signin.example/']]);
+});
+
+test('show protects a manually opened window before its acknowledgement', async () => {
+  const writes = [];
+  W._running.set('main', fakeEntry({ proc: { stdin: { write: (line) => writes.push(line) } } }));
+  try {
+    assert.equal(W.show('main'), true);
+    assert.deepEqual(writes, ['show\n']);
+    assert.equal(W.isVisible('main'), true);
+    assert.equal((await W.guard('main', {}, { memoryMB: () => 5000 })).restarted, false);
+  } finally { W._running.clear(); }
 });
 
 test('remote control of her page from the phone: frame, tap at a fraction, text, only known keys', async () => {
