@@ -1511,7 +1511,7 @@ function proposeMemoryExport(args) {
 // find nothing, "что мне нравится?"); the private branch also sees the common notes, 18+ only its own
 function searchMemoryFor(q, scope, exactTitle) {
   const branch = scope?.branch;
-  if (branch !== 'private' && branch !== 'nsfw') return notes.searchVault(notesDir(), q, 4, { exactTitle });
+  if (branch !== 'private' && branch !== 'nsfw') return notes.searchVaultSemantic(notesDir(), q, 4, { exactTitle });
   const privateDir = config.load().privateVaultDir;
   let own = [];
   try {
@@ -1533,6 +1533,7 @@ function saveMemoryFor({ text = '', title = '' } = {}, scope) {
   const today = new Date().toISOString().slice(0, 10);
   if (branch === 'general') {
     const saved = notes.indexKnowledgeFacts({ dir: notesDir(), facts: [{ topic, text: clean }], source: 'chat_save', link: `capri://chat/${today}` });
+    if (saved.length) notes.indexVaultSemantic(notesDir(), saved);
     return { ok: saved.length > 0, branch, saved };
   }
   const privateDir = config.load().privateVaultDir;
@@ -7165,7 +7166,7 @@ function registerIpc() {
                 webDownload: (opts = {}) => harnessWebDownload(opts),
                 watchVideo: (opts = {}) => harnessWatchVideo(opts),
                 webResearch: (args, opts = {}) => harnessWebResearch(args, opts),
-                obsidianSearch: (q, { exactTitle } = {}) => notes.searchVault(notesDir(), q, 4, { exactTitle }),
+                obsidianSearch: (q, { exactTitle } = {}) => searchMemoryFor(q, null, exactTitle),
                 memorySave: (fact) => saveMemoryFor(fact, null),
                 generateImage: (prompt, { signal, progress } = {}) => photoTask(prompt, [], signal, progress),
                 comfyDraw: (args, opts) => harnessComfyDraw(args, opts),
@@ -8645,6 +8646,7 @@ function main() {
       for (const memo of memories) notes.write(notesDir(), { title: memo.split(/s+/).slice(0, 5).join(' '), type: 'о тебе', text: memo });
     }
     llm.restoreClaude(readMemory().claude);
+    setTimeout(() => notes.indexVaultSemantic(notesDir()), 1000).unref();
     refreshModels(); // for her menu's model list
     setTimeout(() => launch.launchables().catch(() => {}), 20000); // what she can open, before you ask
     // a screen plugged in, unplugged, or rearranged: her window fitted again, and she learns of it

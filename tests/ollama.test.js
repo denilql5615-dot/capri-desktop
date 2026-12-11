@@ -44,6 +44,19 @@ test('screenModel selects Gemma for vision', () => {
   assert.equal(screenModel(['qwen3:8b']), null);
 });
 
+test('GPU handoff preserves only the CPU-backed memory embedding model', async (t) => {
+  const { loadedModels } = require('../src/main/ollama');
+  const { MODEL } = require('../src/main/memory-embeddings');
+  let sizeVram = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    models: [{ name: MODEL, size_vram: sizeVram }, { name: 'qwen3:8b', size_vram: 100 }],
+  }));
+  assert.deepEqual(await loadedModels(undefined, { keepCpuMemoryIndex: true }), ['qwen3:8b']);
+  assert.deepEqual(await loadedModels(), [MODEL, 'qwen3:8b']);
+  sizeVram = 100;
+  assert.deepEqual(await loadedModels(undefined, { keepCpuMemoryIndex: true }), [MODEL, 'qwen3:8b']);
+});
+
 test('unload asks Ollama to release the model immediately', async (t) => {
   const before = global.fetch;
   let body;

@@ -1271,7 +1271,7 @@ function buildToolRegistry(deps = {}, ctx = {}) {
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Search topic or keywords.' },
+          query: { type: 'string', description: 'Use a short topic or descriptive keywords, without unrelated scheduling or question wording.' },
           exactTitle: { type: 'boolean', description: 'Return only hits whose full title equals the query.' },
         },
         required: ['query'],

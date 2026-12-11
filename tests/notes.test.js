@@ -9,6 +9,48 @@ const notes = require('../src/main/notes');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'capri-notes-'));
 
+test('semantic Obsidian search finds a saved Russian synonym and preserves memory bounds', async (t) => {
+  const vault = tmp();
+  t.after(() => fs.rmSync(vault, { recursive: true, force: true }));
+  const dir = path.join(vault, 'Capri');
+  const query = 'Мне нужно записаться к зубному. Когда и куда идти?';
+  const saved = notes.indexKnowledgeFacts({
+    dir, source: 'chat_save', facts: [{ topic: 'Врач', text: 'Мой стоматолог — доктор Шарипова, вторник после 15:00.' }],
+  });
+  fs.writeFileSync(path.join(vault, 'Tor.md'), '---\nsource: tor\n---\nЧужой стоматолог');
+  fs.writeFileSync(path.join(vault, 'Vault.md'), '---\nbranch: private\n---\nПриватный стоматолог');
+  fs.mkdirSync(path.join(dir, notes.RAW_DIR), { recursive: true });
+  fs.writeFileSync(path.join(dir, notes.RAW_DIR, 'Чат.md'), 'Черновой стоматолог');
+  const requests = [];
+  let online = true;
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    assert.match(url, /^http:\/\/127\.0\.0\.1:11434\/api\//);
+    if (url.endsWith('/ps')) return Response.json({ models: [] });
+    const { input, options } = JSON.parse(opts.body);
+    requests.push(...input);
+    assert.equal(options.num_gpu, 0);
+    if (!online) throw new Error('offline');
+    return Response.json({ embeddings: input.map((part) => /search_query|Шарипова/.test(part) ? [1, 0] : [0, 1]) });
+  });
+
+  assert.deepEqual(notes.searchVault(dir, query), []);
+  const pending = notes.indexVaultSemantic(dir, saved);
+  assert.ok(pending);
+  assert.deepEqual(await notes.searchVaultSemantic(dir, query), []);
+  assert.equal(requests.length, 0);
+  await pending;
+  const [hit] = await notes.searchVaultSemantic(dir, query);
+  assert.match(hit.text, /Шарипова/);
+  assert.equal(hit.factors.semantic, 1);
+  assert.ok(requests.every((input) => !/Чужой|Приватный|Черновой/.test(input)));
+  const sent = requests.length;
+  assert.deepEqual(await notes.searchVaultSemantic(dir, query, 3, { exactTitle: true }), []);
+  assert.equal(requests.length, sent);
+
+  online = false;
+  assert.equal((await notes.searchVaultSemantic(dir, 'Шарипова'))[0].title, 'Врач');
+});
+
 test('planner notes: their own branch next to Capri/, a number for a taken title, an index linking them', () => {
   const vault = tmp();
   const dir = path.join(vault, 'Capri');

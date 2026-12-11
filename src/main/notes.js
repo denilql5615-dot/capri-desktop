@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const memoryRag = require('./memory-rag');
+const memoryEmbeddings = require('./memory-embeddings');
 const privateVaultCrypto = require('./private-vault-crypto');
 
 const INDEX = '_Память.md';
@@ -234,12 +235,12 @@ function markdownCandidate(parsed, title, relative, { privateRoot = false, histo
   };
 }
 
-function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false, includeTor = false, branch = '', exactTitle = false } = {}) {
+function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = false, includeTor = false, branch = '', exactTitle = false, similarities } = {}) {
   if (exactTitle) {
     const title = String(said).trim().toLowerCase();
     candidates = candidates.filter((candidate) => candidate.title.trim().toLowerCase() === title);
   }
-  return memoryRag.rankCards(candidates, said, { limit, vaultOnly, includeTor, branch }).map((item) => ({
+  return memoryRag.rankCards(candidates, said, { limit, vaultOnly, includeTor, branch, similarities }).map((item) => ({
     title: item.title,
     text: item.text,
     score: item.score,
@@ -254,14 +255,14 @@ function rankAndFormat(candidates, said, { limit = VAULT_MATCHED, vaultOnly = fa
 
 // The rest of the Obsidian vault: only a few notes that match this message. Her own Capri/ notes are
 // still handled by list()/recall(), so their metadata and index keep their old meaning.
-function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journalDir = null, vaultOnly = false, includeTor = false, branch = '', exactTitle = false } = {}) {
-  const words = stems(said);
-  if (!words.size) return [];
+function vaultCandidates(dir, said, { history = false, journalDir = null, saved } = {}) {
   const root = path.basename(dir).toLowerCase() === 'capri' ? path.dirname(dir) : dir;
   if (journalDir) {
     require('./memory-promotion').reconcileVaultJournal(root, journalDir);
   }
-  const files = [];
+  const files = saved
+    ? saved.filter((name) => path.basename(name) === name).map((name) => path.join(root, '20_Крона', `${name}.md`))
+    : [];
   const walk = (folder) => {
     let entries = [];
     try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { return; }
@@ -277,15 +278,50 @@ function searchVault(dir, said, limit = VAULT_MATCHED, { history = false, journa
       else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) files.push(file);
     }
   };
-  walk(root);
-  const candidates = files.map((file) => {
+  if (!saved) walk(root);
+  return files.map((file) => {
     let parsed;
     try { parsed = parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
     const relative = path.relative(root, file);
     const title = path.basename(file, path.extname(file));
     return markdownCandidate(parsed, title, relative, { history, said });
   }).filter(Boolean);
-  return rankAndFormat(candidates, said, { limit, vaultOnly, includeTor, branch, exactTitle });
+}
+
+function searchVault(dir, said, limit = VAULT_MATCHED, opts = {}) {
+  if (!stems(said).size) return [];
+  return rankAndFormat(vaultCandidates(dir, said, opts), said, { ...opts, limit });
+}
+
+function semanticQueue(candidates) {
+  // Saved facts and personal notes come first when the cold embedding budget runs out.
+  const priority = (card) => Number(card.layer === '20_крона' || card.layer === 'capri');
+  const raw = RAW_DIR.toLowerCase();
+  return candidates.filter((card) => memoryRag.isSearchable(card) && !card.file.toLowerCase().split(path.sep).includes(raw))
+    .sort((a, b) => priority(b) - priority(a));
+}
+
+function indexVaultSemantic(dir, saved) {
+  return memoryEmbeddings.index(semanticQueue(vaultCandidates(dir, '', { saved })), { priority: Boolean(saved) });
+}
+
+async function searchVaultSemantic(dir, said, limit = VAULT_MATCHED, { exactTitle = false } = {}) {
+  if (exactTitle || !stems(said).size) return searchVault(dir, said, limit, { exactTitle });
+  const candidates = vaultCandidates(dir, said);
+  const queue = semanticQueue(candidates);
+  memoryEmbeddings.index(queue);
+  // For "записаться к … на неделе", search for the subject before the scheduling details.
+  const complement = /(?:^|\s)ко?\s+([^.!?,;:\n]+)/iu.exec(said)?.[1];
+  const topic = complement?.split(/\s+(?:на|по|в|во|с|со|за|до|после|перед|через|или|и)\s+/iu)[0].trim();
+  const query = topic && stems(topic).size ? topic : said;
+  const minimum = memoryRag.exactTokens(query).length <= 3 ? 0.28 : 0.38;
+  // The broader phrase also includes motorbikes and mopeds, so keep them as possible matches.
+  const expanded = query.replace(/двухкол[её]сн\p{L}*\s+транспорт\p{L}*/giu, 'велосипед, мотоцикл или мопед');
+  const similarities = await memoryEmbeddings.similarities(expanded, queue);
+  for (const [file, score] of similarities) {
+    if (score < minimum) similarities.delete(file);
+  }
+  return rankAndFormat(candidates, said, { limit, similarities });
 }
 
 function privateVaultRoot(dir, commonNotesDir) {
@@ -957,7 +993,7 @@ function indexKnowledgeFacts({
 }
 
 module.exports = {
-  INDEX, TYPES, EXTRACT_SCHEMA, PLAN_DIR, RAW_DIR, OUT_DIR, PENDING_REVIEW_DIR, dirOf, fileName, list, searchVault, searchPrivateVault, savePrivateChat, savePrivateNote, write, writePendingCandidate, indexKnowledgeFacts, writeIndex, writePlanNote,
+  INDEX, TYPES, EXTRACT_SCHEMA, PLAN_DIR, RAW_DIR, OUT_DIR, PENDING_REVIEW_DIR, dirOf, fileName, list, searchVault, searchVaultSemantic, indexVaultSemantic, searchPrivateVault, savePrivateChat, savePrivateNote, write, writePendingCandidate, indexKnowledgeFacts, writeIndex, writePlanNote,
   appendChat, appendSearch, writeOutput,
   recall, prompt, vaultPrompt, extractMessages, parseFacts,
   isSmallTalk, prepareCloudObsidianMessages, extractRelevantExcerpt,

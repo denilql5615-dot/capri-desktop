@@ -245,19 +245,14 @@ function computeLayerFactor(card, layer) {
   return 0.65;
 }
 
-function scoreCard(card, query, nowMs = Date.now(), rawQuery = '', opts = {}) {
-  const layer = normalizeLayer(card.layer);
-  const status = normalizeText(card.status).trim();
+function isSearchable(card, opts) {
+  const excluded = ['pending_review', 'conflicted', 'quarantined'];
+  return isCardAllowed(card, opts) && !excluded.includes(normalizeLayer(card.layer)) &&
+    !excluded.includes(normalizeText(card.status).trim());
+}
 
-  if (
-    !isCardAllowed(card, opts) ||
-    layer === 'pending_review' ||
-    layer === 'conflicted' ||
-    layer === 'quarantined' ||
-    status === 'pending_review' ||
-    status === 'conflicted' ||
-    status === 'quarantined'
-  ) {
+function scoreCard(card, query, nowMs = Date.now(), rawQuery = '', opts = {}) {
+  if (!isSearchable(card, opts)) {
     return {
       score: 0,
       factors: { lexical: 0, freshness: 0, provenance: 0, layer: 0, dedupPenalty: 0 },
@@ -267,19 +262,22 @@ function scoreCard(card, query, nowMs = Date.now(), rawQuery = '', opts = {}) {
   const queryWords = query instanceof Set ? query : stems(query);
   const effectiveRawQuery = rawQuery || (typeof query === 'string' ? query : '');
   const lexical = computeLexical(card, queryWords, effectiveRawQuery);
-  if (lexical === 0) {
+  const semantic = opts.similarities?.get(card.file) || 0;
+  const match = Math.max(lexical, semantic);
+  if (match === 0) {
     return {
       score: 0,
       factors: { lexical: 0, freshness: 0, provenance: 0, layer: 0, dedupPenalty: 0 },
     };
   }
 
+  const layer = normalizeLayer(card.layer);
   const freshness = computeFreshness(card, layer, nowMs);
   const provenance = computeProvenance(card);
   const layerFactor = computeLayerFactor(card, layer);
 
   const weightedSum =
-    WEIGHTS.lexical * lexical +
+    WEIGHTS.lexical * match +
     WEIGHTS.freshness * freshness +
     WEIGHTS.provenance * provenance +
     WEIGHTS.layer * layerFactor;
@@ -291,6 +289,7 @@ function scoreCard(card, query, nowMs = Date.now(), rawQuery = '', opts = {}) {
     score: baseScore,
     factors: {
       lexical,
+      ...(semantic > 0 && { semantic }),
       freshness,
       provenance,
       layer: layerFactor,
@@ -313,7 +312,7 @@ function getCardStemSignature(card) {
   return stems(`${card.title || ''} ${card.topic || ''} ${card.body || ''} ${card.text || ''}`);
 }
 
-function rankCards(cards, query, { limit = 3, nowMs = Date.now(), minScore = 0.12, vaultOnly = false, includeTor = false, branch = '' } = {}) {
+function rankCards(cards, query, { limit = 3, nowMs = Date.now(), minScore = 0.12, vaultOnly = false, includeTor = false, branch = '', similarities } = {}) {
   if (!Array.isArray(cards) || !cards.length) return [];
   const queryWords = query instanceof Set ? query : stems(query);
   if (!queryWords.size) return [];
@@ -322,7 +321,7 @@ function rankCards(cards, query, { limit = 3, nowMs = Date.now(), minScore = 0.1
   const candidates = [];
   for (const card of cards) {
     if (!card || typeof card !== 'object') continue;
-    const { score, factors } = scoreCard(card, queryWords, nowMs, rawQuery, { vaultOnly, includeTor, branch });
+    const { score, factors } = scoreCard(card, queryWords, nowMs, rawQuery, { vaultOnly, includeTor, branch, similarities });
     if (score > 0 && score >= minScore) {
       candidates.push({
         card,
@@ -396,4 +395,5 @@ module.exports = {
   rankCards,
   classifyShelf,
   isCardAllowed,
+  isSearchable,
 };

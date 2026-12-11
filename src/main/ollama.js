@@ -3,15 +3,16 @@
 const { execFile } = require('node:child_process');
 const { isAuxiliaryModel } = require('./phone-model');
 const { findEntryByModelName, resolveThinkValue } = require('./local-catalog');
+const { MODEL: MEMORY_EMBEDDING_MODEL } = require('./memory-embeddings');
 const inklingTurbo = require('./inkling-turbo');
 const polystrata = require('./polystrata');
 
 // The RTX holds one heavy engine at a time. Before PolyStrata (fast Qwen 4) starts: Inkling Turbo and every
-// Ollama model go to sleep. Before anything else runs on the GPU: PolyStrata goes to sleep (and its process is
-// waited out, so the next model meets a free card).
+// GPU-backed Ollama model goes to sleep. A CPU-only memory index doesn't compete for the card.
+// Before anything else runs on the GPU, PolyStrata goes to sleep and its process is waited out.
 async function freeGpuForPolystrata() {
   await inklingTurbo.sleep('polystrata').catch(() => {});
-  const names = (await loadedModels()) || [];
+  const names = (await loadedModels(undefined, { keepCpuMemoryIndex: true })) || [];
   await Promise.all(names.map(unload));
 }
 async function sleepPolystrata(reason) {
@@ -276,12 +277,14 @@ async function unload(model) {
   return Boolean(res?.ok);
 }
 
-// Non-cloud models currently loaded in Ollama's VRAM (/api/ps), or null if Ollama didn't answer.
-async function loadedModels(signal) {
+// Non-cloud models currently loaded in Ollama (/api/ps), or null if Ollama didn't answer.
+async function loadedModels(signal, { keepCpuMemoryIndex = false } = {}) {
   const res = await fetch(`${base()}/api/ps`, signal ? { signal } : undefined).catch(() => null);
   if (!res?.ok) return null;
   const { models = [] } = await res.json().catch(() => ({}));
-  return models.map((m) => m.name || m.model).filter((name) => name && !isCloud(name));
+  return models.filter((m) => !keepCpuMemoryIndex || m.size_vram !== 0 ||
+    (m.name || m.model) !== MEMORY_EMBEDDING_MODEL).map((m) => m.name || m.model)
+    .filter((name) => name && !isCloud(name));
 }
 
 // Every model Ollama has in memory out of it (her chat model, a roleplay one, a vision one): the GPU free
