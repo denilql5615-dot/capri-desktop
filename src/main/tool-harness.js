@@ -1942,6 +1942,24 @@ function firstStringArg(args) {
 
 const CASUAL_SAFE_TOOLS = new Set(['web_search', 'obsidian_search', 'memory_save']);
 const CORE_ALWAYS_TOOLS = new Set(['obsidian_search', 'memory_save', 'web_search', 'web_read']);
+const WEB_SEARCH_TOOLS = new Set(['web_search', 'web_research']);
+
+const PROVIDED_DATA_LINE_RE = /^\s*(?:данные(?:\s+[\p{L}-]+){0,4}|факты|метки(?: источников)?|чек-лист|квитанция|журнал|лог|карточка)\s*:[^\n]*/gimu;
+const ALL_FACTS_HERE_RE = /все\s+(?:исходные\s+)?(?:данные|факты|сведения)\s+(?:уже\s+)?(?:даны\s+)?в\s+(?:(?:этом|текущем)\s+)?сообщении/iu;
+const REVIEW_SUPPLIED_RE = /проверь|сверь|разбери|проанализируй|укажи|разведи|сопоставь|объясни|поясни|скажи|определи|составь|суммируй|посчитай|откуда\s+(?:ты|это|взял)|что\s+(?:подтверждено|известно|решили)/iu;
+const PROVIDED_REFERENCE_RE = /(?:по|из|на основе)\s+(?:(?:эт[а-яё]+|данн[а-яё]+|привед[а-яё]+|прилож[а-яё]+|предостав[а-яё]+|следующ[а-яё]+|текущ[а-яё]+)\s+)?(?:карточк|чек-лист|квитанци|журнал|лог[ауеи]?(?!\p{L})|сообщени|данн[а-яё]+\s+(?:ниже|выше)|текст[ауе]?\s+(?:ниже|выше))/iu;
+const EXPLICIT_WEB_LOOKUP_RE = /(?:погугли|загугли|(?:найди|поищи|посмотри|проверь|сверь|прочеши|погляди|поищите|найдите|уточни|подбери)[^.!?\n]{0,100}(?:в интернете|в сети|онлайн|в вебе|через тор|в торе|на сайте|внешн[а-яё]+\s+источник|независим[а-яё]+\s+источник|свеж[а-яё]+\s+источник)|(?:поищи|найди|посмотри)[^.!?\n]{0,60}(?:последн[а-яё]+|актуальн[а-яё]+|свеж[а-яё]+)\s+(?:новост|статистик|данн|цен))/iu;
+const NO_WEB_LOOKUP_RE = /(?:без\s+(?:веб[- ]поиска|интернета|поиска\s+в\s+сети|внешн[а-яё]+\s+источник)|не\s+(?:искать|ищи)\s+(?:в интернете|в сети|онлайн)|(?:используй|опирайся)\s+только\s+(?:на\s+)?(?:данные|текст|то,? что)\s+(?:в\s+этом|из\s+этого))/iu;
+
+function usesSuppliedData(text) {
+  const request = text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/^\s*>[^\n]*/gm, '')
+    .replace(PROVIDED_DATA_LINE_RE, '').trim();
+  if (NO_WEB_LOOKUP_RE.test(request)) return true;
+  if (EXPLICIT_WEB_LOOKUP_RE.test(request)) return false;
+  // Asking for the source of a provided fact is an attribution task, not a request to search the web.
+  return ALL_FACTS_HERE_RE.test(request) || PROVIDED_REFERENCE_RE.test(request) ||
+    (request !== text.trim() && REVIEW_SUPPLIED_RE.test(request));
+}
 
 const TOOL_GROUP_RULES = [
   {
@@ -2047,6 +2065,9 @@ class ToolHarness {
     const mediaRefs = ctx.mediaRefs instanceof Map ? ctx.mediaRefs : new Map();
     const turnCtx = { ...ctx, mediaRefs };
     let registry = this.getTools(turnCtx);
+    const userText = String(fallbackQuery || ctx.userText || [...(messages || [])].reverse().find((m) => m?.role === 'user')?.content || '');
+    const suppliedDataOnly = usesSuppliedData(userText);
+    if (suppliedDataOnly) registry = registry.filter((tool) => !WEB_SEARCH_TOOLS.has(tool.name));
     const benchPolicy = ctx.benchPolicy && typeof ctx.benchPolicy === 'object' ? ctx.benchPolicy : null;
     if (benchPolicy) {
       if (benchPolicy.noExternalActions) {
@@ -2257,6 +2278,12 @@ class ToolHarness {
               ok: false,
               output: 'Этот же вызов с теми же аргументами повторился 3 раза подряд. Остановись и ответь пользователю по имеющимся данным.',
               error: 'Doom loop detected',
+            };
+          } else if (suppliedDataOnly && WEB_SEARCH_TOOLS.has(fnName)) {
+            execRes = {
+              ok: false,
+              output: 'Ответь по материалам пользователя. Если сведений не хватает, укажи каких.',
+              error: 'Search blocked for supplied data',
             };
           } else if (!toolDef) {
             execRes = {
@@ -2482,9 +2509,11 @@ class ToolHarness {
           { role: 'assistant', content: text },
           {
             role: 'user',
-            content: schemas.length === 0
-              ? '[Система] В этом шаге инструменты отключены — не обещай «проверю», ответь сразу и по сути по тексту сообщения.'
-              : '[Система] Ты пообещала действие, но не вызвала инструмент. Не обещай и не жди: вызови нужный инструмент прямо сейчас '
+            content: suppliedDataOnly
+              ? '[Система] Не обещай «проверю», ответь сразу по материалам пользователя. Если сведений не хватает, укажи каких.'
+              : schemas.length === 0
+                ? '[Система] В этом шаге инструменты отключены — не обещай «проверю», ответь сразу и по сути по тексту сообщения.'
+                : '[Система] Ты пообещала действие, но не вызвала инструмент. Не обещай и не жди: вызови нужный инструмент прямо сейчас '
                 + '(например web_search, obsidian_search или terminal_run), затем дай полный ответ.',
           },
         ];

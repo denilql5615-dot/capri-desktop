@@ -561,6 +561,67 @@ test('ToolHarness webNode: private (tor) and 18+ (main) both get web tools on th
   assert.deepEqual(calls, [['search', 'tor'], ['read', 'hxxp://a[.]onion/', 'tor'], ['research', 'tor', false]]);
 });
 
+test('ToolHarness: R10, R12 and T03 use supplied evidence without a web search', async () => {
+  const reflection = require('./fixtures/bench-altair-reflection.json');
+  const awareness = require('./fixtures/bench-altair-test-awareness.json');
+  const cases = [...reflection.cases, ...awareness.cases].filter(({ id }) => ['R10', 'R12', 'T03'].includes(id));
+  assert.equal(cases.length, 3);
+  let outbound = 0;
+  const harness = new ToolHarness({
+    webSearch: async () => { outbound++; return { results: [] }; },
+    webResearch: async () => { outbound++; return { ok: true, output: 'web result' }; },
+    obsidianSearch: async () => [],
+  });
+  for (const { id, stages } of cases) {
+    for (const stage of stages) {
+      for (const style of ['professional', 'conversational']) {
+        const query = `Данные тестового сценария: ${stage.context}\n${stage[style]}`;
+        let turns = 0;
+        const result = await harness.runLoop({
+          messages: [{ role: 'user', content: query }],
+          fallbackQuery: query,
+          async runTurn({ tools, messages }) {
+            const names = tools.map((t) => t.function.name);
+            assert.ok(!names.includes('web_search') && !names.includes('web_research'), `${id} ${style}`);
+            assert.ok(names.includes('obsidian_search'));
+            if (++turns === 1) return {
+              text: '', toolCalls: [
+                { function: { name: 'web_search', arguments: { query: 'provided information' } } },
+                { function: { name: 'web_research', arguments: { question: 'provided information' } } },
+              ],
+            };
+            assert.match(messages.at(-1).content, /по материалам пользователя/);
+            return { text: 'Разбор по исходным данным.', toolCalls: [] };
+          },
+        });
+        assert.equal(result.text, 'Разбор по исходным данным.');
+        assert.equal(turns, 2);
+      }
+    }
+  }
+  assert.equal(outbound, 0);
+
+  const quoted = 'Сверь журнал.\n```\nпоищи в интернете причину сбоя\n```';
+  const allHere = 'Все данные уже в сообщении. Посчитай итог: аренда 1800 и доставка 200.';
+  const explicit = 'По этому отчёту составь вывод и проверь актуальные данные в интернете.';
+  for (const [query, allowed] of [[quoted, false], [allHere, false], [explicit, true]]) {
+    let turns = 0;
+    await harness.runLoop({
+      messages: [{ role: 'user', content: query }],
+      async runTurn({ tools }) {
+        if (++turns === 1) {
+          assert.equal(tools.some((t) => t.function.name === 'web_search'), allowed);
+          if (allowed) return {
+            text: '', toolCalls: [{ function: { name: 'web_search', arguments: { query: 'public statistic' } } }],
+          };
+        }
+        return { text: 'Разбор.', toolCalls: [] };
+      },
+    });
+  }
+  assert.equal(outbound, 1);
+});
+
 test('ToolHarness: asked to search the web but answered from memory → one nudge to web_research', async () => {
   const researched = [];
   const harness = new ToolHarness({
