@@ -879,8 +879,19 @@ mark {
 }
 #browser-panel::backdrop { background: #000a; }
 #browser-panel header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-#browser-panel button { font: inherit; }
+#browser-panel button,
+#browser-panel-address input {
+  font: inherit;
+  color: inherit;
+  background: #232529;
+  border: 1px solid #494b50;
+  border-radius: 6px;
+  padding: 5px 10px;
+}
+#browser-panel-tabs { display: flex; gap: 6px; margin-top: 8px; }
+#browser-panel-tabs button[aria-pressed="true"] { background: #3a404b; }
 #browser-panel-address { display: flex; gap: 8px; margin: 8px 0; }
+#browser-panel-tabs[hidden], #browser-panel-address[hidden] { display: none; }
 #browser-panel-address input { flex: 1; min-width: 0; font: inherit; }
 #browser-panel-frame { display: block; width: auto; height: auto; max-width: 100%; max-height: 72vh; margin: 8px auto 0; }
 #browser-panel-frame[hidden] { display: none; }

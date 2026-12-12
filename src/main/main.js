@@ -3814,7 +3814,10 @@ async function applyPhone() {
       claudeAuthStatus: () => getClaudeAuthStatus(),
       claudeSetAuth: (payload) => setClaudeAuth(payload),
       claudeLaunchAuth: (mode) => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), mode === 'login' ? 'login' : 'setup-token'),
-      claudeWebSignIn: () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(config.load())),
+      claudeWebSignIn: () => {
+        const opts = browserOpts(config.load());
+        return opts.engine === 'webview' ? withBrowserService(opts, 'claude', () => true) : capriBrowser.openForSignIn(claudeWeb.CLAUDE_URL, opts);
+      },
       runMobileCouncil: async (query, { signal, notifyActivity, rector }) => {
         const result = await council.runCouncil(query, {
           ...councilMembers(config.load(), null, { signal, notifyActivity, rector }),
@@ -6288,6 +6291,19 @@ function interactiveBrowserOpts() {
 function logBrowserError(error) {
   console.warn('[capri] browser:', error.message);
 }
+const browserServices = {
+  gemini: { match: gemini.GEMINI_TAB, url: gemini.GEMINI_URL },
+  claude: { match: claudeWeb.CLAUDE_TAB, url: claudeWeb.CLAUDE_URL },
+};
+async function withBrowserService(opts, service, visit) {
+  const session = await capriBrowser.openSession(opts);
+  try {
+    const { match, url } = browserServices[service];
+    return await session.withKept(match, url, visit);
+  } finally {
+    await session.close({ sweep: false });
+  }
+}
 function closeBrowserPanel() {
   if (browserPanel) webviewNode.hide(browserPanel.node);
   browserPanel = null;
@@ -6299,15 +6315,20 @@ async function openBrowserPanel(opts, url) {
   openChats();
   closeBrowserPanel();
   const contents = chatsWin.webContents;
-  const panel = browserPanel = { node, contents, opts };
+  const claude = /^https:\/\/claude\.ai(?:\/|$)/i.test(url || '');
+  const service = node !== 'main' || (url && url !== 'about:blank' && !claude) || browserHelpNow?.node === node
+    ? 'web'
+    : claude ? 'claude' : 'gemini';
+  const panel = browserPanel = { node, contents, opts, service };
   const show = () => {
-    if (browserPanel === panel && !contents.isDestroyed()) contents.send('browser:panel-open', node);
+    if (browserPanel === panel && !contents.isDestroyed()) contents.send('browser:panel-open', node, service);
   };
   if (contents.isLoadingMainFrame()) contents.once('did-finish-load', show);
   else show();
   await webviewNode.ensure(node, opts.webview);
   if (browserPanel !== panel) return false;
   webviewNode.show(node);
+  if (service !== 'web') return withBrowserService(opts, service, () => true);
   return url ? capriBrowser.openForSignIn(url, opts) : capriBrowser.showBrowser(opts);
 }
 function askBrowserHelp(req = {}) {
@@ -6325,7 +6346,7 @@ function browserOpts(cfg) {
   return {
     app, browser: cfg.capriBrowser,
     // her own browser (Danyal 2026-12-09): the WebView helper unless the config names the old engine
-    ...(cfg.capriBrowserEngine !== 'camoufox' ? { engine: 'webview', node: 'main', askHuman: askBrowserHelp } : {}),
+    ...(cfg.capriBrowserEngine !== 'camoufox' ? { engine: 'webview', node: 'main', keepServiceTabs: true, askHuman: askBrowserHelp } : {}),
     probeDownloads: true,
     // the search page in her browser: our SearXNG on the home server, no safe search (Danyal 2026-11-27:
     // DuckDuckGo cut too much; it stays only for Tor, through its onion)
@@ -7734,7 +7755,7 @@ function registerIpc() {
   ipcMain.on('browser:panel-close', (e) => {
     if (browserPanel?.contents === e.sender) closeBrowserPanel();
   });
-  ipcMain.handle('browser:panel-input', async (e, what, body) => {
+  ipcMain.handle('browser:panel-input', async (e, what, body, service) => {
     const panel = browserPanel;
     if (!panel || panel.contents !== e.sender) return null;
     if (what === 'navigate') {
@@ -7742,7 +7763,10 @@ function registerIpc() {
       return { ok: await capriBrowser.openForSignIn(body.url, panel.opts).catch(() => false) };
     }
     if (!['frame', 'tap', 'type', 'key', 'scroll'].includes(what)) return null;
-    const result = await webviewNode.remote(panel.node, what, body || {});
+    const run = (page) => webviewNode.remote(panel.node, what, body || {}, { page });
+    const result = panel.node === 'main' && (service === 'gemini' || service === 'claude')
+      ? await withBrowserService(panel.opts, service, run).catch(() => null)
+      : await run();
     if (browserPanel !== panel) return null;
     if (result?.jpeg) result.jpeg = result.jpeg.toString('base64');
     return result;
@@ -8654,6 +8678,11 @@ function main() {
       createOverlay();
       createTray();
       openChats();
+      const opts = browserOpts(config.load());
+      if (opts.engine === 'webview') {
+        Promise.allSettled(Object.keys(browserServices).map((service) => withBrowserService(opts, service, () => {})))
+          .then((results) => results.forEach((result) => { if (result.status === 'rejected') logBrowserError(result.reason); }));
+      }
       windowWatch = startWindowWatch({
         overlay,
         onUpdate: (data) => {

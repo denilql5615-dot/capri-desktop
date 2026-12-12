@@ -115,6 +115,31 @@ test('opening the Hub panel keeps the browser alive without sending a native sho
   } finally { W._running.clear(); }
 });
 
+test('a provider tab is shared across concurrent sessions and kept through a sign-in redirect', async (t) => {
+  const browser = require('../src/main/browser');
+  const anchor = { url: () => 'about:blank', setExtraHTTPHeaders: async () => {} };
+  const tab = { url: () => 'https://accounts.example/sign-in', goto: async () => {} };
+  let created = 0;
+  t.mock.method(W, 'ensure', async () => 19440);
+  t.mock.method(W, 'newTab', async () => { created++; return tab; });
+  const bc = { pages: async () => [anchor, ...(created ? [tab] : [])] };
+  const opts = {
+    engine: 'webview', keepServiceTabs: true,
+    connect: async () => ({ pages: bc.pages, defaultBrowserContext: () => bc, disconnect() {} }),
+  };
+  const [a, b] = await Promise.all([browser.openSession(opts), browser.openSession(opts)]);
+  const page = (session) => session.withKept(/^https:\/\/provider\.example\//, 'https://provider.example/', (p) => p);
+  try {
+    assert.deepEqual(await Promise.all([page(a), page(b)]), [tab, tab]);
+    await a.close();
+    await b.close();
+    const later = await browser.openSession(opts);
+    assert.equal(await page(later), tab);
+    await later.close();
+    assert.equal(created, 1);
+  } finally { await browser.releaseAll(); }
+});
+
 test('remote control of her page from the phone: frame, tap at a fraction, text, only known keys', async () => {
   const calls = [];
   const page = {

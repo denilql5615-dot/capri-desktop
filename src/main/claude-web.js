@@ -214,6 +214,7 @@ function ask(prompt, { open, chat, minGapMs = 4000, ...rest } = {}) {
 
 module.exports = {
   CLAUDE_URL,
+  CLAUDE_TAB,
   CLAUDE_USAGE_URL,
   chatId,
   parseClaudeWebUsageText,

@@ -361,7 +361,7 @@ async function herWindow(opts, { visible = false } = {}) {
   const port = wv ? `webview:${wv}` : (Number(opts.port) || DEFAULT_PORT);
   let k = kept.get(port);
   if (!k || k.ctx?.connected === false) {
-    k = { users: 0, webview: wv };
+    k = { users: 0, webview: wv, serviceTabs: new Map() };
     kept.set(port, k);
     k.ready = (async () => {
       const { ctx, b, doneWebview } = wv ? await attachWebview(wv, opts) : await attach(opts, { visible });
@@ -391,6 +391,8 @@ async function herWindow(opts, { visible = false } = {}) {
     if (released) return;
     released = true;
     if (--k.users > 0) return; // another job still on it
+    // Keep the CDP connection and its service pages alive for the lifetime of the MAIN host.
+    if (wv && opts.keepServiceTabs) return;
     if (kept.get(port) === k) kept.delete(port);
     await Promise.resolve().then(() => k.ctx.disconnect()).catch(() => {}); // ends the session; window and browser stay
     if (wv) { // her WebView after the job: memory pressure, and a fresh start if it stayed big
@@ -398,7 +400,7 @@ async function herWindow(opts, { visible = false } = {}) {
       await webviewNode.guard(wv, opts.webview).catch(() => {});
     }
   };
-  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, release, alone: () => k.users <= 1, webview: wv };
+  return { ctx: k.ctx, b: k.b, bc: k.bc, anchor: k.anchor, serviceTabs: k.serviceTabs, release, alone: () => k.users <= 1, webview: wv };
 }
 
 const isWebview = (opts) => opts?.engine === 'webview';
@@ -526,8 +528,9 @@ const ACT_KEEP_MS = 10 * 60 * 1000;
 async function sweepHerWindow(w, keepPatterns = [/claude\.ai/i, /gemini\.google\.com/i], now = Date.now()) {
   let closed = 0;
   const pages = await w.bc.pages().catch(() => []);
+  const protectedTabs = new Set(Array.from(w.serviceTabs?.values() || [], (tab) => tab.page));
   for (const p of pages) {
-    if (p === w.anchor) continue;
+    if (p === w.anchor || protectedTabs.has(p)) continue;
     try {
       if (!inHerWindow(w, p)) continue; // only her window: your own tabs stay yours
       const rawUrl = String(p.url?.() || '');
@@ -1215,12 +1218,12 @@ async function openSession(opts = {}) {
       await done(page);
     }
   };
-  const close = async () => {
+  const close = async ({ sweep = true } = {}) => {
     for (const t of [...tabs]) await done(t); // left over by a job that broke off
     for (const t of [...stuck]) if (await shutTab(t)) stuck.delete(t);
     // the last job on her window: nothing of hers may stay open in it (a tab that refused to close, a page
     // an action opened); Claude/Gemini tabs you keep there and your own windows are not touched
-    if (attached && w.alone()) await sweepHerWindow(w).catch(() => 0);
+    if (sweep && attached && w.alone()) await sweepHerWindow(w).catch(() => 0);
     // your profile: her window stays for the next job, the session ends; her own: the browser goes
     if (attached) await w.release();
     else await Promise.resolve().then(() => ctx.close()).catch(() => {});
@@ -1235,8 +1238,7 @@ async function openSession(opts = {}) {
    * survives restarts), else a new one in her window opened at `url`. Not closed after. Her own
    * profile has no lasting window: a passing tab instead.
    */
-  const withKept = async (match, url, fn) => {
-    if (!attached) return withTab(fn);
+  const findKept = async (match, url) => {
     // only in HER window: a tab of the same site in your own windows stays yours
     const pages = await w.bc.pages().catch(() => []);
     let page = pages.find((p) => {
@@ -1245,6 +1247,22 @@ async function openSession(opts = {}) {
     if (!page) {
       page = await tabIn(w);
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.max(timeoutMs, 60000) }).catch(() => {});
+    }
+    return page;
+  };
+  const withKept = async (match, url, fn) => {
+    if (!attached) return withTab(fn);
+    if (!w.webview || !opts.keepServiceTabs) return fn(await findKept(match, url));
+    let tab = w.serviceTabs.get(url);
+    if (!tab || tab.page?.isClosed?.()) {
+      tab = {};
+      tab.ready = findKept(match, url).then((page) => (tab.page = page));
+      w.serviceTabs.set(url, tab);
+    }
+    let page;
+    try { page = await tab.ready; } catch (error) {
+      if (w.serviceTabs.get(url) === tab) w.serviceTabs.delete(url);
+      throw error;
     }
     return fn(page);
   };

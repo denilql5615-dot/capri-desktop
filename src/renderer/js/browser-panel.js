@@ -3,20 +3,21 @@ const frame = document.getElementById('browser-panel-frame');
 const title = document.getElementById('browser-panel-title');
 const status = document.getElementById('browser-panel-status');
 const address = document.getElementById('browser-panel-address');
+const tabs = document.getElementById('browser-panel-tabs');
 let session;
 let input = Promise.resolve();
 
 function send(what, body) {
   const opened = session;
   input = input.then(() => {
-    if (opened && session === opened) return window.host.browserPanelInput(what, body);
+    if (opened && session === opened) return window.host.browserPanelInput(what, body, opened.service);
   }).catch(() => {});
 }
 
 async function refresh(opened) {
   if (session !== opened) return;
   if (!document.hidden) {
-    const result = await window.host.browserPanelInput('frame').catch(() => null);
+    const result = await window.host.browserPanelInput('frame', null, opened.service).catch(() => null);
     if (session !== opened) return;
     if (result?.ok) {
       status.textContent = '';
@@ -32,15 +33,26 @@ async function refresh(opened) {
   setTimeout(() => refresh(opened), 180);
 }
 
-window.host.onBrowserPanel((node) => {
-  title.textContent = node === 'tor' ? 'Браузер Альтаир · Tor' : 'Браузер Альтаир';
+function selectService(service) {
+  for (const button of tabs.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.service === service));
+  }
+  address.hidden = service !== 'web';
   frame.hidden = true;
   frame.removeAttribute('src');
-  address.reset();
   status.textContent = 'Ожидание страницы браузера…';
-  if (!panel.open) panel.showModal();
-  session = {};
+  session = { service };
   refresh(session);
+}
+window.host.onBrowserPanel((node, service) => {
+  title.textContent = node === 'tor' ? 'Браузер Альтаир · Tor' : 'Браузер Альтаир';
+  tabs.hidden = node === 'tor';
+  address.reset();
+  if (!panel.open) panel.showModal();
+  selectService(service);
+});
+tabs.addEventListener('click', (event) => {
+  if (event.target.dataset.service) selectService(event.target.dataset.service);
 });
 address.addEventListener('submit', (event) => {
   event.preventDefault();
