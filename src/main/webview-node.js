@@ -1,4 +1,5 @@
 'use strict';
+const { randomUUID } = require('node:crypto');
 
 // Her own browser (2026-12-09, Danyal): the system WebView (WebView2 = Chromium on Windows) in a small Rust
 // helper (native/altair-webview, built to D:\Capri\tools\altair-webview). It replaces Camoufox: one engine
@@ -22,6 +23,7 @@ const NODES = {
 };
 
 const running = new Map(); // name -> { proc, port, ready, users }
+const tabHosts = new WeakMap(); // page -> native host and its tab ID
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const cfgOf = (name, opts = {}) => ({ ...DEFAULTS, ...NODES[name], ...opts });
@@ -41,8 +43,7 @@ function ensure(name = 'main', opts = {}, { spawnImpl = spawn, fetchImpl = fetch
   const proc = spawnImpl(c.exe, [String(c.port), profile, c.proxy || '-', c.title], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   const entry = { proc, port: c.port, users: 0, visible: false };
   running.set(name, entry);
-  proc.stdout?.setEncoding?.('utf8');
-  proc.stdout?.on?.('data', (d) => { if (/shown/.test(d)) entry.visible = true; if (/hidden/.test(d)) entry.visible = false; });
+  proc.stdout?.resume?.();
   proc.on?.('exit', () => { if (running.get(name) === entry) running.delete(name); });
   entry.ready = (async () => {
     for (let i = 0; i < 60; i++) {
@@ -55,25 +56,48 @@ function ensure(name = 'main', opts = {}, { spawnImpl = spawn, fetchImpl = fetch
   return entry.ready;
 }
 
-function send(name, line) {
-  const e = running.get(name);
-  try { e?.proc?.stdin?.write(`${line}\n`); return Boolean(e); } catch { return false; }
-}
 function show(name = 'main') {
   const entry = running.get(name);
-  if (!send(name, 'show')) return false;
-  // Protect an explicitly opened window from idle recycling before the helper acknowledges it.
+  if (!entry) return false;
+  // The Hub is using this profile. Keep the hidden host alive while the panel is open.
   entry.visible = true;
   return true;
 }
-const hide = (name = 'main') => send(name, 'hide');
+function hide(name = 'main') {
+  const entry = running.get(name);
+  if (entry) entry.visible = false;
+}
 const isVisible = (name = 'main') => Boolean(running.get(name)?.visible);
+
+async function newTab(name, browser) {
+  const entry = running.get(name);
+  if (!entry?.proc.stdin?.writable) throw new Error('браузер Альтаир недоступен');
+  const id = randomUUID();
+  const url = `about:blank#altair-tab-${id}`;
+  const targetReady = browser.waitForTarget((target) => target.url() === url, { timeout: 10000 });
+  try {
+    entry.proc.stdin.write(`tab ${id}\n`);
+    const page = await (await targetReady).page();
+    if (!page) throw new Error('фоновая вкладка Альтаир не открылась');
+    tabHosts.set(page, { entry, id });
+    return page;
+  } catch (error) {
+    targetReady.catch(() => {});
+    if (entry.proc.stdin.writable) entry.proc.stdin.write(`close ${id}\n`);
+    throw error;
+  }
+}
+function closeTab(page) {
+  const tab = tabHosts.get(page);
+  if (!tab) return false;
+  if (tab.entry.proc.stdin.writable) tab.entry.proc.stdin.write(`close ${tab.id}\n`);
+  return true;
+}
 
 function stop(name = 'main') {
   const e = running.get(name);
   running.delete(name);
   if (!e) return;
-  send(name, 'quit');
   try { e.proc.stdin?.end?.(); } catch {}
   setTimeout(() => { try { if (e.proc.exitCode == null) execFileSync('taskkill', ['/PID', String(e.proc.pid), '/T', '/F'], { stdio: 'ignore' }); } catch {} }, 3000).unref?.();
 }
@@ -129,7 +153,7 @@ async function remote(name, what, body = {}, { page: given } = {}) {
     if (what === 'tap') { await page.mouse.click(clamp(body.x) * size.w, clamp(body.y) * size.h); return { ok: true }; }
     if (what === 'type') { await page.keyboard.type(String(body.text || '').slice(0, 500), { delay: 30 }); return { ok: true }; }
     if (what === 'key') {
-      const key = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Space'].includes(body.key) ? body.key : null;
+      const key = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Delete', 'Home', 'End', 'Space'].includes(body.key) ? body.key : null;
       if (!key) return { ok: false, error: 'неизвестная клавиша' };
       await page.keyboard.press(key === 'Space' ? ' ' : key); return { ok: true };
     }
@@ -141,4 +165,4 @@ async function remote(name, what, body = {}, { page: given } = {}) {
 const use = (name) => { const e = running.get(name); if (e) e.users++; };
 const done = (name) => { const e = running.get(name); if (e) e.users = Math.max(0, e.users - 1); };
 
-module.exports = { ensure, show, hide, isVisible, stop, stopAll, memoryMB, guard, use, done, remote, NODES, DEFAULTS, _running: running };
+module.exports = { ensure, show, hide, isVisible, newTab, closeTab, stop, stopAll, memoryMB, guard, use, done, remote, NODES, DEFAULTS, _running: running };

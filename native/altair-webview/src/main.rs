@@ -1,17 +1,32 @@
 ﻿// Her own browser (2026-12-09): the system WebView (WebView2 on Windows, Chromium) embedded through wry.
-// One window, hidden until shown; her own profile folder; CDP on 127.0.0.1:<port> so her harness drives it.
-// Commands on stdin, one per line: show | hide | quit. Lines on stdout: "ready port=<port>", "shown", "hidden".
+// Keep the host hidden. The app displays and controls the page through loopback CDP.
+// Send "tab <id>", "close <id>", or "quit" on stdin.
 // Usage: altair-webview.exe <port> <profile dir> [proxy, e.g. socks5://127.0.0.1:9050] [title]
-use std::io::BufRead;
+use std::{collections::HashMap, io::BufRead};
 use tao::{
-    event::{Event, WindowEvent},
+    dpi::{LogicalPosition, LogicalSize},
+    event::Event,
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
-use wry::{WebContext, WebViewBuilder};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+#[cfg(windows)]
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 #[derive(Debug)]
-enum Cmd { Show, Hide, Quit }
+enum Cmd { OpenTab(String), CloseTab(String), Quit }
+
+fn tab_command(line: &str) -> Option<Cmd> {
+    let (action, id) = line.split_once(' ')?;
+    if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+        return None;
+    }
+    match action {
+        "tab" => Some(Cmd::OpenTab(id.into())),
+        "close" => Some(Cmd::CloseTab(id.into())),
+        _ => None,
+    }
+}
 
 fn main() -> wry::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -34,10 +49,11 @@ fn main() -> wry::Result<()> {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let cmd = match line.map(|l| l.trim().to_lowercase()) {
-                Ok(l) if l == "show" => Cmd::Show,
-                Ok(l) if l == "hide" => Cmd::Hide,
                 Ok(l) if l == "quit" => Cmd::Quit,
-                Ok(_) => continue,
+                Ok(l) => match tab_command(&l) {
+                    Some(cmd) => cmd,
+                    None => continue,
+                },
                 Err(_) => Cmd::Quit,
             };
             if proxy_loop.send_event(cmd).is_err() { break; }
@@ -47,23 +63,39 @@ fn main() -> wry::Result<()> {
 
     let window = WindowBuilder::new()
         .with_title(title)
-        .with_inner_size(tao::dpi::LogicalSize::new(1180.0, 820.0))
+        .with_inner_size(LogicalSize::new(1180.0, 820.0))
         .with_visible(false)
         .build(&event_loop)
         .expect("window");
     let mut ctx = WebContext::new(Some(profile.into()));
-    let _webview = WebViewBuilder::new_with_web_context(&mut ctx)
+    let anchor = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url("about:blank")
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build(&window)?;
     println!("ready port={port}");
+    let mut tabs = HashMap::new();
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
+        let _keep_alive = &anchor;
         match event {
-            // closing the window only hides it: her browser stays for her work
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => { window.set_visible(false); println!("hidden"); }
-            Event::UserEvent(Cmd::Show) => { window.set_visible(true); window.set_focus(); println!("shown"); }
-            Event::UserEvent(Cmd::Hide) => { window.set_visible(false); println!("hidden"); }
+            Event::UserEvent(Cmd::OpenTab(id)) => {
+                let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+                    .with_url(format!("about:blank#altair-tab-{id}"))
+                    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                    .with_bounds(wry::Rect {
+                        position: LogicalPosition::new(0, 0).into(),
+                        size: LogicalSize::new(1180, 820).into(),
+                    });
+                #[cfg(windows)]
+                let builder = builder.with_environment(anchor.environment());
+                if let Ok(tab) = builder.build_as_child(&window) {
+                    tabs.insert(id, tab);
+                }
+            }
+            Event::UserEvent(Cmd::CloseTab(id)) => {
+                tabs.remove(&id);
+            }
             Event::UserEvent(Cmd::Quit) => *flow = ControlFlow::Exit,
             _ => {}
         }

@@ -70,7 +70,7 @@ test('an unattended check expires without changing the open window', async (t) =
   assert.equal(ok, false); assert.equal(asked.at(-1).open, false);
 });
 
-test('WebView2 sign-in uses the visible anchor and work opens a background page', async (t) => {
+test('WebView2 sign-in uses the hidden anchor and work opens a native background tab', async (t) => {
   const browser = require('../src/main/browser');
   const seen = [];
   const anchor = {
@@ -88,6 +88,7 @@ test('WebView2 sign-in uses the visible anchor and work opens a background page'
     newPage: async (opts) => { seen.push(['new-page', opts]); return taskPage; },
   };
   t.mock.method(W, 'ensure', async () => 19440);
+  t.mock.method(W, 'newTab', async (node) => { seen.push(['native-tab', node]); return taskPage; });
   t.mock.method(W, 'guard', async () => {});
   t.mock.method(W, 'show', (node) => { seen.push(['show', node]); return true; });
   const opts = {
@@ -96,19 +97,21 @@ test('WebView2 sign-in uses the visible anchor and work opens a background page'
   };
   const session = await browser.openSession(opts);
   try { await session.search('example'); } finally { await session.close(); }
-  assert.deepEqual(seen, [['new-page', { background: true }]]);
+  assert.deepEqual(seen, [['native-tab', 'main']]);
   assert.equal(await browser.openForSignIn('https://signin.example/', opts), true);
-  assert.deepEqual(seen.slice(1), [['show', 'main'], ['navigate-anchor', 'https://signin.example/']]);
+  assert.deepEqual(seen.slice(1), [['navigate-anchor', 'https://signin.example/']]);
 });
 
-test('show protects a manually opened window before its acknowledgement', async () => {
+test('opening the Hub panel keeps the browser alive without sending a native show command', async () => {
   const writes = [];
   W._running.set('main', fakeEntry({ proc: { stdin: { write: (line) => writes.push(line) } } }));
   try {
     assert.equal(W.show('main'), true);
-    assert.deepEqual(writes, ['show\n']);
+    assert.deepEqual(writes, []);
     assert.equal(W.isVisible('main'), true);
     assert.equal((await W.guard('main', {}, { memoryMB: () => 5000 })).restarted, false);
+    W.hide('main');
+    assert.equal(W.isVisible('main'), false);
   } finally { W._running.clear(); }
 });
 

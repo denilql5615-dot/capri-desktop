@@ -75,6 +75,7 @@ const web = require('./web');
 const { downloadWebFiles } = require('./web-download');
 const videoEngine = require('./video-engine');
 const capriBrowser = require('./browser');
+const webviewNode = require('./webview-node');
 const tor = require('./tor');
 const torIsolator = require('./tor-isolator');
 const torSafe = require('./tor-safe');
@@ -522,6 +523,7 @@ let demoWin = null;
 // Her Chats window (chats.html): your conversations with her, to read back
 const chatsFile = () => path.join(app.getPath('userData'), 'chats.json');
 let chatsWin = null;
+let browserPanel = null;
 let agentSessions;
 let cloudHistory;
 function ensureCloudHistory() {
@@ -2200,9 +2202,13 @@ function openChats() {
   // Ctrl+R / window reload or renderer crash while a call is active: flush transcript & chat summary synchronously
   // before the reloaded page requests chats:list so nothing is lost.
   chatsWin.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (!isInPlace && isMainFrame) finalizeActiveCallsSync({ source: 'desktop', reason: 'reload' });
+    if (!isInPlace && isMainFrame) {
+      closeBrowserPanel();
+      finalizeActiveCallsSync({ source: 'desktop', reason: 'reload' });
+    }
   });
   chatsWin.webContents.on('render-process-gone', () => {
+    closeBrowserPanel();
     finalizeActiveCallsSync({ source: 'desktop', reason: 'crash' });
   });
   chatsWin.once('ready-to-show', () => chatsWin?.show());
@@ -2212,6 +2218,7 @@ function openChats() {
   chatsWin.on('focus', () => updateCallPillVisibility());
   chatsWin.on('restore', () => updateCallPillVisibility());
   chatsWin.on('closed', () => {
+    closeBrowserPanel();
     finalizeActiveCallsSync({ source: 'desktop', reason: 'closed' });
     quotaHub?.setShown([], windowId);
     chatsWin = null;
@@ -2766,7 +2773,7 @@ function rebuildTray() {
           submenu: [
             { label: 'Создать setup-token на 1 год (терминал)…', click: () => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), 'setup-token') },
             { label: 'Войти через OAuth (claude auth login)…', click: () => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), 'login') },
-            { label: 'Открыть claude.ai в браузере MAIN…', click: () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(cfg)) },
+            { label: 'Открыть claude.ai в браузере MAIN…', click: () => openBrowserPanel(browserOpts(cfg), 'https://claude.ai').catch(logBrowserError) },
             { label: 'Обновить лимиты Claude', click: () => { claudeCheckedAt = 0; void ensureQuotaHub().refresh({ force: true, groups: ['claude'] }); } },
           ],
         },
@@ -5796,13 +5803,13 @@ function browserMenu(cfg) {
       { type: 'separator' },
       // her second node: Tor, for requests that say "через тор" (tor.js); never logged
       { label: 'Узел Tor («через тор» в запросе)', type: 'checkbox', checked: cfg.tor !== false, click: (item) => updateConfig({ tor: item.checked }) },
-      { label: 'Открыть окно Tor', enabled: cfg.tor !== false, click: () => torReady(cfg).then(() => capriBrowser.openForSignIn('about:blank', torOpts(cfg))).catch((err) => console.warn('tor:', err.message)) },
+      { label: 'Открыть браузер Tor', enabled: cfg.tor !== false, click: () => torReady(cfg).then(() => openBrowserPanel(torOpts(cfg), 'about:blank')).catch(logBrowserError) },
       ...(prof ? [
         { label: `Профиль: ${prof} (твой, через порт ${cfg.capriBrowserPort || capriBrowser.DEFAULT_PORT})`, enabled: false },
-        { label: 'Открыть профиль (с портом для Капри)', click: () => capriBrowser.openForSignIn('about:blank', browserOpts(cfg)).catch((err) => console.warn('browser:', err.message)) },
+        { label: 'Открыть профиль (с портом для Капри)', click: () => openBrowserPanel(browserOpts(cfg), 'about:blank').catch(logBrowserError) },
         { label: 'Свой профиль Капри вместо него', click: () => updateConfig({ capriBrowserProfile: '' }) },
       ] : [
-        { label: 'Войти в сервисы в её профиле…', enabled: !!now, click: () => capriBrowser.openForSignIn('about:blank', browserOpts(cfg)).catch(() => {}) },
+        { label: 'Войти в сервисы в её профиле…', enabled: !!now, click: () => openBrowserPanel(browserOpts(cfg), 'about:blank').catch(logBrowserError) },
       ]),
     ],
   };
@@ -6278,13 +6285,38 @@ function interactiveBrowserOpts() {
   const cfg = config.load();
   return browserHelpNow?.node === 'tor' ? torOpts(cfg) : browserOpts(cfg);
 }
+function logBrowserError(error) {
+  console.warn('[capri] browser:', error.message);
+}
+function closeBrowserPanel() {
+  if (browserPanel) webviewNode.hide(browserPanel.node);
+  browserPanel = null;
+}
+async function openBrowserPanel(opts, url) {
+  // A deliberately selected legacy engine still uses its own profile.
+  if (opts.engine !== 'webview' && url) return capriBrowser.openForSignIn(url, opts);
+  const node = opts.node || 'main';
+  openChats();
+  closeBrowserPanel();
+  const contents = chatsWin.webContents;
+  const panel = browserPanel = { node, contents, opts };
+  const show = () => {
+    if (browserPanel === panel && !contents.isDestroyed()) contents.send('browser:panel-open', node);
+  };
+  if (contents.isLoadingMainFrame()) contents.once('did-finish-load', show);
+  else show();
+  await webviewNode.ensure(node, opts.webview);
+  if (browserPanel !== panel) return false;
+  webviewNode.show(node);
+  return url ? capriBrowser.openForSignIn(url, opts) : capriBrowser.showBrowser(opts);
+}
 function askBrowserHelp(req = {}) {
   browserHelpNow = req.open ? { open: true, host: req.host || '', url: req.url || '', node: req.node, since: Date.now() } : null;
   chatsWin?.webContents.send('browser:help', req);
   if (!req.open) return;
   try {
     const n = new (require('electron').Notification)({ title: 'Альтаир: нужна твоя помощь', body: `Проверка «не робот» на ${req.host || 'сайте'}. Открой браузер Альтаир, чтобы её пройти.`, silent: false });
-    n.on('click', () => capriBrowser.showBrowser(interactiveBrowserOpts()).catch((e) => console.warn('[capri] browser:', e.message)));
+    n.on('click', () => openBrowserPanel(interactiveBrowserOpts()).catch(logBrowserError));
     n.show();
   } catch {}
 }
@@ -7698,7 +7730,23 @@ function registerIpc() {
     ensureQuotaHub().refresh({ force: true, groups: [group] }).catch(() => {});
   });
   ipcMain.on('quotas:open', openQuotaWindow);
-  ipcMain.on('browser:show', () => capriBrowser.showBrowser(interactiveBrowserOpts()).catch((e) => console.warn('[capri] browser:', e.message)));
+  ipcMain.on('browser:show', () => openBrowserPanel(interactiveBrowserOpts()).catch(logBrowserError));
+  ipcMain.on('browser:panel-close', (e) => {
+    if (browserPanel?.contents === e.sender) closeBrowserPanel();
+  });
+  ipcMain.handle('browser:panel-input', async (e, what, body) => {
+    const panel = browserPanel;
+    if (!panel || panel.contents !== e.sender) return null;
+    if (what === 'navigate') {
+      if (typeof body?.url !== 'string' || !/^https?:\/\//i.test(body.url)) return { ok: false };
+      return { ok: await capriBrowser.openForSignIn(body.url, panel.opts).catch(() => false) };
+    }
+    if (!['frame', 'tap', 'type', 'key', 'scroll'].includes(what)) return null;
+    const result = await webviewNode.remote(panel.node, what, body || {});
+    if (browserPanel !== panel) return null;
+    if (result?.jpeg) result.jpeg = result.jpeg.toString('base64');
+    return result;
+  });
   ipcMain.handle('quotas:snapshot', () => ensureQuotaHub().snapshot());
   ipcMain.handle('quotas:refresh', (_e, group) =>
     ensureQuotaHub().refresh({ force: true, groups: QUOTA_GROUPS.some(({ id }) => id === group) ? [group] : null }));
@@ -7713,7 +7761,7 @@ function registerIpc() {
   ipcMain.handle('claude:auth-status', () => getClaudeAuthStatus());
   ipcMain.handle('claude:set-auth', (_e, payload) => setClaudeAuth(payload || {}));
   ipcMain.handle('claude:setup-token', (_e, mode) => claudeAuth.launchClaudeTerminalAuth(workers.findClaude(), mode === 'login' ? 'login' : 'setup-token'));
-  ipcMain.handle('claude:web-signin', () => capriBrowser.openForSignIn('https://claude.ai', browserOpts(config.load())));
+  ipcMain.handle('claude:web-signin', () => openBrowserPanel(browserOpts(config.load()), 'https://claude.ai'));
   ipcMain.handle('agents:history', (event, id) => {
     hubSessions(event);
     return readAnyHistory(id);
@@ -8209,7 +8257,7 @@ function registerIpc() {
     }
   });
   // her browser opened for you: to sign in to services you trust her with, or your profile started with her port
-  ipcMain.handle('browser:signin', (_e, url) => capriBrowser.openForSignIn(url, browserOpts(config.load())).then(() => true, () => false));
+  ipcMain.handle('browser:signin', (_e, url) => openBrowserPanel(browserOpts(config.load()), url || 'about:blank').then(Boolean, () => false));
   ipcMain.handle('apps:launch', (_e, item) => launch.launch(item).then(() => ({ ok: true }), (err) => ({ ok: false, error: err.message })));
   ipcMain.handle('apps:media', (_e, action) => launch.media(action));
   // your PC itself, from her chat: settings, what's left, sound, snip, windows, theme, power

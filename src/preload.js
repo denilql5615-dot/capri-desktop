@@ -133,6 +133,9 @@ contextBridge.exposeInMainWorld('host', {
   openQuotas: () => ipcRenderer.send('quotas:open'),
   // her browser (WebView): show its window; she asks you there to pass a check she can't
   browserShow: () => ipcRenderer.send('browser:show'),
+  onBrowserPanel: (fn) => ipcRenderer.on('browser:panel-open', (_e, node) => fn(node)),
+  browserPanelInput: (what, body) => ipcRenderer.invoke('browser:panel-input', what, body),
+  browserPanelClose: () => ipcRenderer.send('browser:panel-close'),
   onBrowserHelp: (fn) => ipcRenderer.on('browser:help', (_e, req) => fn(req)),
   quotasSnapshot: () => ipcRenderer.invoke('quotas:snapshot'),
   quotasRefresh: (group) => ipcRenderer.invoke('quotas:refresh', group),

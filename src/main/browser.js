@@ -377,6 +377,7 @@ async function herWindow(opts, { visible = false } = {}) {
       // her WebView: its own window's page is the anchor (what you see when it's shown)
       k.anchor = wv ? pages[0] : pages.find((p) => decodeURIComponent(p.url()).includes(WINDOW_MARK));
       if (!k.anchor) {
+        if (wv) throw new Error('основная вкладка браузера Альтаир недоступна');
         k.anchor = await k.bc.newPage({ type: 'window', background: true });
         await k.anchor.goto(WINDOW_URL).catch(() => {});
       }
@@ -508,7 +509,11 @@ async function shutTab(page) {
     for (const m of document.querySelectorAll('video, audio')) { try { m.pause(); m.removeAttribute('src'); m.load(); } catch {} }
   }), 1500).catch(() => {});
   await withDeadline(page.goto?.('about:blank', { waitUntil: 'commit', timeout: 2000 }), 2500).catch(() => {});
-  await withDeadline(page.close?.(), 3000).catch(() => {});
+  if (webviewNode.closeTab(page)) {
+    await withDeadline(new Promise((resolve) => page.once('close', resolve)), 3000).catch(() => {});
+  } else {
+    await withDeadline(page.close?.(), 3000).catch(() => {});
+  }
   try { return page.isClosed ? page.isClosed() : true; } catch { return true; }
 }
 
@@ -555,7 +560,7 @@ async function releaseAll() {
 
 /** A new tab in her window (next to it, in the background), for one page. */
 async function tabIn(w) {
-  if (w.webview) return w.bc.newPage({ background: true });
+  if (w.webview) return webviewNode.newTab(w.webview, w.ctx);
   const made = await w.bc.userContext.createBrowsingContext('tab', { referenceContext: w.anchor.mainFrame().browsingContext, background: true });
   const page = (await w.bc.pages()).find((p) => p.mainFrame().browsingContext === made);
   if (!page) throw new Error('вкладка в окне Капри не открылась');
@@ -1328,7 +1333,6 @@ async function openForSignIn(url, opts = {}) {
     try {
       const check = browserChecks.get(w.webview);
       if (check) check.desktop = null;
-      if (!webviewNode.show(w.webview)) throw new Error('Окно браузера Альтаир недоступно.');
       if (target !== 'about:blank') await w.anchor.goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 });
     } finally {
       await w.release();

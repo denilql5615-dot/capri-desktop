@@ -449,6 +449,19 @@
     </div>
   </div>
   <script type="module" src="js/chats-window.js"></script>
+  <dialog id="browser-panel" aria-labelledby="browser-panel-title">
+    <header>
+      <strong id="browser-panel-title">Браузер Альтаир</strong>
+      <form method="dialog"><button type="submit">Закрыть</button></form>
+    </header>
+    <form id="browser-panel-address">
+      <input type="url" aria-label="Адрес страницы" placeholder="https://" required>
+      <button type="submit">Перейти</button>
+    </form>
+    <p id="browser-panel-status" role="status"></p>
+    <img id="browser-panel-frame" alt="Страница браузера" tabindex="0" hidden>
+  </dialog>
   <script type="module" src="js/hub.js"></script>
+  <script type="module" src="js/browser-panel.js"></script>
 </body>
 </html>
