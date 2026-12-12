@@ -2661,6 +2661,7 @@ function rebuildTray() {
     { label: t.talk, click: () => sendCommand('chat') },
     { label: t.chats, click: openChats },
     { label: t.notes, click: openNotes },
+    { label: 'Приглашение для телефона…', click: () => void saveLanInvitation() },
     torSafeMenu(cfg),
     { label: 'Proton Mail Bridge…', click: () => sendCommand('setupProton') },
     { label: 'Proton Calendar…', click: () => sendCommand('setupCalendar') },
@@ -4505,10 +4506,23 @@ async function applyPhone() {
     });
   }
   await phoneBridge.stop();
-  if (!p.enabled) return;
+  const lan = require('./altai-lan');
+  if (!p.enabled) {
+    lan.stop();
+    return;
+  }
   void ensureAgentSessions().drain();
   try {
     const port = await phoneBridge.start(p.port);
+    const linkEnabled = config.load().altaiLink !== false;
+    if (linkEnabled) {
+      lan.start({
+        exe: ALTAI_LINK_EXE, stateDir: path.join(app.getPath('userData'), 'altai-lan'), port,
+        log: (line) => writeBridgeLog(`[altai-lan] ${line}`),
+      });
+    } else {
+      lan.stop();
+    }
     const urls = phone.addresses(port);
     // the phone needs the address and key typed in once; the file sits in her own data folder
     fs.writeFileSync(phoneLinkFile(), [
@@ -4524,15 +4538,45 @@ async function applyPhone() {
       if (tb.started) writeBridgeLog(`[startup] started tor-bridge on port ${port}`);
     }
     // ALTAI:RE link: the same bridge app to app over Arti (altai-link.js); the phone moves to it from Termux
-    if (config.load().altaiLink !== false) {
+    if (linkEnabled) {
       const al = require('./altai-link').start({
         exe: ALTAI_LINK_EXE, root: ALTAI_LINK_ROOT, port, log: (line) => writeBridgeLog(`[altai-link] ${line}`),
       });
       console.log(`[capri] altai-link: ${al.ok ? (al.started ? 'started' : 'running') : al.error}`);
     }
   } catch (err) {
+    if (!phoneBridge.running) lan.stop();
     writeBridgeLog(`[applyPhone] failed on port ${p.port}: ${err.message}`);
     console.warn(`[capri] phone bridge could not start on port ${p.port}:`, err.message); // GENESIS still running?
+  }
+}
+
+async function saveLanInvitation() {
+  const lan = require('./altai-lan');
+  try {
+    if (!phoneBridge?.running || !lan.ready()) {
+      throw new Error('Включи мост телефона и дождись готовности локального подключения.');
+    }
+    const { canceled, filePath } = await dialog.showSaveDialog({
+      title: 'Сохранить приглашение для телефона',
+      defaultPath: path.join(app.getPath('documents'), `altai-link-${Date.now()}.json`),
+      filters: [{ name: 'Приглашение ALTAI:RE', extensions: ['json'] }],
+    });
+    if (canceled || !filePath) return;
+    let tor = null;
+    try { tor = require('./altai-link').pairing({ root: ALTAI_LINK_ROOT }); }
+    catch { writeBridgeLog('[altai-lan] Tor credentials unavailable for this invitation.'); }
+    await lan.saveInvitation(filePath, {
+      token: phoneToken(),
+      tor: tor ? { onion: tor.onion, client_key: tor.clientKey } : null,
+    });
+    await dialog.showMessageBox({
+      type: 'info',
+      title: 'Приглашение сохранено',
+      message: 'Открой файл в настройках Альтаир на телефоне. Приглашение одноразовое и действует пять минут.',
+    });
+  } catch (err) {
+    dialog.showErrorBox('Приглашение для телефона', err.message);
   }
 }
 
@@ -8705,6 +8749,7 @@ function main() {
     earsHost.stop();
     eyesHost.stop('quit'); // her eyes free Radeon 780M RAM
     try { require('./altai-link').stop(); } catch {}
+    try { require('./altai-lan').stop(); } catch {}
     inklingTurbo.stop('quit'); // turbo Inkling frees RTX 4060 VRAM
     try { require('./polystrata').stop('quit'); } catch {} // fast Qwen 4 too (its server takes the engine down)
     voiceHost.stop(); // her voice frees the GPU
