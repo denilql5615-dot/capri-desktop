@@ -2670,6 +2670,7 @@ function rebuildTray() {
     { label: t.notes, click: openNotes },
     { label: 'QR-код для телефона', click: () => void saveLanInvitation(true) },
     { label: 'Приглашение для телефона…', click: () => void saveLanInvitation() },
+    { label: 'Принять приглашение от телефона…', click: () => void acceptPhoneInvitation() },
     torSafeMenu(cfg),
     { label: 'Proton Mail Bridge…', click: () => sendCommand('setupProton') },
     { label: 'Proton Calendar…', click: () => sendCommand('setupCalendar') },
@@ -4614,6 +4615,42 @@ async function saveLanInvitation(showQr = false) {
     });
   } catch (err) {
     dialog.showErrorBox('Приглашение для телефона', err.message);
+  }
+}
+
+async function acceptPhoneInvitation() {
+  const link = require('./altai-link');
+  try {
+    if (!phoneBridge?.running) {
+      throw new Error('Включи мост телефона в настройках Альтаир.');
+    }
+    const picked = await dialog.showOpenDialog({
+      title: 'Выбери приглашение от телефона',
+      defaultPath: app.getPath('downloads'),
+      properties: ['openFile'],
+      filters: [{ name: 'Приглашение ALTAI:RE', extensions: ['json'] }],
+    });
+    if (picked.canceled || !picked.filePaths?.length) return;
+    let tor = null;
+    try { tor = link.pairing({ root: ALTAI_LINK_ROOT }); }
+    catch { writeBridgeLog('[altai-link] Tor credentials unavailable for reverse pairing.'); }
+    const access = {
+      token: phoneToken(),
+      tor: tor ? { onion: tor.onion, client_key: tor.clientKey } : null,
+    };
+    await link.pairReverse({
+      exe: ALTAI_LAN_EXE,
+      dir: path.join(app.getPath('userData'), 'altai-reverse'),
+      inviteFile: picked.filePaths[0],
+      access,
+    });
+    await dialog.showMessageBox({
+      type: 'info',
+      title: 'Телефон подключён',
+      message: 'Обратный локальный QUIC-канал запущен и будет подключаться автоматически.',
+    });
+  } catch (err) {
+    dialog.showErrorBox('Привязка телефона', err.message);
   }
 }
 

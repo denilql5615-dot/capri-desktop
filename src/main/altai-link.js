@@ -46,6 +46,7 @@ function pairing({ root }) {
 let child = null;
 let reverse = null;
 let reverseTimer;
+let lastLan = null;
 
 // The phone listens on LAN. Its saved mTLS pair is independent of Tor bootstrap.
 function startReverse(options) {
@@ -70,6 +71,72 @@ function startReverse(options) {
     if (!stopping) retry();
   });
 }
+
+function restartReverse() {
+  clearTimeout(reverseTimer);
+  const old = reverse;
+  reverse = null;
+  if (old) try { old.kill(); } catch { /* gone */ }
+  if (!stopping && lastLan) startReverse(lastLan);
+}
+
+async function pairReverse({ exe, dir, inviteFile, access, spawn = require('node:child_process').spawn }) {
+  if (!exe || !fs.existsSync(exe)) throw new Error('Не найден локальный мост altai-link-lan.exe.');
+  if (!inviteFile || !fs.existsSync(inviteFile)) throw new Error('Не найден файл приглашения от телефона.');
+  if (!access || typeof access.token !== 'string' || !access.token) throw new Error('Недоступен ключ доступа к мосту.');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let paired = false;
+    let proc;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve({ ok: true });
+    };
+    try {
+      proc = spawn(exe, [
+        'lan-pair', '--state', dir, '--invite-file', inviteFile, '--access', 'stdin', '--replace', 'true',
+      ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch {
+      done(new Error('Не удалось запустить локальный мост для привязки.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { proc.kill(); } catch { /* gone */ }
+      done(new Error('Превышено время ожидания привязки к телефону.'));
+    }, 15000);
+    timer.unref?.();
+
+    readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev.event === 'paired') paired = true;
+      else if (ev.event === 'fatal') {
+        done(new Error('Не удалось связаться с телефоном. Проверь Wi‑Fi и срок действия приглашения.'));
+      }
+    });
+    proc.stderr?.resume();
+    proc.stdin?.on('error', () => {});
+    proc.on('error', () => done(new Error('Ошибка процесса привязки.')));
+    proc.once('close', (code) => {
+      if (code === 0 && paired) {
+        restartReverse();
+        done(null);
+      } else {
+        done(new Error('Привязка не завершилась. Проверь, что телефон и ПК в одной локальной сети.'));
+      }
+    });
+    try {
+      proc.stdin.write(JSON.stringify(access) + '\n');
+      proc.stdin.end();
+    } catch {
+      done(new Error('Не удалось передать параметры доступа мосту.'));
+    }
+  });
+}
 let state = { state: 'stopped', error: null, since: null, restarts: 0 };
 let stopping = false;
 let restartTimer = null;
@@ -86,6 +153,7 @@ function killStale(pidFile, kill) {
  * log(line) gets short status lines, never keys.
  */
 function start({ exe, root, lan, port = 8770, spawn = require('node:child_process').spawn, kill = (pid) => process.kill(pid), log = () => {} }) {
+  if (lan) lastLan = { exe: lan.exe, dir: lan.dir, port, spawn, log };
   if (child) return { ok: true, started: false };
   if (!exe || !fs.existsSync(exe)) return { ok: false, error: `нет altai-link.exe (${exe || 'путь не задан'})` };
   const { clientsDir, stateDir } = prepare({ root });
@@ -93,7 +161,7 @@ function start({ exe, root, lan, port = 8770, spawn = require('node:child_proces
   // a copy left by a crashed Electron still holds Arti's state lock
   killStale(pidFile, kill);
   stopping = false;
-  if (lan) startReverse({ exe: lan.exe, dir: lan.dir, port, spawn, log });
+  if (lastLan) startReverse(lastLan);
   const c = spawn(exe, ['serve', '--state', stateDir, '--clients', clientsDir, '--forward', `127.0.0.1:${port}`], {
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -133,6 +201,7 @@ function start({ exe, root, lan, port = 8770, spawn = require('node:child_proces
 
 function stop() {
   stopping = true;
+  lastLan = null;
   clearTimeout(reverseTimer);
   if (reverse) try { reverse.kill(); } catch { /* gone */ }
   reverse = null;
@@ -146,4 +215,4 @@ function status({ root } = {}) {
   return { ...state, running: Boolean(child), onion: root ? onion(root) : null };
 }
 
-module.exports = { prepare, pairing, start, stop, status };
+module.exports = { prepare, pairing, start, stop, status, pairReverse, restartReverse };

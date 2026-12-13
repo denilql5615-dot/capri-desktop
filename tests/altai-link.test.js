@@ -14,6 +14,7 @@ function fakeSpawn(calls) {
   return (exe, args) => {
     const c = new EventEmitter();
     c.pid = 4242 + calls.length;
+    c.stdin = new PassThrough();
     c.stdout = new PassThrough();
     c.stderr = new PassThrough();
     c.kill = () => { c.killed = true; setImmediate(() => c.emit('exit', 0)); };
@@ -99,4 +100,44 @@ test('bridge: /link/pair needs the token, says 503 until the link is up, then gi
   } finally {
     await bridge.stop();
   }
+});
+
+test('pairReverse sends bridge access on stdin, replaces pairing, and restarts reverse forwarder', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'altai-pair-rev-'));
+  const dir = path.join(root, 'reverse');
+  fs.mkdirSync(dir, { recursive: true });
+  const inviteFile = path.join(root, 'invite.json');
+  fs.writeFileSync(inviteFile, '{}');
+  const calls = [];
+  const spawn = fakeSpawn(calls);
+
+  link.start({ exe: process.execPath, root, lan: { exe: process.execPath, dir }, port: 8913, spawn });
+  assert.deepEqual(calls.map((c) => c.args[0]), ['serve']);
+
+  const access = { token: 'super-secret-token', tor: { onion: 'abcd.onion', client_key: 'SECRETKEY' } };
+  const pairing = link.pairReverse({ exe: process.execPath, dir, inviteFile, access, spawn });
+  const pairCall = calls[1];
+  assert.equal(pairCall.args[0], 'lan-pair');
+  assert.ok(pairCall.args.includes('--access'));
+  assert.equal(pairCall.args[pairCall.args.indexOf('--access') + 1], 'stdin');
+  assert.equal(pairCall.args[pairCall.args.indexOf('--replace') + 1], 'true');
+  assert.ok(!pairCall.args.join(' ').includes(access.token));
+  assert.ok(!pairCall.args.join(' ').includes(access.tor.client_key));
+
+  const stdinChunks = [];
+  pairCall.child.stdin.on('data', (chunk) => stdinChunks.push(chunk));
+  await new Promise((res) => pairCall.child.stdin.on('end', res));
+  assert.deepEqual(JSON.parse(Buffer.concat(stdinChunks).toString('utf8')), access);
+
+  fs.writeFileSync(path.join(dir, 'lan-pair.json'), 'paired');
+  pairCall.child.stdout.write('{"event":"paired","transport":"quic"}\n');
+  pairCall.child.emit('close', 0);
+  await pairing;
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].args[0], 'lan-reverse-forward');
+  assert.deepEqual(calls[2].args.slice(1), ['--state', dir, '--forward', '127.0.0.1:8913']);
+
+  link.stop();
+  await once(calls[0].child, 'exit');
 });
