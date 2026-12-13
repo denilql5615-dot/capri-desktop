@@ -44,6 +44,32 @@ function pairing({ root }) {
 }
 
 let child = null;
+let reverse = null;
+let reverseTimer;
+
+// The phone listens on LAN. Its saved mTLS pair is independent of Tor bootstrap.
+function startReverse(options) {
+  const { exe, dir, port, spawn, log } = options;
+  if (!dir || reverse || stopping || !fs.existsSync(path.join(dir, 'lan-pair.json'))) return;
+  clearTimeout(reverseTimer);
+  const retry = () => {
+    log('QUIC stopped, retry in 15 s');
+    reverseTimer = setTimeout(() => startReverse(options), 15000);
+    reverseTimer.unref?.();
+  };
+  let proc;
+  try {
+    proc = spawn(exe, ['lan-reverse-forward', '--state', dir, '--forward', `127.0.0.1:${port}`],
+      { windowsHide: true, stdio: 'ignore' });
+  } catch { retry(); return; }
+  reverse = proc;
+  proc.on('error', () => log('QUIC process error'));
+  proc.once('close', () => {
+    if (reverse !== proc) return;
+    reverse = null;
+    if (!stopping) retry();
+  });
+}
 let state = { state: 'stopped', error: null, since: null, restarts: 0 };
 let stopping = false;
 let restartTimer = null;
@@ -59,7 +85,7 @@ function killStale(pidFile, kill) {
  * Starts altai-link.exe serve (one child, restarted with backoff while she runs; it dies with her).
  * log(line) gets short status lines, never keys.
  */
-function start({ exe, root, port = 8770, spawn = require('node:child_process').spawn, kill = (pid) => process.kill(pid), log = () => {} }) {
+function start({ exe, root, lan, port = 8770, spawn = require('node:child_process').spawn, kill = (pid) => process.kill(pid), log = () => {} }) {
   if (child) return { ok: true, started: false };
   if (!exe || !fs.existsSync(exe)) return { ok: false, error: `нет altai-link.exe (${exe || 'путь не задан'})` };
   const { clientsDir, stateDir } = prepare({ root });
@@ -67,6 +93,7 @@ function start({ exe, root, port = 8770, spawn = require('node:child_process').s
   // a copy left by a crashed Electron still holds Arti's state lock
   killStale(pidFile, kill);
   stopping = false;
+  if (lan) startReverse({ exe: lan.exe, dir: lan.dir, port, spawn, log });
   const c = spawn(exe, ['serve', '--state', stateDir, '--clients', clientsDir, '--forward', `127.0.0.1:${port}`], {
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -98,7 +125,7 @@ function start({ exe, root, port = 8770, spawn = require('node:child_process').s
     state = { ...state, state: 'exited', restarts: state.restarts + 1, error: state.error || `exit ${code}` };
     log(`exited (${code}), restart in ${Math.min(60, 5 * state.restarts)} s`);
     clearTimeout(restartTimer);
-    restartTimer = setTimeout(() => start({ exe, root, port, spawn, kill, log }), Math.min(60, 5 * state.restarts) * 1000);
+    restartTimer = setTimeout(() => start({ exe, root, lan, port, spawn, kill, log }), Math.min(60, 5 * state.restarts) * 1000);
     restartTimer.unref?.();
   });
   return { ok: true, started: true };
@@ -106,6 +133,9 @@ function start({ exe, root, port = 8770, spawn = require('node:child_process').s
 
 function stop() {
   stopping = true;
+  clearTimeout(reverseTimer);
+  if (reverse) try { reverse.kill(); } catch { /* gone */ }
+  reverse = null;
   clearTimeout(restartTimer);
   if (child) try { child.kill(); } catch { /* gone */ }
   child = null;

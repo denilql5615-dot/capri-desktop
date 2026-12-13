@@ -4517,7 +4517,7 @@ async function applyPhone() {
     const linkEnabled = config.load().altaiLink !== false;
     if (linkEnabled) {
       lan.start({
-        exe: ALTAI_LINK_EXE, stateDir: path.join(app.getPath('userData'), 'altai-lan'), port,
+        exe: ALTAI_LAN_EXE, stateDir: path.join(app.getPath('userData'), 'altai-lan'), port,
         log: (line) => writeBridgeLog(`[altai-lan] ${line}`),
       });
     } else {
@@ -4540,6 +4540,7 @@ async function applyPhone() {
     // ALTAI:RE link: the same bridge app to app over Arti (altai-link.js); the phone moves to it from Termux
     if (linkEnabled) {
       const al = require('./altai-link').start({
+        lan: { exe: ALTAI_LAN_EXE, dir: path.join(app.getPath('userData'), 'altai-reverse') },
         exe: ALTAI_LINK_EXE, root: ALTAI_LINK_ROOT, port, log: (line) => writeBridgeLog(`[altai-link] ${line}`),
       });
       console.log(`[capri] altai-link: ${al.ok ? (al.started ? 'started' : 'running') : al.error}`);
@@ -4584,6 +4585,7 @@ const TOR_BRIDGE_EXE = 'D:\\Capri\\tools\\tor\\tor\\tor.exe';
 const TOR_BRIDGE_ROOT = 'D:\\Capri\\tools\\tor-bridge';
 const ALTAI_LINK_EXE = 'D:\\Capri\\tools\\altai-link\\altai-link.exe';
 const ALTAI_LINK_ROOT = 'D:\\Capri\\tools\\altai-link';
+const ALTAI_LAN_EXE = path.join(ALTAI_LINK_ROOT, 'altai-link-lan.exe');
 
 function writeBridgeLog(msg) {
   try {
