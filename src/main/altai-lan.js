@@ -8,13 +8,13 @@ let current;
 let restartTimer;
 let requestId = 0;
 
-function finish(run, error) {
+function finish(run, error, qr) {
   const request = run.pending;
   if (!request) return;
   run.pending = null;
   clearTimeout(request.timer);
   if (error) request.reject(error);
-  else request.resolve();
+  else request.resolve(qr);
 }
 
 function terminate(run) {
@@ -58,7 +58,7 @@ function start(options) {
       log('QUIC готов.');
     }
     if (event.event === 'invite' && run.pending?.id === event.id) {
-      finish(run, event.ok === true ? null : new Error('Не удалось создать файл. Выбери новое имя и доступную папку.'));
+      finish(run, event.ok === true ? null : new Error('Не удалось создать приглашение. Проверь локальную сеть и путь к файлу.'), event.qr);
     }
   });
   child.stderr.resume();
@@ -108,4 +108,17 @@ async function saveInvitation(file, access) {
   });
 }
 
-module.exports = { start, stop, ready, saveInvitation };
+async function invitationSvg(access) {
+  const qr = require('qrcode-generator')(0, 'M');
+  const invite = await saveInvitation(null, access);
+  if (invite?.version !== 2 || !Array.isArray(invite.targets) || !invite.targets.length ||
+      typeof invite.ca !== 'string' || typeof invite.token !== 'string') {
+    throw new Error('Мост не вернул приглашение. Обнови altai-link.');
+  }
+  const { version, targets, ca, token } = invite;
+  qr.addData('ALTAIRE-LAN-2:' + JSON.stringify({ version, targets, ca, token }));
+  qr.make();
+  return qr.createSvgTag(4);
+}
+
+module.exports = { start, stop, ready, saveInvitation, invitationSvg };

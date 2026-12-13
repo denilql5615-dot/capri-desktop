@@ -2668,6 +2668,7 @@ function rebuildTray() {
     { label: t.talk, click: () => sendCommand('chat') },
     { label: t.chats, click: openChats },
     { label: t.notes, click: openNotes },
+    { label: 'QR-код для телефона', click: () => void saveLanInvitation(true) },
     { label: 'Приглашение для телефона…', click: () => void saveLanInvitation() },
     torSafeMenu(cfg),
     { label: 'Proton Mail Bridge…', click: () => sendCommand('setupProton') },
@@ -4562,25 +4563,50 @@ async function applyPhone() {
   }
 }
 
-async function saveLanInvitation() {
+let pairingWindow;
+async function saveLanInvitation(showQr = false) {
   const lan = require('./altai-lan');
   try {
     if (!phoneBridge?.running || !lan.ready()) {
       throw new Error('Включи мост телефона и дождись готовности локального подключения.');
     }
-    const { canceled, filePath } = await dialog.showSaveDialog({
-      title: 'Сохранить приглашение для телефона',
-      defaultPath: path.join(app.getPath('documents'), `altai-link-${Date.now()}.json`),
-      filters: [{ name: 'Приглашение ALTAI:RE', extensions: ['json'] }],
-    });
-    if (canceled || !filePath) return;
+    let filePath;
+    if (!showQr) {
+      const saved = await dialog.showSaveDialog({
+        title: 'Сохранить приглашение для телефона',
+        defaultPath: path.join(app.getPath('documents'), `altai-link-${Date.now()}.json`),
+        filters: [{ name: 'Приглашение ALTAI:RE', extensions: ['json'] }],
+      });
+      if (saved.canceled || !saved.filePath) return;
+      filePath = saved.filePath;
+    }
     let tor = null;
     try { tor = require('./altai-link').pairing({ root: ALTAI_LINK_ROOT }); }
     catch { writeBridgeLog('[altai-lan] Tor credentials unavailable for this invitation.'); }
-    await lan.saveInvitation(filePath, {
+    const access = {
       token: phoneToken(),
       tor: tor ? { onion: tor.onion, client_key: tor.clientKey } : null,
-    });
+    };
+    if (pairingWindow && !pairingWindow.isDestroyed()) pairingWindow.destroy();
+    if (showQr) {
+      const svg = await lan.invitationSvg(access);
+      const win = pairingWindow = new BrowserWindow({
+        width: 540, height: 640, show: false, autoHideMenuBar: true,
+        webPreferences: { sandbox: true, partition: 'lan-qr', devTools: false },
+      });
+      win.setContentProtection(true);
+      const timer = setTimeout(() => win.destroy(), 300000);
+      win.once('closed', () => clearTimeout(timer));
+      const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+        <title>Альтаир · Привязка телефона</title><style>body{font:16px system-ui;text-align:center;margin:16px}svg{width:min(90vw,72vh);height:auto}</style>
+        <b>На телефоне открой настройки Альтаир → Сканировать QR-код ПК</b><div>${svg}</div>
+        Код одноразовый и действует 5 минут. Не показывай его посторонним.`;
+      try { await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)); }
+      catch { win.destroy(); throw new Error('Не удалось показать QR-код.'); }
+      if (!win.isDestroyed()) win.show();
+      return;
+    }
+    await lan.saveInvitation(filePath, access);
     await dialog.showMessageBox({
       type: 'info',
       title: 'Приглашение сохранено',

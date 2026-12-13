@@ -43,6 +43,16 @@ test('LAN invitations keep access in the pipe and match the native acknowledgeme
 
     child.stdout.write(JSON.stringify({ event: 'invite', id: request.id, ok: true }) + '\n');
     await creating;
+
+    const qrData = once(child.stdin, 'data');
+    const showing = lan.invitationSvg(access);
+    const [qrChunk] = await qrData;
+    const qrRequest = JSON.parse(qrChunk.toString());
+    assert.equal(qrRequest.file, null);
+    const qr = { version: 2, targets: ['192.168.1.2:8773'], ca: 'test-ca', token: 'one-use' };
+    child.stdout.write(JSON.stringify({ event: 'invite', id: qrRequest.id, ok: true, qr }) + '\n');
+    assert.match(await showing, /^<svg/);
+    assert.ok(!log.join(' ').includes(qr.token));
   } finally {
     lan.stop();
     await close;
