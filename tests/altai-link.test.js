@@ -40,6 +40,7 @@ test('start runs altai-link serve to the bridge port, records the onion, hands t
   const r = link.start({ exe, root, port: 8770, spawn: fakeSpawn(calls), kill: () => {}, log: (l) => logs.push(l) });
   assert.deepEqual(r, { ok: true, started: true });
   assert.equal(link.start({ exe, root, spawn: fakeSpawn(calls) }).started, false, 'one child at a time');
+  assert.equal(calls.length, 1, 'Tor only without a saved LAN pair');
   const { args, child } = calls[0];
   assert.deepEqual(args.slice(0, 1), ['serve']);
   assert.equal(args[args.indexOf('--forward') + 1], '127.0.0.1:8770');
@@ -59,6 +60,23 @@ test('start runs altai-link serve to the bridge port, records the onion, hands t
   await once(child, 'exit');
   assert.equal(link.status().state, 'stopped');
   assert.equal(link.status().running, false);
+});
+
+test('paired QUIC starts once before Tor is ready and stops with Desktop', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'altai-reverse-'));
+  const dir = path.join(root, 'reverse');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'lan-pair.json'), 'stub');
+  const calls = [];
+  const options = { exe: process.execPath, root, lan: { exe: 'lan.exe', dir }, port: 8912, spawn: fakeSpawn(calls) };
+  link.start(options);
+  link.start(options);
+  assert.deepEqual(calls.map(c => c.args[0]), ['lan-reverse-forward', 'serve']);
+  assert.equal(calls[0].exe, 'lan.exe');
+  assert.deepEqual(calls[0].args.slice(1), ['--state', dir, '--forward', '127.0.0.1:8912']);
+  link.stop();
+  await once(calls[1].child, 'exit');
+  assert.ok(calls.every(c => c.child.killed));
 });
 
 test('start refuses without the binary', () => {
