@@ -626,4 +626,30 @@ const retryEmptyVision = (text, attempt) => attempt === 0 && !String(text || '')
 const visionPrompt = (text) => String(text || '');
 const isSidecarModel = (model) => (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) || polystrata.isTargetModel(model) || inklingPoly(model);
 
-module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, isSidecarModel, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm, unload, unloadAll, trimHeavyWorkingSet, chat, chatTurn, jsonChat, pick, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };
+// Background warmups and router/judge requests can bypass Brains.withModel.
+let activeRequests = 0;
+let specialist = false;
+function tracked(fn) {
+  return async (...args) => {
+    if (specialist) {
+      if (fn === warm) return;
+      throw new Error('Видеокарта занята моделью отдела.');
+    }
+    activeRequests++;
+    try { return await fn(...args); } finally { activeRequests--; }
+  };
+}
+
+async function withSpecialist(run) {
+  if (specialist || activeRequests) throw new Error('Дождись завершения текущего запроса к модели.');
+  specialist = true;
+  try {
+    await polystrata.sleep('specialist');
+    await inklingTurbo.sleep('specialist');
+    return await run();
+  } finally {
+    specialist = false;
+  }
+}
+
+module.exports = { AUX_DEFAULT_CTX, QWEN36_DEFAULT_CTX, QWEN4_DEFAULT_CTX, INKLING_DEFAULT_CTX, base, models, loadedModels, isCloud, isSidecarModel, pin, setContextFor, ctxFor, getLastUsage, account, freeModels, warm: tracked(warm), unload, unloadAll, trimHeavyWorkingSet, chat: tracked(chat), chatTurn: tracked(chatTurn), jsonChat: tracked(jsonChat), pick: tracked(pick), withSpecialist, canSee, findSpokenModel, screenModel, retryEmptyVision, visionPrompt };

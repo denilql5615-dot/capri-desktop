@@ -142,6 +142,7 @@ const OLLAMA_SITE = 'https://ollama.com';
 // Her two local brains (brains.js): the fast one always in, the main one when asked for or needed.
 // Her eyes (eyes/index.js): LFM3-VL-2B Q8_0 on Radeon 780M (Vulkan1, 0 MiB RTX VRAM); sleeps before heavy CUDA brains.
 const brainsLib = require('./brains');
+const departments = require('./departments');
 const eyesHost = require('./eyes');
 const inklingTurbo = require('./inkling-turbo');
 const harness = require('./harness');
@@ -4023,6 +4024,8 @@ async function applyPhone() {
             : await prepLocal(cfg, messages, {
               main: Boolean(phoneInfluence.main),
               explicitModel: requestedModel,
+              departmentSignal: opts.mobile && !model && !hasImages && !opts.ephemeral && !opts.voice && !torSensitive
+                && !isRp && opts.localMode !== 'nsfw' ? signal : null,
               mobile: opts.mobile,
               useVault: opts.useVault,
               onActivity: opts.onActivity,
@@ -4076,7 +4079,8 @@ async function applyPhone() {
         );
         const directRole = requestedModel || autoOverride;
         if (brainTurn?.turn) brainTurn.usedMain = (model || pickModel(cfg)) === brains.main; // until the answer says
-        const rawTurn = brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
+        const rawTurn = prepared.department ? await generate()
+          : brains.isRole(directRole) ? await brains.withModel(directRole, generate, signal)
           : (model || pickModel(cfg)) === brains.main ? await brains.runMain(generate) : await generate();
         if (brainTurn?.turn) brainTurn.usedMain = (usedModel || cfg.provider || 'ollama') === brains.main;
         const text = typeof rawTurn === 'string' ? rawTurn : String(rawTurn?.text || '');
@@ -5635,7 +5639,7 @@ async function isMainBrainLoaded(signal, timeoutMs = 300) {
 
 const CONTINUE_EARLIER_RE = /(?:продолж|как\s+мы\s+(?:говорили|обсуждали|решили)|на\s+ч[её]м\s+(?:мы\s+)?останов|о\s+ч[её]м\s+мы\s+(?:говорили|болтали)|что\s+мы\s+(?:там\s+)?(?:обсуждали|делали|решили)|в\s+прошл\S*\s+(?:чате|разговоре)|верн[её]мся\s+к|давай\s+дальше|прошл\S*\s+раз)/i;
 
-async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = false, useVault = true, skills = [], onActivity } = {}) {
+async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = false, useVault = true, skills = [], onActivity, departmentSignal } = {}) {
   const said = yourWords(messages);
   const hasImages = Array.isArray(messages) && messages.some((m) => Array.isArray(m?.images) && m.images.length > 0);
   const shortTalk = !hasImages && notes.isSmallTalk(said);
@@ -5651,7 +5655,10 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
     explicitMain: brainsLib.wantsMain(said) || brainsLib.wantsLocal(said),
     explicitFast: brainsLib.wantsFast(said),
   }) : null;
-  if (byMode) await brains.use(byMode);
+  const department = departmentSignal && auto && !explicitModel && !byMode && !torCtx && !hasImages
+    ? await departments.route({ cfg, brains, ollama, messages, said, signal: departmentSignal }) : null;
+  if (department) departmentSignal.throwIfAborted();
+  else if (byMode) await brains.use(byMode);
   else if (auto && !explicitModel) {
     if (!main && !hasImages && brainsLib.wantsFast(said)) await brains.release();
     else if (main || hasImages || analysis.active || brainsLib.wantsMain(said) || brainsLib.wantsLocal(said)) await brains.use('main');
@@ -5740,10 +5747,21 @@ async function prepLocal(cfg, messages, { main = false, explicitModel, mobile = 
       }
     }
   }
-  return { messages: finalMessages, numPredict: analysis.numPredict, memoryText, toolsText, skillsText, blocked, blockReason, pluginWarnings, stylesLocalOnly };
+  return { messages: finalMessages, department, numPredict: analysis.numPredict, memoryText, toolsText, skillsText, blocked, blockReason, pluginWarnings, stylesLocalOnly };
 }
 
 async function chatWithFallback(cfg, prepared, send, signal, streamed, onSwitch, opts) {
+  // Department output is local text only. Never retry a medical request in the cloud.
+  if (prepared.department) {
+    if (prepared.blocked) throw new Error(prepared.blockReason || 'Запрос заблокирован.');
+    const result = await duringActivity(opts?.onActivity, 'generation', () =>
+      departments.run(prepared.department, prepared.messages, { brains, ollama, signal }));
+    signal?.throwIfAborted();
+    opts?.onUsage?.(result.usage);
+    opts?.onSuccess?.({ model: prepared.department.model, local: true, text: result.text });
+    send(result.text);
+    return opts?.returnTurn ? { text: result.text, usage: result.usage, toolCalls: [] } : result.text;
+  }
   const baseMessages = Array.isArray(prepared) ? prepared : prepared.messages;
   const numPredict = Array.isArray(prepared) ? undefined : prepared.numPredict;
   let model = opts?.model || pickModel(cfg);
@@ -7261,7 +7279,8 @@ function registerIpc() {
         };
         try {
           const prepStart = Date.now();
-          const prepared = await prepLocal(cfg, messages, { main: !torState.isQuarantined() && influence.main, onActivity: activity.publish });
+          const prepared = await prepLocal(cfg, messages, { main: !torState.isQuarantined() && influence.main,
+            departmentSignal: localTurn && !voice && !torCtx ? abort.signal : null, onActivity: activity.publish });
           swapLatencyMs = Math.max(0, Date.now() - prepStart);
           const torAfterPrep = torState.isQuarantined() || messagesHaveTor(messages) || messagesHaveTor(prepared?.messages);
           if (torAfterPrep) {
@@ -7322,7 +7341,7 @@ function registerIpc() {
                 },
               },
             );
-            if (localTurn && cfg.rp !== true) {
+            if (localTurn && cfg.rp !== true && !prepared.department) {
               const desktopHarness = new ToolHarness({
                 penpotMcp: require('./penpot-mcp'),
                 dockerEngine: ensureDockerEngine(),
@@ -8901,6 +8920,7 @@ function main() {
     try { require('./altai-link').stop(); } catch {}
     try { require('./altai-lan').stop(); } catch {}
     inklingTurbo.stop('quit'); // turbo Inkling frees RTX 4060 VRAM
+    require('./departments/medgemma').stop();
     try { require('./polystrata').stop('quit'); } catch {} // fast Qwen 4 too (its server takes the engine down)
     voiceHost.stop(); // her voice frees the GPU
     comfy.stop(); // ComfyUI goes with her

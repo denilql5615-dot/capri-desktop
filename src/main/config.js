@@ -101,6 +101,7 @@ const DEFAULTS = {
   telegramToken: null,
   telegramChatId: null,
   router: true, // her router (router.js) sorts what you say and how hard; false: keywords only
+  departments: { medicine: 'medgemma' }, // local Auto: medgemma | main (Qwen) | fast (Inkling) | off
   // which engine runs Inkling: 'turbo' (llama-server, inkling-turbo.js) or 'polystrata' (polystrata.js, ~27%
   // faster on long answers; only with the engine built with token probabilities, else Turbo all the same).
   // PolyStrata by default since the night bench 2026-12-08 (64K, requant q5_k + loop-bf16)

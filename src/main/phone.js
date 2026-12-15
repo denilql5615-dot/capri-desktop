@@ -3314,6 +3314,7 @@ class PhoneBridge {
         ...(flags.effort !== undefined && { effort: flags.effort }),
         useVault: flags.btw === true ? false : flags.useVault !== false,
         mobile: true,
+        voice: Boolean(flags.voice || flags.liveCall),
         numPredict: (flags.benchPolicy?.maxPredict > 0) ? flags.benchPolicy.maxPredict : -1,
         contextParts: { systemPrompt: baseSystemPrompt, skillsText },
         ...(flags.requireVision && { requireVision: true }),
