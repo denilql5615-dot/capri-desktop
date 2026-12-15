@@ -114,6 +114,7 @@ const DEFAULTS = {
   pimMcpPort: 47824,
   webMcp: true, // her web for your agents (web-mcp.js): search and read through her browser nodes
   webMcpPort: 47825,
+  libraryIndexDir: 'D:\\Capri\\nomad\\library-index\\medicine', // pointer cards into NOMAD books (library-index.js)
   kiwixUrl: 'http://192.168.0.107:8090', // NOMAD's offline libraries on the home server (kiwix.js): the root of her knowledge
   agyAppPort: 8793, // the Antigravity app's DevTools port (agy-app.js)
   // the one rector of an ordinary /council: 'opus' | 'sol' | 'agy-neon-high' | 'web-neon', or 'auto' (the

@@ -109,6 +109,7 @@ const gemini = {
 };
 const agyApp = require('./agy-app');
 const kiwix = require('./kiwix');
+const libraryIndex = require('./library-index');
 const memoryRoot = require('./memory-root');
 const council = require('./council');
 const photo = require('./photo');
@@ -4494,6 +4495,13 @@ async function applyPhone() {
       askUser,
       openSite: (url) => launch.site(url),
       obsidianSearch: (q, { scope, exactTitle } = {}) => searchMemoryFor(q, scope, exactTitle),
+      librarySearch: (queries) => {
+        const cfg = config.load();
+        // Kiwix's own word search over the same books joins the meaning match (local copy first)
+        const fullText = (q, books) => kiwix.fromLocalFirst((url) => kiwix.search(q, { books, limit: 10, url }), cfg.kiwixUrl);
+        return libraryIndex.searchIndex(queries, { dir: cfg.libraryIndexDir, fullText });
+      },
+      libraryRead: (link) => kiwix.fromLocalFirst((url) => kiwix.read(link, { chars: 8000, url }), config.load().kiwixUrl),
       memorySave: (fact, { scope } = {}) => saveMemoryFor(fact, scope),
       saveGalleryBuffer: (buf, ext = 'png') => {
         fs.mkdirSync(galleryDir(), { recursive: true });
