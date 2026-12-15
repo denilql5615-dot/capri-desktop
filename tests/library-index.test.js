@@ -62,6 +62,7 @@ const directories = {
     { ns: 'C', mime: 'redirect', path: 'Heart_attack', title: 'Heart attack', redirect: 0 },
     { ns: 'C', mime: 'redirect', path: 'MI', title: 'MI', redirect: 1 }, // a redirect to a redirect
     { ns: 'C', mime: 'text/html', path: 'Angina', title: 'Angina', redirect: null },
+    { ns: 'C', mime: 'text/html', path: 'Heart_attack_signs', title: 'Heart attack signs', redirect: null }, // a stand-in page
   ],
   b: [
     { ns: 'C', mime: 'text/html', path: 'mi.html', title: 'Myocardial Infarction', redirect: null }, // same title: a second source
@@ -73,7 +74,7 @@ const books = [{ name: 'a_2026-01', file: 'a' }, { name: 'b_2026-01', file: 'b' 
 
 test('a title met again in a later book becomes a second source, redirects become aliases', () => {
   const cards = lib.planCards(books, { readDirectory: (f) => directories[f] });
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
   assert.deepEqual(cards[0], { t: 'Myocardial infarction', s: [[0, 'Myocardial_infarction'], [1, 'mi.html']], a: ['Heart attack', 'MI'] });
   assert.match(lib.documentOf(cards[0], 'Lead text.'), /^search_document: Myocardial infarction\nHeart attack; MI\nLead text\.$/);
 });
@@ -87,15 +88,20 @@ test('the lead skips chrome a site repeats on many pages', () => {
 });
 
 // deterministic fake vectors: each document/query lights the axes of the words it contains
-const AXES = ['heart', 'сердц', 'angina', 'battery', 'батарей'];
+const AXES = [['heart', 'сердц', 'myocard'], ['angina'], ['battery', 'батаре']]; // ru and en words share an axis
 const fakeEmbed = async (inputs) => inputs.map((s) => {
   const v = new Array(lib.DIMS).fill(0);
-  AXES.forEach((w, i) => { if (s.toLowerCase().includes(w)) v[i % 3] = 1; }); // ru and en words share an axis
+  AXES.forEach((words, i) => { if (words.some((w) => s.toLowerCase().includes(w))) v[i] = 1; });
   v[lib.DIMS - 1] = 0.1;
   const n = Math.hypot(...v);
   return v.map((x) => x / n);
 });
-const fakeFetch = async (url) => ({ ok: true, text: async () => `<p>Lead for ${decodeURIComponent(url.split('/').pop())}, a page about the heart.</p>` });
+const fakeFetch = async (url) => ({
+  ok: true,
+  text: async () => (url.endsWith('/Heart_attack_signs')
+    ? `<meta http-equiv="refresh" content="0;URL='./Myocardial_infarction#Signs_and_symptoms'" />`
+    : `<p>Lead for ${decodeURIComponent(url.split('/').pop())}, a page in the book.</p>`),
+});
 
 test('builds an index of pointers only, resumes after a stop, and finds by alias, meaning and words', async () => {
   const outDir = tmp();
@@ -106,8 +112,8 @@ test('builds an index of pointers only, resumes after a stop, and finds by alias
   assert.equal(fs.statSync(path.join(outDir, 'vectors.i8')).size, 2 * lib.DIMS);
   const embedded = [];
   const meta = await lib.buildIndex({ books, outDir, batch: 2, readDirectory, fetchImpl: fakeFetch, embed: async (x) => { embedded.push(...x); return fakeEmbed(x); } });
-  assert.equal(meta.count, 3);
-  assert.equal(embedded.length, 1, 'only the card left after the stop is encoded again');
+  assert.equal(meta.count, 4);
+  assert.equal(embedded.length, 1, 'after the stop only Button batteries is encoded: the stand-in gets no vector');
   const stored = fs.readFileSync(path.join(outDir, 'cards.jsonl'), 'utf8');
   assert.doesNotMatch(stored, /Lead for/, 'no article text is stored');
 
@@ -116,6 +122,11 @@ test('builds an index of pointers only, resumes after a stop, and finds by alias
   assert.deepEqual(byAlias.hits[0].how.sort(), ['meaning', 'title']);
   assert.equal(byAlias.hits[0].link, '/content/a_2026-01/Myocardial_infarction');
   assert.deepEqual(byAlias.hits[0].also, ['/content/b_2026-01/mi.html']);
+
+  const viaStandIn = await lib.searchIndex(['heart attack signs'], { dir: outDir, embed: fakeEmbed, isFree: async () => true });
+  assert.equal(viaStandIn.hits[0].title, 'Myocardial infarction — Signs and symptoms');
+  assert.equal(viaStandIn.hits[0].link, '/content/a_2026-01/Myocardial_infarction#Signs_and_symptoms');
+  assert.ok(!viaStandIn.hits.some((h) => h.title === 'Heart attack signs'), 'the stand-in is no card of its own');
 
   const fullText = async (q, names) => (q.includes('battery') ? [{ link: `/content/${names[1]}/battery%2Ehtml` }] : []);
   const mixed = await lib.searchIndex(['проглотил батарейку', 'swallowed battery'], { dir: outDir, embed: fakeEmbed, isFree: async () => true, fullText });
@@ -127,6 +138,24 @@ test('builds an index of pointers only, resumes after a stop, and finds by alias
   assert.deepEqual(busy.hits.map((h) => h.title), ['Myocardial infarction']);
 
   assert.equal((await lib.searchIndex('x', { dir: tmp() })).reason, 'no_index');
+});
+
+test('a stand-in found in an older index is marked without encoding, and a section link reads from its heading', async () => {
+  const dir = tmp();
+  const cards = [{ t: 'Penicillin', s: [[0, 'Penicillin']], a: [] }, { t: 'Allergic to penicillin', s: [[0, 'Allergic_to_penicillin']], a: [] }];
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ books: ['w_2026-01'], count: 2 }));
+  fs.writeFileSync(path.join(dir, 'cards.jsonl'), `${cards.map((c) => JSON.stringify(c)).join('\n')}\n`);
+  fs.writeFileSync(path.join(dir, 'vectors.i8'), Buffer.alloc(2 * lib.DIMS, 5));
+  const fetchImpl = async (url) => ({ ok: true, text: async () => (url.includes('Allergic') ? `<meta http-equiv="refresh" content="0;URL='./Penicillin#Side_effects'" />` : '<p>Penicillin is an antibiotic used for many infections.</p>') });
+  assert.deepEqual(await lib.markStandIns(dir, { fetchImpl }), { marked: 1, standIns: 1 });
+  const vectors = fs.readFileSync(path.join(dir, 'vectors.i8'));
+  assert.ok(vectors.subarray(lib.DIMS).every((x) => x === 0) && vectors[0] === 5);
+  const hit = (await lib.searchIndex('allergic to penicillin', { dir, isFree: async () => false })).hits[0];
+  assert.equal(hit.link, '/content/w_2026-01/Penicillin#Side_effects');
+
+  const text = 'Penicillin\nAn antibiotic.\nMedical uses\nMany.\nSide effects\nRash and allergy.';
+  const out = await lib.readArticle(hit.link, async () => text, 40);
+  assert.match(out, /…\nSide effects\nRash and allergy\.$/);
 });
 
 test('the library tools come with medical questions and return pointers', async () => {

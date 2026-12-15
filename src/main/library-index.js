@@ -159,6 +159,24 @@ function leadOf(html, max = LEAD_CHARS, chrome = new Set()) {
 
 const linkOf = (book, p) => `/content/${book}/${String(p).split('/').map(encodeURIComponent).join('/')}`;
 
+/**
+ * Where a stand-in page leads: some books keep "redirects to a section" as tiny HTML pages with a meta refresh
+ * ("Allergic to penicillin" → Penicillin#Side_effects). Returns the target path inside the book (with #section)
+ * or null for a real article.
+ */
+function refreshTarget(html, pagePath) {
+  const m = /<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=\s*'?([^"'>]+)/i.exec(String(html || '').slice(0, 2000));
+  if (!m) return null;
+  try {
+    const base = new URL(`zim://book/${String(pagePath).split('/').map(encodeURIComponent).join('/')}`);
+    const to = new URL(m[1].trim(), base);
+    if (to.host !== 'book') return null;
+    return decodeURIComponent(to.pathname.slice(1)) + (to.hash ? decodeURIComponent(to.hash) : '');
+  } catch {
+    return null;
+  }
+}
+
 // ---------- vectors ----------
 
 function shrink(row) {
@@ -285,7 +303,10 @@ async function buildIndex({
   }));
   const lead = async (card) => {
     const [b, p] = card.s[0];
-    return leadOf(await page(b, p), LEAD_CHARS, chrome[b]);
+    const html = await page(b, p);
+    const go = refreshTarget(html, p);
+    if (go) card.r = go; // a stand-in: its title becomes an alias of the target, it gets no vector of its own
+    return go ? '' : leadOf(html, LEAD_CHARS, chrome[b]);
   };
 
   const started = Date.now();
@@ -295,9 +316,10 @@ async function buildIndex({
     const slice = cards.slice(done, done + batch);
     const leads = [];
     for (let i = 0; i < slice.length; i += concurrency) leads.push(...await Promise.all(slice.slice(i, i + concurrency).map(lead)));
-    const vectors = await embed(slice.map((c, i) => documentOf(c, leads[i])));
-    const bytes = Buffer.alloc(slice.length * DIMS);
-    vectors.forEach((v, i) => v.forEach((x, j) => { bytes.writeInt8(Math.max(-127, Math.min(127, Math.round(x * 127))), i * DIMS + j); }));
+    const real = slice.map((c, i) => (c.r ? -1 : i)).filter((i) => i >= 0);
+    const vectors = real.length ? await embed(real.map((i) => documentOf(slice[i], leads[i]))) : [];
+    const bytes = Buffer.alloc(slice.length * DIMS); // stand-ins keep a zero vector
+    vectors.forEach((v, k) => v.forEach((x, j) => { bytes.writeInt8(Math.max(-127, Math.min(127, Math.round(x * 127))), real[k] * DIMS + j); }));
     fs.appendFileSync(cardsFile, `${slice.map((c) => JSON.stringify(c)).join('\n')}\n`);
     fs.appendFileSync(vectorsFile, bytes);
     done += slice.length;
@@ -308,6 +330,53 @@ async function buildIndex({
   fs.writeFileSync(path.join(outDir, 'meta.json'), JSON.stringify(meta, null, 2));
   fs.rmSync(progressFile, { force: true });
   return meta;
+}
+
+/**
+ * Marks stand-in pages in an existing index without encoding anything: reads each card's page from Kiwix,
+ * and a meta-refresh page gets its target in card.r and a zero vector. No GPU needed.
+ */
+async function markStandIns(dir, { kiwixUrl = 'http://127.0.0.1:8090', fetchImpl = fetch, concurrency = 16, onProgress = () => {} } = {}) {
+  const metaFile = path.join(dir, 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  const cardsFile = path.join(dir, 'cards.jsonl');
+  const cards = fs.readFileSync(cardsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const marked = [];
+  for (let i = 0; i < cards.length; i += concurrency) {
+    await Promise.all(cards.slice(i, i + concurrency).map(async (c, k) => {
+      if (c.r) return;
+      const [b, p] = c.s[0];
+      try {
+        const res = await fetchImpl(`${kiwixUrl}${linkOf(meta.books[b], p)}`, { signal: AbortSignal.timeout(20000), redirect: 'error' });
+        const go = res.ok ? refreshTarget(await res.text(), p) : null;
+        if (go) { c.r = go; marked.push(i + k); }
+      } catch {}
+    }));
+    onProgress({ done: Math.min(i + concurrency, cards.length), total: cards.length, marked: marked.length });
+  }
+  const fd = fs.openSync(path.join(dir, 'vectors.i8'), 'r+');
+  try {
+    const zero = Buffer.alloc(DIMS);
+    for (const i of marked) fs.writeSync(fd, zero, 0, DIMS, i * DIMS);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.writeFileSync(cardsFile, `${cards.map((c) => JSON.stringify(c)).join('\n')}\n`);
+  meta.standIns = cards.filter((c) => c.r).length;
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+  return { marked: marked.length, standIns: meta.standIns };
+}
+
+/** An article's text for the model; a #section link starts at that section's heading. */
+async function readArticle(link, read, chars = 8000) {
+  const [page, section = ''] = String(link || '').split('#');
+  if (!section) return read(page, chars);
+  const text = await read(page, 400000);
+  let heading = section;
+  try { heading = decodeURIComponent(section); } catch {}
+  heading = heading.replace(/_/g, ' ').trim();
+  const at = heading ? text.search(new RegExp(`(^|\\n|\\s)${heading.replace(/[.*+?^${}()|[\]\\]/g, '\\// ---------- search ----------')}\\s*(\\n|$)`, 'i')) : -1;
+  return at > 0 ? `${text.slice(0, 600).trim()}\n…\n${text.slice(at, at + chars).trim()}` : text.slice(0, chars);
 }
 
 // ---------- search ----------
@@ -326,13 +395,37 @@ function loadIndex(dir) {
   const raw = fs.readFileSync(path.join(dir, 'vectors.i8'));
   const vectors = new Int8Array(raw.buffer, raw.byteOffset, Math.min(raw.length, cards.length * DIMS));
   const keys = new Map();
+  const anchors = new Map(); // key → #section, for titles that came from a stand-in
+  const byPath = new Map();
   cards.forEach((c, i) => {
+    if (c.r) return;
+    c.s.forEach(([b, p]) => byPath.set(`${b}\t${p}`, i));
     for (const s of [c.t, ...c.a]) {
       const k = keyOf(s);
       if (k && !keys.has(k)) keys.set(k, i);
     }
   });
-  const index = { meta, cards, vectors, keys, count: Math.min(cards.length, Math.floor(vectors.length / DIMS)) };
+  cards.forEach((c, i) => {
+    if (!c.r) return;
+    const [b] = c.s[0];
+    const [to, section = ''] = c.r.split('#');
+    let target = byPath.get(`${b}\t${to}`);
+    if (target === undefined) { // the target is no card here: keep the stand-in, aimed at the real page
+      c.s = [[b, to]];
+      c.f = section;
+      delete c.r;
+      target = i;
+    } else {
+      c.go = target;
+    }
+    for (const s of [c.t, ...c.a]) {
+      const k = keyOf(s);
+      if (!k || keys.has(k)) continue;
+      keys.set(k, target);
+      if (section) anchors.set(k, section);
+    }
+  });
+  const index = { meta, cards, vectors, keys, anchors, count: Math.min(cards.length, Math.floor(vectors.length / DIMS)) };
   loaded.set(dir, { mtime: stat.mtimeMs, index });
   return index;
 }
@@ -383,16 +476,22 @@ async function searchIndex(queries, {
   if (!list.length) return { ok: true, hits: [] };
   const books = index.meta.books;
   const fused = new Map(); // card → { score, how:Set }
-  const vote = (i, rank, how) => {
-    const f = fused.get(i) || { score: 0, how: new Set() };
+  const vote = (i, rank, how, section = '') => {
+    if (index.cards[i].go !== undefined) {
+      if (how === 'meaning') return; // a stand-in's zero vector says nothing
+      i = index.cards[i].go;
+    }
+    const f = fused.get(i) || { score: 0, how: new Set(), section: '' };
+    if (section && !f.section) f.section = section;
     f.score += 1 / (60 + rank) + (how === 'title' ? 0.02 : 0); // an exact title/alias is the surest pointer
     f.how.add(how);
     fused.set(i, f);
   };
 
   for (const q of list) {
-    const exact = index.keys.get(keyOf(q));
-    if (exact !== undefined) vote(exact, 0, 'title');
+    const k = keyOf(q);
+    const exact = index.keys.get(k);
+    if (exact !== undefined) vote(exact, 0, 'title', index.anchors.get(k));
   }
   let meaning = await isFree();
   if (meaning) {
@@ -418,7 +517,12 @@ async function searchIndex(queries, {
   const hits = [...fused].sort((a, b) => b[1].score - a[1].score).slice(0, limit).map(([i, f]) => {
     const c = index.cards[i];
     const [[b, p], ...rest] = c.s;
-    return { title: c.t, link: linkOf(books[b], p), book: books[b], also: rest.map(([bb, pp]) => linkOf(books[bb], pp)), how: [...f.how] };
+    const section = f.section || c.f || '';
+    return {
+      title: c.t + (section ? ` — ${section.replace(/_/g, ' ')}` : ''),
+      link: linkOf(books[b], p) + (section ? `#${encodeURIComponent(section)}` : ''),
+      book: books[b], also: rest.map(([bb, pp]) => linkOf(books[bb], pp)), how: [...f.how],
+    };
   });
   return { ok: true, meaning, hits };
 }
@@ -426,5 +530,5 @@ async function searchIndex(queries, {
 module.exports = {
   MODEL, DIMS, MEDICAL_BOOKS,
   readZimDirectory, shortName, pickBooks, keyOf, paragraphsOf, siteChrome, leadOf, linkOf, planCards, documentOf,
-  ollamaEmbed, embedderFree, buildIndex, loadIndex, searchIndex,
+  refreshTarget, readArticle, ollamaEmbed, embedderFree, buildIndex, markStandIns, loadIndex, searchIndex,
 };

@@ -4501,7 +4501,7 @@ async function applyPhone() {
         const fullText = (q, books) => kiwix.fromLocalFirst((url) => kiwix.search(q, { books, limit: 10, url }), cfg.kiwixUrl);
         return libraryIndex.searchIndex(queries, { dir: cfg.libraryIndexDir, fullText });
       },
-      libraryRead: (link) => kiwix.fromLocalFirst((url) => kiwix.read(link, { chars: 8000, url }), config.load().kiwixUrl),
+      libraryRead: (link) => libraryIndex.readArticle(link, (l, chars) => kiwix.fromLocalFirst((url) => kiwix.read(l, { chars, url }), config.load().kiwixUrl)),
       memorySave: (fact, { scope } = {}) => saveMemoryFor(fact, scope),
       saveGalleryBuffer: (buf, ext = 'png') => {
         fs.mkdirSync(galleryDir(), { recursive: true });

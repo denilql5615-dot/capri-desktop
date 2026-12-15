@@ -3,6 +3,7 @@
 
 // Builds the pointer index over NOMAD books (see src/main/library-index.js). Resumable: run it again after a stop.
 //   node scripts/build-library-index.js [--books mdwiki_en_all,nhs.uk_en_medicines] [--out DIR] [--zim DIR] [--cpu]
+//   node scripts/build-library-index.js --mark-stand-ins [--out DIR]   (an older index: stand-in pages → aliases)
 //   node scripts/build-library-index.js --query "боль в груди отдаёт в руку|chest pain radiating to arm|angina" [--out DIR]
 
 const path = require('node:path');
@@ -25,6 +26,16 @@ const outDir = arg('out', 'D:\\Capri\\nomad\\library-index\\medicine');
     const fullText = (q, books) => kiwix.search(q, { books, limit: 10, url: kiwix.LOCAL_URL });
     const res = await lib.searchIndex(query.split('|'), { dir: outDir, limit: Number(arg('limit', 6)), isFree: async () => true, fullText });
     console.log(JSON.stringify({ ms: Date.now() - t, ...res }, null, 2));
+    return;
+  }
+  if (has('mark-stand-ins')) {
+    let last = 0;
+    const res = await lib.markStandIns(outDir, { onProgress: ({ done, total, marked }) => {
+      if (Date.now() - last < 15000 && done < total) return;
+      last = Date.now();
+      console.log(`${done}/${total} · заглушек: ${marked}`);
+    } });
+    console.log('готово:', JSON.stringify(res));
     return;
   }
   const wanted = arg('books') ? arg('books').split(',') : lib.MEDICAL_BOOKS;
