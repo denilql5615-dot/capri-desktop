@@ -67,8 +67,13 @@ test('restore Inkling on success, failure and cancellation', async (t) => {
       return { text: 'ok' };
     });
     const result = run(dept, messages, f);
-    if (error) await assert.rejects(result, error);
-    else assert.equal((await result).text, 'ok');
+    if (error?.name === 'AbortError') await assert.rejects(result, error);
+    else if (error) {
+      const fallback = await result; // the department failed: Inkling answers, the reason is shown
+      assert.equal(fallback.departmentError, 'RAM');
+      assert.match(fallback.text, /^_\(Медотдел не ответил: RAM\. Отвечаю сама\.\)_\n\n/);
+      assert.ok(fallback.text.endsWith(f.brains.fast));
+    } else assert.equal((await result).text, 'ok');
     assert.deepEqual(f.events, [f.brains.fast, 'park', f.brains.fast]);
     assert.equal(f.brains.current(), f.brains.fast);
     assert.equal(f.brains.visionRunning, false);

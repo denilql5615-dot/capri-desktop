@@ -74,7 +74,7 @@ async function generate(messages, signal) {
     if (!res.ok) throw new Error(`Ошибка MedGemma (HTTP ${res.status}).`);
     const { choices, usage } = await res.json();
     const text = choices?.[0]?.message?.content?.trim();
-    if (!text || choices[0].finish_reason !== 'stop') throw new Error('MedGemma не завершила ответ.');
+    if (!text || choices[0].finish_reason !== 'stop') throw new Error(`MedGemma не завершила ответ (${choices?.[0]?.finish_reason || 'пусто'}, ${usage?.completion_tokens ?? '?'} токенов)`);
     return { text, usage: { model, promptTokens: usage?.prompt_tokens, evalTokens: usage?.completion_tokens, numCtx: 8192 } };
   } catch (error) {
     active.throwIfAborted();

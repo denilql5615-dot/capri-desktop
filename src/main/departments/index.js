@@ -87,16 +87,27 @@ async function run(department, messages, { brains, ollama, signal }) {
     const asked = urgent ? withRules(messages, URGENT_RULES) : messages;
     return brains.withModel(model, () => ollama.chatTurn({ model, messages: asked, numPredict: urgent ? 700 : 2048 }, undefined, signal), signal);
   }
-  if (!medgemma.available()) throw new Error('Модель медицинского отдела не установлена.');
-  const context = textContext(messages);
-  return brains.withModel(model, async () => {
-    try {
-      return await ollama.withSpecialist(() => medgemma.generate(context, signal));
-    } finally {
-      brains.forget();
-      await ollama.warm(brains.fast, -1);
-    }
-  }, signal);
+  try {
+    if (!medgemma.available()) throw new Error('модель медицинского отдела не установлена');
+    const context = textContext(messages);
+    return await brains.withModel(model, async () => {
+      try {
+        return await ollama.withSpecialist(() => medgemma.generate(context, signal));
+      } finally {
+        brains.forget();
+        await ollama.warm(brains.fast, -1);
+      }
+    }, signal);
+  } catch (error) {
+    // a medical question never ends in an error message: the department failing (RAM guard, a cut answer,
+    // no model) leaves the answer to Inkling, as before the department; stopping the turn still stops it
+    signal?.throwIfAborted();
+    if (error?.name === 'AbortError') throw error;
+    const fast = brains.fast;
+    const turn = await brains.withModel(fast, () => ollama.chatTurn({ model: fast, messages, numPredict: 2048 }, undefined, signal), signal);
+    const why = String(error?.message || error).replace(/\.$/, '');
+    return { ...turn, text: `_(Медотдел не ответил: ${why}. Отвечаю сама.)_\n\n${String(turn?.text || '')}`, departmentError: why };
+  }
 }
 
 module.exports = { route, run, textContext, redFlagsOf, URGENT_RULES };
