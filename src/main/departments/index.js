@@ -95,7 +95,9 @@ async function run(department, messages, { brains, ollama, signal }) {
         return await ollama.withSpecialist(() => medgemma.generate(context, signal));
       } finally {
         brains.forget();
-        await ollama.warm(brains.fast, -1);
+        // Inkling comes back in the background: the answer is shown now, not after her reload (2026-12-17 live:
+        // waiting for it added to every medical turn); the engine queues her start behind MedGemma's stop
+        Promise.resolve(ollama.warm(brains.fast, -1)).catch(() => {});
       }
     }, signal);
   } catch (error) {
