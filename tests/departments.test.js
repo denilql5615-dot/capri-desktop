@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Brains } = require('../src/main/brains');
-const { route, run, textContext } = require('../src/main/departments');
+const { route, run, textContext, redFlagsOf, URGENT_RULES } = require('../src/main/departments');
 const medgemma = require('../src/main/departments/medgemma');
 const engine = require('../src/main/ollama');
 
@@ -130,4 +130,54 @@ test('only send text to our own server, return usage and await shutdown', async 
   assert.equal(result.usage.evalTokens, 2);
   assert.equal(calls, 1);
   assert.equal(closed, true);
+});
+
+test('emergency signs are found in code, in everyday words', () => {
+  const cases = {
+    'у меня сильно давит в груди и отдаёт в руку': 'chest_pain',
+    'боль в груди уже полчаса': 'chest_pain',
+    'мама задыхается, что делать': 'breathing',
+    'не могу дышать после укуса осы': 'breathing',
+    'после орехов отекает горло': 'swelling',
+    'у папы перекосило лицо и речь невнятная': 'stroke',
+    'друг потерял сознание и не приходит в себя': 'unconscious',
+    'у ребёнка судороги': 'seizure',
+    'кровь не останавливается уже 20 минут': 'bleeding',
+    'выпил целую пачку таблеток парацетамола': 'poisoning',
+    'ребёнок проглотил батарейку': 'poisoning',
+    'не хочу больше жить': 'self_harm',
+  };
+  for (const [text, id] of Object.entries(cases)) assert.ok(redFlagsOf(text).includes(id), text);
+});
+
+test('reference questions and ordinary complaints are not emergencies', () => {
+  for (const text of ['что такое инфаркт и как он развивается', 'расскажи про инсульт у пожилых',
+    'как понять результат анализа крови?', 'болит голова второй день', 'какие таблетки от изжоги бывают',
+    'грудная клетка какие мышцы качать', 'отравление в игре сломано', '']) {
+    assert.deepEqual(redFlagsOf(text), [], text);
+  }
+});
+
+test('an emergency answers at once on Inkling with the urgent rules, no classifier, no MedGemma', async () => {
+  const f = fixture();
+  f.said = 'у меня сильная боль в груди и трудно дышать';
+  const turn = [{ role: 'system', content: 'persona' }, { role: 'user', content: f.said }];
+  f.messages = turn;
+  let asked;
+  f.ollama.chatTurn = async ({ model, messages: sent }) => { asked = sent; return { text: model }; };
+  const dept = await route(f);
+  assert.equal(dept.level, 3);
+  assert.deepEqual(dept.redFlags, ['chest_pain', 'breathing']);
+  assert.equal(dept.model, f.brains.fast);
+  assert.deepEqual(f.events, []); // the classifier was not asked
+  assert.equal((await run(dept, turn, f)).text, f.brains.fast);
+  assert.equal(asked.filter((m) => m.role === 'system').length, 1);
+  assert.ok(asked[0].content.startsWith('persona') && asked[0].content.includes(URGENT_RULES));
+  assert.ok(!f.events.includes('park'));
+});
+
+test('a medical question without emergency signs goes to the department at level 2', async () => {
+  const dept = await route(fixture());
+  assert.equal(dept.level, 2);
+  assert.deepEqual(dept.redFlags, []);
 });
