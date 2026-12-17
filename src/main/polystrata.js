@@ -49,6 +49,12 @@ const QWEN_PROFILE = process.env.CAPRI_POLY_QWEN_EXPERT_PROFILE
   || path.join(ROOT, QWEN_HERETIC_ACTIVE ? 'gsq-heretic-experts.bin' : 'iq2-8k-experts.bin');
 const INKLING_GGUF = process.env.CAPRI_INKLING_TURBO_GGUF || 'D:\\Capri\\models\\test\\inkling_gsq\\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ2_S.gguf';
 const INKLING_PROFILE_FILE = process.env.CAPRI_POLY_INKLING_EXPERT_PROFILE || path.join(ROOT, 'inkling-iq2-local-profile.txt');
+// MedGemma 2 26B-A4B (Gemma 4 inside), the medical department's consultant, Unsloth UD-IQ3_S (Danyal 2026-12-17: the light
+// file on PolyStrata, off Ollama). Measured 2026-12-17 on this PC with the usual apps open: ready in 14 s, 35 tok/s,
+// free RAM never under 11 GiB (Q4_K_XL on Ollama's llama-server hit the 2 GiB guard). Its tokenizer was taken from the
+// GGUF with tools/strata_tokenizer.py; the expert profile is learned by the engine as it answers.
+const MEDGEMMA_GGUF = process.env.CAPRI_POLY_MEDGEMMA_GGUF || 'D:\\Capri\\models\\MedGemma-2-26B-A4B\\medgemma-2-26B-A4B-it-UD-IQ3_S.gguf';
+const MEDGEMMA_PROFILE = path.join(ROOT, 'medgemma-iq3s-profile.txt');
 
 // Heretic uses nvfp4; the older IQ2 fallback keeps its original KV profiles.
 const SPECS = Object.freeze({
@@ -90,6 +96,17 @@ const SPECS = Object.freeze({
       // the model takes 1M (24 layers, most with a 1024-token sliding window); 256K tested filled to 98%
       '256k': { id: '256k', ctx: 262144, args: ['--kv', 'q4_0'] },
     },
+  },
+  medgemma: {
+    arch: 'gemma4',
+    model: MEDGEMMA_GGUF,
+    files: [MEDGEMMA_GGUF],
+    tokenizer: path.join(ROOT, 'medgemma-tokenizer', 'tokenizer'),
+    modelName: 'medgemma-2-26b-a4b',
+    // 2 GiB of experts held in RAM, the rest left in the file cache for other programs (--ram-experts-mib)
+    tail: ['--no-draft', '--expert-profile', MEDGEMMA_PROFILE, '--threads', '8', '--vram-reserve-mib', '1536',
+      '--ram-experts-mib', '2048'],
+    profiles: { '8k': { id: '8k', ctx: 8192, args: [] } },
   },
 });
 // Bench and trials (scripts/bench-6models-live.js): Inkling's window and extra engine flags, e.g.
@@ -359,7 +376,8 @@ function ensure(options) {
 }
 
 async function ensureEngine({ spec = 'qwen', model, onBeforeStart, messages = null } = {}) {
-  const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model)) : inklingProfile();
+  const prof = spec === 'qwen' ? (messages ? fitQwen(profileFor(model), messages) : profileFor(model))
+    : spec === 'medgemma' ? SPECS.medgemma.profiles['8k'] : inklingProfile();
   const key = `${spec}:${prof.id}${spec === 'qwen' && qwenLoop() ? ':loop3' : ''}`;
   if (isRunning() && activeKey === key && await healthy()) {
     touchIdle();
@@ -466,7 +484,7 @@ function parseArgs(raw) {
   try { return JSON.parse(s); } catch { return { _raw: s }; }
 }
 
-const label = (spec) => (spec === 'inkling' ? 'Inkling (PolyStrata)' : 'Qwen 4 (PolyStrata)');
+const label = (spec) => (spec === 'inkling' ? 'Inkling (PolyStrata)' : spec === 'medgemma' ? 'MedGemma (PolyStrata)' : 'Qwen 4 (PolyStrata)');
 
 /** One streamed turn: { text, thinking, toolCalls, usage } — the shape ollama.chatTurn returns. */
 
@@ -528,7 +546,7 @@ async function chatTurn({ spec = 'qwen', model, messages, tools = null, numPredi
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: maxTokens,
-      temperature: hasTools ? 0.35 : (inkling ? 0.75 : 0.85),
+      temperature: hasTools ? 0.35 : (inkling ? 0.75 : spec === 'medgemma' ? 0.2 : 0.85),
       reasoning_effort: effort,
       ...(hasTools ? { tools } : {}),
     }),

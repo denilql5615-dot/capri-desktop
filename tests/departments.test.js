@@ -106,35 +106,26 @@ test('older turns can be dropped, never the latest question or system rules', ()
   assert.throws(() => textContext([system, long]), /слишком длинный/);
 });
 
-test('only send text to our own server, return usage and await shutdown', async (t) => {
-  const { EventEmitter } = require('node:events');
-  let alias, closed, calls = 0;
-  t.mock.method(require('node:fs'), 'existsSync', () => true);
-  t.mock.method(require('node:child_process'), 'spawn', (_bin, args) => {
-    alias = args[args.indexOf('--alias') + 1];
-    closed = false;
-    const proc = new EventEmitter();
-    proc.exitCode = null;
-    proc.kill = () => setImmediate(() => { closed = true; proc.emit('close', 0); });
-    return proc;
-  });
-  let own = false;
-  t.mock.method(global, 'fetch', async (url, opts) => {
-    if (url.endsWith('/models')) return Response.json({ data: [{ id: own ? alias : 'other' }] });
-    calls++;
-    assert.deepEqual(JSON.parse(opts.body).messages, messages);
-    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
-      usage: { prompt_tokens: 40, completion_tokens: 2 } });
-  });
-  await assert.rejects(medgemma.generate(messages), /Неожиданная модель/);
-  assert.equal(closed, true);
-  assert.equal(calls, 0);
-  own = true;
+test('MedGemma runs on PolyStrata: text only, a cut answer is refused, stopping passes through', async (t) => {
+  const polystrata = require('../src/main/polystrata');
+  t.mock.method(polystrata, 'available', (spec) => spec === 'medgemma');
+  let asked;
+  const turn = (text, doneReason = 'stop') => async (opts, _delta, signal) => {
+    asked = { opts, signal };
+    signal?.throwIfAborted();
+    return { text, usage: { evalTokens: 7, doneReason } };
+  };
+  t.mock.method(polystrata, 'chatTurn', turn('  ok  '));
   const result = await medgemma.generate(messages);
   assert.equal(result.text, 'ok');
-  assert.equal(result.usage.evalTokens, 2);
-  assert.equal(calls, 1);
-  assert.equal(closed, true);
+  assert.equal(result.usage.model, medgemma.model);
+  assert.equal(asked.opts.spec, 'medgemma');
+  assert.deepEqual(asked.opts.messages, messages);
+  polystrata.chatTurn.mock.mockImplementation(turn('half', 'length'));
+  await assert.rejects(medgemma.generate(messages), /не завершила ответ \(length, 7 токенов\)/);
+  polystrata.chatTurn.mock.mockImplementation(turn(''));
+  await assert.rejects(medgemma.generate(messages), /не завершила ответ/);
+  await assert.rejects(medgemma.generate(messages, AbortSignal.abort()), { name: 'AbortError' });
 });
 
 test('emergency signs are found in code, in everyday words', () => {
