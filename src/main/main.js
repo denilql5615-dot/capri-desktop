@@ -110,6 +110,7 @@ const gemini = {
 const agyApp = require('./agy-app');
 const kiwix = require('./kiwix');
 const libraryIndex = require('./library-index');
+const geminiInbox = require('./gemini-inbox');
 const memoryRoot = require('./memory-root');
 const council = require('./council');
 const photo = require('./photo');
@@ -8805,6 +8806,8 @@ function main() {
     // 2.7c: memory slices at 09:00 and 21:00 (a missed slot runs once on the next tick); rclone status for the panel.
     ensureRcloneDrive().status().catch(() => {});
     setInterval(() => ensureMemorySlices().tick().catch((err) => console.warn('[capri] memory slice:', err.message)), 60 * 1000);
+    // Gemini Exporter inbox (_inbox/gemini) -> one note per chat in GENESIS/Из Gemini, 4 times a day
+    geminiInbox.start({ vaultRoot: () => vaultRootDir(), log: (m) => console.log(m) });
     // 2.8: limits of all cloud models; each source keeps its own pace (quota-hub.js INTERVAL_MS)
     setInterval(() => ensureQuotaHub().refresh().catch((err) => console.warn('[capri] quotas:', err.message)), 60 * 1000);
     setInterval(() => pollTelegramTick().catch((err) => console.warn('[capri] telegram poll:', err.message)), 15 * 1000);

@@ -1,0 +1,77 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { importInbox, chatIdOf } = require('../src/main/gemini-inbox');
+
+const exportMd = (id, title, updated, text) => `---\ntitle: ${JSON.stringify(title)}\nid: ${JSON.stringify(id)}\nprovider: "gemini"\nupdated: ${JSON.stringify(updated)}\ntags:\n  - gemini-export\n---\n\n# ${title}\n\n## 👤 You\n\n${text}\n`;
+
+function vault() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-inbox-'));
+  fs.mkdirSync(path.join(root, '_inbox', 'gemini'), { recursive: true });
+  return root;
+}
+const put = (root, name, body) => fs.writeFileSync(path.join(root, '_inbox', 'gemini', name), body);
+
+test('one chat becomes one note, a rerun changes nothing', () => {
+  const root = vault();
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'hello'));
+  const first = importInbox(root);
+  assert.strictEqual(first.created.length, 1);
+  const again = importInbox(root);
+  assert.deepStrictEqual([again.created.length, again.updated.length, again.unchanged], [0, 0, 1]);
+  const note = fs.readFileSync(path.join(root, first.created[0]), 'utf8');
+  assert.match(note, /gemini_id: "0123456789aaaaaa"/);
+  assert.match(note, /hello/);
+});
+
+test('a newer export updates the same note, even after a rename of the chat', () => {
+  const root = vault();
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'v1'));
+  const [file] = importInbox(root).created;
+  put(root, 'Renamed_aaaaaa.md', exportMd('0123456789aaaaaa', 'Renamed', '2026-12-19T12:00:00Z', 'v2'));
+  const r = importInbox(root);
+  assert.deepStrictEqual(r.created, []);
+  assert.deepStrictEqual(r.updated, [file]);
+  assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /v2/);
+});
+
+test('an older export never overwrites a newer note', () => {
+  const root = vault();
+  put(root, 'New_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T12:00:00Z', 'new'));
+  const [file] = importInbox(root).created;
+  fs.rmSync(path.join(root, '_inbox', 'gemini', 'New_aaaaaa.md'));
+  put(root, 'Old_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-18T12:00:00Z', 'old'));
+  importInbox(root);
+  assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /new/);
+});
+
+test('a note from the old WebView pull is matched by its chat URL', () => {
+  const root = vault();
+  const oldDir = path.join(root, 'GENESIS', 'Из Gemini', 'acc', 'chats');
+  fs.mkdirSync(oldDir, { recursive: true });
+  const oldFile = path.join(oldDir, 'old.md');
+  fs.writeFileSync(oldFile, '---\nurl: "https://gemini.google.com/u/0/app/0123456789aaaaaa"\nupdated: "2026-12-14T08:00:00Z"\n---\nold body\n');
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'fresh'));
+  const r = importInbox(root);
+  assert.deepStrictEqual(r.created, []);
+  assert.strictEqual(r.updated.length, 1);
+  assert.match(fs.readFileSync(oldFile, 'utf8'), /fresh/);
+});
+
+test('files without a chat id or from another provider are skipped; inbox is kept', () => {
+  const root = vault();
+  put(root, 'note.md', '# no front matter');
+  put(root, 'gpt.md', '---\nid: "abcdefabcdef1234"\nprovider: "chatgpt"\n---\nx');
+  const r = importInbox(root);
+  assert.strictEqual(r.skipped.length, 2);
+  assert.strictEqual(fs.readdirSync(path.join(root, '_inbox', 'gemini')).length, 2);
+});
+
+test('chatIdOf reads id, gemini_id or the url', () => {
+  assert.strictEqual(chatIdOf({ id: 'ABCDEF0123456789' }), 'abcdef0123456789');
+  assert.strictEqual(chatIdOf({ url: 'https://gemini.google.com/app/abcdef0123456789?x' }), 'abcdef0123456789');
+  assert.strictEqual(chatIdOf({ id: 'not-an-id' }), '');
+});

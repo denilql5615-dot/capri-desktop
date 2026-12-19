@@ -1,0 +1,157 @@
+'use strict';
+// Gemini Exporter inbox -> Obsidian notes.
+// The browser extension (Live Save) writes one Markdown file per Gemini chat into
+// <vault>/_inbox/gemini. This module turns each of them into one note under
+// <vault>/GENESIS/Из Gemini/exporter, keyed by the chat id: a chat that already has a
+// note (made by this module, or by the old WebView pull, whose note carries the chat
+// URL) is updated in place, never duplicated. Inbox files are never deleted.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const INBOX_REL = path.join('_inbox', 'gemini');
+const NOTES_REL = path.join('GENESIS', 'Из Gemini');
+const NEW_NOTES_SUB = 'exporter';
+const RUN_EVERY_MS = 6 * 60 * 60 * 1000; // 4 times a day
+const FIRST_RUN_DELAY_MS = 2 * 60 * 1000;
+
+function splitFrontmatter(text) {
+  const src = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(src);
+  if (!m) return { meta: {}, body: src };
+  const meta = {};
+  for (const line of m[1].split('\n')) {
+    const kv = /^([A-Za-z][\w-]*)\s*:\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    let v = kv[2].trim();
+    if (/^".*"$/.test(v)) { try { v = JSON.parse(v); } catch { v = v.slice(1, -1); } }
+    else if (/^'.*'$/.test(v)) v = v.slice(1, -1);
+    meta[kv[1]] = v;
+  }
+  return { meta, body: src.slice(m[0].length) };
+}
+
+function chatIdOf(meta) {
+  const id = String(meta.gemini_id || meta.id || '').trim().toLowerCase();
+  if (/^[0-9a-f]{8,64}$/.test(id)) return id;
+  const url = /\/app\/([0-9a-f]{8,64})/i.exec(String(meta.url || ''));
+  return url ? url[1].toLowerCase() : '';
+}
+
+function listMd(dir) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  const out = [];
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...listMd(full));
+    else if (e.isFile() && /\.md$/i.test(e.name)) out.push(full);
+  }
+  return out;
+}
+
+function indexNotes(notesDir) {
+  const byId = new Map();
+  for (const file of listMd(notesDir)) {
+    let meta;
+    try { ({ meta } = splitFrontmatter(fs.readFileSync(file, 'utf8'))); } catch { continue; }
+    const id = chatIdOf(meta);
+    if (id && !byId.has(id)) byId.set(id, file);
+  }
+  return byId;
+}
+
+function safeName(title, id) {
+  const clean = String(title || 'Без названия')
+    .replace(/[\\/:*?"<>|#^[\]\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 80).replace(/[. ]+$/, '') || 'Без названия';
+  return `${clean} (${id.slice(-6)}).md`;
+}
+
+const q = (v) => JSON.stringify(String(v));
+
+function renderNote({ meta, body, id, sourceName }) {
+  const title = meta.title || 'Без названия';
+  const lines = [
+    '---',
+    `title: ${q(title)}`,
+    `gemini_id: ${q(id)}`,
+    `url: ${q(`https://gemini.google.com/app/${id}`)}`,
+    'source: "gemini-exporter"',
+    `inbox_file: ${q(sourceName)}`,
+  ];
+  if (meta.date) lines.push(`created: ${q(meta.date)}`);
+  if (meta.updated) lines.push(`updated: ${q(meta.updated)}`);
+  lines.push('tags:', '  - gemini', '---', '');
+  return `${lines.join('\n')}\n${body.replace(/^\n+/, '').trimEnd()}\n`;
+}
+
+const hash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : 0; };
+
+function importInbox(vaultRoot, { now = () => new Date() } = {}) {
+  const inboxDir = path.join(vaultRoot, INBOX_REL);
+  const notesDir = path.join(vaultRoot, NOTES_REL);
+  const report = { at: now().toISOString(), created: [], updated: [], unchanged: 0, skipped: [], errors: [] };
+  const files = listMd(inboxDir).sort();
+  if (!files.length) return report;
+  const byId = indexNotes(notesDir);
+  for (const file of files) {
+    const sourceName = path.relative(inboxDir, file).replace(/\\/g, '/');
+    try {
+      const { meta, body } = splitFrontmatter(fs.readFileSync(file, 'utf8'));
+      const id = chatIdOf(meta);
+      if (!id || (meta.provider && meta.provider !== 'gemini')) { report.skipped.push(sourceName); continue; }
+      const text = renderNote({ meta, body, id, sourceName });
+      const existing = byId.get(id);
+      if (existing) {
+        const old = fs.readFileSync(existing, 'utf8');
+        if (hash(old) === hash(text)) { report.unchanged += 1; continue; }
+        const oldMeta = splitFrontmatter(old).meta;
+        // Never replace a newer note with an older export of the same chat.
+        if (time(oldMeta.updated) > time(meta.updated)) { report.unchanged += 1; continue; }
+        fs.writeFileSync(existing, text, 'utf8');
+        report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));
+      } else {
+        const dir = path.join(notesDir, NEW_NOTES_SUB);
+        fs.mkdirSync(dir, { recursive: true });
+        const target = path.join(dir, safeName(meta.title, id));
+        fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+        byId.set(id, target);
+        report.created.push(path.relative(vaultRoot, target).replace(/\\/g, '/'));
+      }
+    } catch (e) {
+      report.errors.push(`${sourceName}: ${e.message}`);
+    }
+  }
+  return report;
+}
+
+// In-app schedule: shortly after start, then every 6 hours.
+function start({ vaultRoot, log = () => {} }) {
+  const run = () => {
+    try {
+      const root = typeof vaultRoot === 'function' ? vaultRoot() : vaultRoot;
+      if (!root || !fs.existsSync(path.join(root, INBOX_REL))) return;
+      const r = importInbox(root);
+      if (r.created.length || r.updated.length || r.errors.length) {
+        log(`[gemini-inbox] +${r.created.length} ~${r.updated.length} =${r.unchanged} !${r.errors.length}`);
+      }
+    } catch (e) { log(`[gemini-inbox] ${e.message}`); }
+  };
+  const first = setTimeout(run, FIRST_RUN_DELAY_MS);
+  const every = setInterval(run, RUN_EVERY_MS);
+  first.unref?.(); every.unref?.();
+  return () => { clearTimeout(first); clearInterval(every); };
+}
+
+module.exports = { importInbox, start, splitFrontmatter, chatIdOf, safeName, INBOX_REL, NOTES_REL };
+
+if (require.main === module) {
+  const i = process.argv.indexOf('--vault');
+  const vault = i > 0 ? process.argv[i + 1] : 'D:\\Obsidian\\C.A.P.R.I';
+  const r = importInbox(vault);
+  process.stdout.write(`${JSON.stringify(r)}\n`);
+  process.exitCode = r.errors.length ? 1 : 0;
+}
