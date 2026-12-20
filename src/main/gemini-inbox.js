@@ -121,6 +121,26 @@ function assertNotRedirected(vaultRoot, target) {
   }
 }
 
+// The note is first written in full to a temporary file next to it (not .md, so neither
+// Obsidian nor indexNotes sees it), flushed to disk, and only then put in place. A failed
+// write leaves the old note as it was and no temporary file behind.
+// replace: the target is swapped by rename (this also cuts a hard link instead of writing
+// through it). Otherwise the target must not exist: link fails with EEXIST, like 'wx'.
+function writeNote(target, text, { replace }) {
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    const fd = fs.openSync(tmp, 'wx');
+    try {
+      fs.writeFileSync(fd, text, 'utf8');
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    if (replace) fs.renameSync(tmp, target);
+    else fs.linkSync(tmp, target);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
+}
+
 const hash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : 0; };
 
@@ -163,7 +183,7 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         // Never replace a newer note with an older export of the same chat.
         if (time(oldMeta.updated) > time(meta.updated)) { report.unchanged += 1; continue; }
         assertNotRedirected(vaultRoot, existing);
-        fs.writeFileSync(existing, text, 'utf8');
+        writeNote(existing, text, { replace: true });
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));
       } else {
         const dir = path.join(notesDir, NEW_NOTES_SUB);
@@ -171,14 +191,14 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         fs.mkdirSync(dir, { recursive: true });
         assertNotRedirected(vaultRoot, dir);
         // Short name first; if another chat already took it (same title, same last 6 id
-        // characters), the full id makes the name unique. 'wx' never overwrites a file.
+        // characters), the full id makes the name unique. A new note never overwrites a file.
         let target = path.join(dir, safeName(meta.title, id));
         try {
-          fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+          writeNote(target, text, { replace: false });
         } catch (e) {
           if (e.code !== 'EEXIST') throw e;
           target = path.join(dir, safeName(meta.title, id, { fullId: true }));
-          fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+          writeNote(target, text, { replace: false });
         }
         byId.set(id, target);
         report.created.push(path.relative(vaultRoot, target).replace(/\\/g, '/'));

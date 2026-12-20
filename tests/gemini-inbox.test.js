@@ -166,3 +166,49 @@ test('an export of another service with a look-alike url does not touch a Gemini
   assert.deepStrictEqual([r.updated.length, r.skipped], [0, ['other.md']]);
   assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /gemini text/);
 });
+
+test('a failed update leaves the old note whole and no temporary file behind', () => {
+  const root = vault();
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'v1'));
+  const [file] = importInbox(root).created;
+  const before = fs.readFileSync(path.join(root, file), 'utf8');
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T12:00:00Z', 'v2'));
+  for (const name of ['fsyncSync', 'renameSync']) {
+    const real = fs[name];
+    fs[name] = () => { throw Object.assign(new Error(`${name} failed`), { code: 'EIO' }); };
+    let r;
+    try { r = importInbox(root); } finally { fs[name] = real; }
+    assert.deepStrictEqual([r.updated.length, r.errors.length], [0, 1], name);
+    assert.strictEqual(fs.readFileSync(path.join(root, file), 'utf8'), before, name);
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(path.join(root, file))), [path.basename(file)], name);
+  }
+  assert.match(fs.readFileSync(path.join(root, importInbox(root).updated[0]), 'utf8'), /v2/);
+});
+
+test('a new note is written through a temporary file and never over an existing one', () => {
+  const root = vault();
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'x'));
+  const real = fs.linkSync;
+  fs.linkSync = () => { throw Object.assign(new Error('link failed'), { code: 'EIO' }); };
+  let r;
+  try { r = importInbox(root); } finally { fs.linkSync = real; }
+  assert.deepStrictEqual([r.created.length, r.errors.length], [0, 1]);
+  const dir = path.join(root, 'GENESIS', 'Из Gemini', 'exporter');
+  assert.deepStrictEqual(fs.readdirSync(dir), []);
+  assert.strictEqual(importInbox(root).created.length, 1);
+  assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => !n.endsWith('.md')), []);
+});
+
+test('updating a note that is a hard link does not change the file outside the vault', () => {
+  const root = vault();
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-outside-')), 'outside.md');
+  fs.writeFileSync(outside, '---\ngemini_id: "0123456789aaaaaa"\nupdated: "2026-12-01T00:00:00Z"\n---\noutside\n');
+  const notes = path.join(root, 'GENESIS', 'Из Gemini');
+  fs.mkdirSync(notes, { recursive: true });
+  fs.linkSync(outside, path.join(notes, 'linked.md'));
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'fresh'));
+  const r = importInbox(root);
+  assert.strictEqual(r.updated.length, 1);
+  assert.match(fs.readFileSync(outside, 'utf8'), /outside/);
+  assert.match(fs.readFileSync(path.join(notes, 'linked.md'), 'utf8'), /fresh/);
+});
