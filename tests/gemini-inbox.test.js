@@ -280,3 +280,16 @@ test('a dated export replaces a note that has no date', () => {
   assert.strictEqual(importInbox(root).updated.length, 1);
   assert.match(fs.readFileSync(note, 'utf8'), /dated/);
 });
+
+test('main.js loads the module inside try/catch: a throw from require only warns', () => {
+  const mainJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  assert.doesNotMatch(mainJs, /^const geminiInbox = require\(/m);
+  const block = /^let geminiInbox = null;\ntry \{\n  geminiInbox = require\('\.\/gemini-inbox'\);\n\} catch \(err\) \{\n[^\n]*\n\}\n/m.exec(mainJs.replace(/\r\n/g, '\n'));
+  assert.ok(block, 'the require of gemini-inbox is not wrapped in try/catch');
+  const warned = [];
+  const load = new Function('require', 'console', `${block[0]}\nreturn geminiInbox;`);
+  let mod;
+  assert.doesNotThrow(() => { mod = load(() => { throw new Error('cannot load'); }, { warn: (...a) => warned.push(a.join(' ')) }); });
+  assert.strictEqual(mod, null);
+  assert.ok(warned.some((m) => m.includes('cannot load')));
+});

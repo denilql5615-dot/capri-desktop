@@ -110,7 +110,12 @@ const gemini = {
 const agyApp = require('./agy-app');
 const kiwix = require('./kiwix');
 const libraryIndex = require('./library-index');
-const geminiInbox = require('./gemini-inbox');
+let geminiInbox = null;
+try {
+  geminiInbox = require('./gemini-inbox');
+} catch (err) {
+  console.warn('[capri] gemini inbox:', err.message);
+}
 const memoryRoot = require('./memory-root');
 const council = require('./council');
 const photo = require('./photo');
