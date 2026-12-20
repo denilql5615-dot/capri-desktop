@@ -87,6 +87,18 @@ test('two chats with the same title and the same id tail get two notes', () => {
   assert.deepStrictEqual(importInbox(root).unchanged, 2);
 });
 
+test('two exports of one chat with the same date do not take turns rewriting the note', () => {
+  const root = vault();
+  put(root, 'Old name_aaaaaa.md', exportMd('0123456789aaaaaa', 'Old name', '2026-12-19T10:00:00Z', 'text A'));
+  put(root, 'New name_aaaaaa.md', exportMd('0123456789aaaaaa', 'New name', '2026-12-19T10:00:00Z', 'text B'));
+  const first = importInbox(root);
+  assert.deepStrictEqual([first.created.length, first.superseded.length], [1, 1]);
+  for (let i = 0; i < 2; i += 1) {
+    const again = importInbox(root);
+    assert.deepStrictEqual([again.created.length, again.updated.length, again.unchanged], [0, 0, 1]);
+  }
+});
+
 test('a chat id must be exactly 16 hex characters', () => {
   assert.strictEqual(chatIdOf({ gemini_id: '0123456789abcdef' }), '0123456789abcdef');
   assert.strictEqual(chatIdOf({ id: '0123456789abcd' }), '');

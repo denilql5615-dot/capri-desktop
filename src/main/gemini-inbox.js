@@ -93,16 +93,33 @@ const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ?
 function importInbox(vaultRoot, { now = () => new Date() } = {}) {
   const inboxDir = path.join(vaultRoot, INBOX_REL);
   const notesDir = path.join(vaultRoot, NOTES_REL);
-  const report = { at: now().toISOString(), created: [], updated: [], unchanged: 0, skipped: [], errors: [] };
+  const report = { at: now().toISOString(), created: [], updated: [], unchanged: 0, skipped: [], superseded: [], errors: [] };
   const files = listMd(inboxDir).sort();
   if (!files.length) return report;
   const byId = indexNotes(notesDir);
+  // Several inbox files of one chat (e.g. renamed in Gemini): only the newest one is used,
+  // ties broken by file name, so two exports never take turns rewriting the note.
+  const newest = new Map();
   for (const file of files) {
     const sourceName = path.relative(inboxDir, file).replace(/\\/g, '/');
     try {
       const { meta, body } = splitFrontmatter(fs.readFileSync(file, 'utf8'));
       const id = chatIdOf(meta);
       if (!id || (meta.provider && meta.provider !== 'gemini')) { report.skipped.push(sourceName); continue; }
+      const prev = newest.get(id);
+      if (prev && (time(prev.meta.updated) > time(meta.updated)
+        || (time(prev.meta.updated) === time(meta.updated) && prev.sourceName > sourceName))) {
+        report.superseded.push(sourceName);
+        continue;
+      }
+      if (prev) report.superseded.push(prev.sourceName);
+      newest.set(id, { meta, body, sourceName });
+    } catch (e) {
+      report.errors.push(`${sourceName}: ${e.message}`);
+    }
+  }
+  for (const [id, { meta, body, sourceName }] of newest) {
+    try {
       const text = renderNote({ meta, body, id, sourceName });
       const existing = byId.get(id);
       if (existing) {
