@@ -139,3 +139,30 @@ test('a chat id must be exactly 16 hex characters', () => {
   const r = importInbox(root);
   assert.deepStrictEqual([r.created.length, r.skipped.length], [0, 1]);
 });
+
+test('a chat id from a url counts only on gemini.google.com', () => {
+  assert.strictEqual(chatIdOf({ url: 'https://gemini.google.com/u/1/app/0123456789abcdef' }), '0123456789abcdef');
+  assert.strictEqual(chatIdOf({ url: 'https://example.invalid/app/0123456789abcdef' }), '');
+  assert.strictEqual(chatIdOf({ url: 'https://gemini.google.com.evil.test/app/0123456789abcdef' }), '');
+  assert.strictEqual(chatIdOf({ url: 'https://evil.test/?next=https://gemini.google.com/app/0123456789abcdef' }), '');
+  assert.strictEqual(chatIdOf({ url: 'http://gemini.google.com/app/0123456789abcdef' }), '');
+  assert.strictEqual(chatIdOf({ url: 'https://user@gemini.google.com/app/0123456789abcdef' }), '');
+  // an id next to a foreign url, or next to a Gemini url of another chat, is not trusted
+  assert.strictEqual(chatIdOf({ id: '0123456789abcdef', url: 'https://example.invalid/app/0123456789abcdef' }), '');
+  assert.strictEqual(chatIdOf({ id: '0123456789abcdef', url: 'https://gemini.google.com/app/fedcba9876543210' }), '');
+  assert.strictEqual(chatIdOf({ id: '0123456789abcdef', url: 'https://gemini.google.com/app/0123456789abcdef' }), '0123456789abcdef');
+});
+
+test('a bad gemini_id does not hide a good id', () => {
+  assert.strictEqual(chatIdOf({ gemini_id: 'invalid', id: '0123456789abcdef' }), '0123456789abcdef');
+});
+
+test('an export of another service with a look-alike url does not touch a Gemini note', () => {
+  const root = vault();
+  put(root, 'Chat_abcdef.md', exportMd('0123456789abcdef', 'Chat', '2026-12-19T10:00:00Z', 'gemini text'));
+  const [file] = importInbox(root).created;
+  put(root, 'other.md', '---\ntitle: "Other"\nupdated: "2026-12-20T10:00:00Z"\nurl: "https://example.invalid/app/0123456789abcdef"\n---\nforeign text\n');
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.updated.length, r.skipped], [0, ['other.md']]);
+  assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /gemini text/);
+});

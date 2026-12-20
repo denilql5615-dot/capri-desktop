@@ -32,11 +32,27 @@ function splitFrontmatter(text) {
   return { meta, body: src.slice(m[0].length) };
 }
 
+// The chat id from a Gemini address: https://gemini.google.com/app/<id> or .../u/<n>/app/<id>.
+// Any other host gives no id, so an export of another service never lands on a Gemini note.
+function idFromUrl(raw) {
+  let u;
+  try { u = new URL(String(raw).trim()); } catch { return ''; }
+  if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'gemini.google.com' || u.port || u.username) return '';
+  const m = /^(?:\/u\/\d+)?\/app\/([0-9a-f]{16})\/?$/i.exec(u.pathname);
+  return m ? m[1].toLowerCase() : '';
+}
+
 function chatIdOf(meta) {
-  const id = String(meta.gemini_id || meta.id || '').trim().toLowerCase();
-  if (/^[0-9a-f]{16}$/.test(id)) return id;
-  const url = /\/app\/([0-9a-f]{16})(?![0-9a-z])/i.exec(String(meta.url || ''));
-  return url ? url[1].toLowerCase() : '';
+  // A url that is not a Gemini chat address marks the file as someone else's: no id at all.
+  const url = String(meta.url || '').trim();
+  const fromUrl = url ? idFromUrl(url) : '';
+  if (url && !fromUrl) return '';
+  // Each field on its own: a bad gemini_id must not hide a good id.
+  for (const v of [meta.gemini_id, meta.id]) {
+    const id = String(v || '').trim().toLowerCase();
+    if (/^[0-9a-f]{16}$/.test(id)) return fromUrl && fromUrl !== id ? '' : id; // fields disagree: trust neither
+  }
+  return fromUrl;
 }
 
 function listMd(dir) {
