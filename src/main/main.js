@@ -8807,7 +8807,11 @@ function main() {
     ensureRcloneDrive().status().catch(() => {});
     setInterval(() => ensureMemorySlices().tick().catch((err) => console.warn('[capri] memory slice:', err.message)), 60 * 1000);
     // Gemini Exporter inbox (_inbox/gemini) -> one note per chat in GENESIS/Из Gemini, 4 times a day
-    geminiInbox.start({ vaultRoot: () => vaultRootDir(), log: (m) => console.log(m) });
+    try {
+      geminiInbox.start({ vaultRoot: () => vaultRootDir(), log: (m) => console.log(m) });
+    } catch (err) {
+      console.warn('[capri] gemini inbox:', err.message);
+    }
     // 2.8: limits of all cloud models; each source keeps its own pace (quota-hub.js INTERVAL_MS)
     setInterval(() => ensureQuotaHub().refresh().catch((err) => console.warn('[capri] quotas:', err.message)), 60 * 1000);
     setInterval(() => pollTelegramTick().catch((err) => console.warn('[capri] telegram poll:', err.message)), 15 * 1000);

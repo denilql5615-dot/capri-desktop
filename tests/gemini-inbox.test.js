@@ -112,6 +112,23 @@ test('a junction under GENESIS/Из Gemini that points outside the vault is refu
   assert.deepStrictEqual(fs.readdirSync(outside), []);
 });
 
+test('Altair start is guarded: main.js catches a throw from start, a failing run only logs', async () => {
+  const mainJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  assert.match(mainJs, /try \{\s*geminiInbox\.start\([^\n]*\);\s*\} catch \(err\) \{\s*console\.warn\('\[capri\] gemini inbox:', err\.message\);\s*\}/);
+  const { start } = require('../src/main/gemini-inbox');
+  const logs = [];
+  const timers = [];
+  const realSetTimeout = global.setTimeout;
+  global.setTimeout = (fn) => { timers.push(fn); return { unref() {} }; };
+  let stop;
+  try {
+    stop = start({ vaultRoot: () => { throw new Error('boom'); }, log: (m) => logs.push(m) });
+  } finally { global.setTimeout = realSetTimeout; }
+  assert.doesNotThrow(() => timers[0]());
+  stop();
+  assert.ok(logs.some((m) => m.includes('boom')));
+});
+
 test('a chat id must be exactly 16 hex characters', () => {
   assert.strictEqual(chatIdOf({ gemini_id: '0123456789abcdef' }), '0123456789abcdef');
   assert.strictEqual(chatIdOf({ id: '0123456789abcd' }), '');
