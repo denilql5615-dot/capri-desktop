@@ -87,6 +87,24 @@ function renderNote({ meta, body, id, sourceName }) {
   return `${lines.join('\n')}\n${body.replace(/^\n+/, '').trimEnd()}\n`;
 }
 
+// A junction or symlink anywhere between the vault and the note could send the write
+// outside GENESIS/Из Gemini. Each existing step must resolve to where it claims to be.
+function assertNotRedirected(vaultRoot, target) {
+  const realVault = fs.realpathSync(vaultRoot);
+  const rel = path.relative(vaultRoot, target);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || (!rel.startsWith(NOTES_REL + path.sep) && rel !== NOTES_REL)) {
+    throw new Error(`refusing to write outside ${NOTES_REL}: ${rel}`);
+  }
+  const same = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+  let step = vaultRoot;
+  for (const part of rel.split(path.sep)) {
+    step = path.join(step, part);
+    if (!fs.existsSync(step)) break;
+    const expected = path.join(realVault, path.relative(vaultRoot, step));
+    if (!same(fs.realpathSync(step), expected)) throw new Error(`refusing to write through a redirected path: ${path.relative(vaultRoot, step)}`);
+  }
+}
+
 const hash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : 0; };
 
@@ -128,11 +146,14 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         const oldMeta = splitFrontmatter(old).meta;
         // Never replace a newer note with an older export of the same chat.
         if (time(oldMeta.updated) > time(meta.updated)) { report.unchanged += 1; continue; }
+        assertNotRedirected(vaultRoot, existing);
         fs.writeFileSync(existing, text, 'utf8');
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));
       } else {
         const dir = path.join(notesDir, NEW_NOTES_SUB);
+        assertNotRedirected(vaultRoot, dir);
         fs.mkdirSync(dir, { recursive: true });
+        assertNotRedirected(vaultRoot, dir);
         // Short name first; if another chat already took it (same title, same last 6 id
         // characters), the full id makes the name unique. 'wx' never overwrites a file.
         let target = path.join(dir, safeName(meta.title, id));

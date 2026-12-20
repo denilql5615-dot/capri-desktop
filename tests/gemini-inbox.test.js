@@ -99,6 +99,19 @@ test('two exports of one chat with the same date do not take turns rewriting the
   }
 });
 
+test('a junction under GENESIS/Из Gemini that points outside the vault is refused', () => {
+  const root = vault();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-outside-'));
+  const notes = path.join(root, 'GENESIS', 'Из Gemini');
+  fs.mkdirSync(notes, { recursive: true });
+  fs.symlinkSync(outside, path.join(notes, 'exporter'), 'junction');
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'x'));
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.created.length, r.errors.length], [0, 1]);
+  assert.match(r.errors[0], /redirected/);
+  assert.deepStrictEqual(fs.readdirSync(outside), []);
+});
+
 test('a chat id must be exactly 16 hex characters', () => {
   assert.strictEqual(chatIdOf({ gemini_id: '0123456789abcdef' }), '0123456789abcdef');
   assert.strictEqual(chatIdOf({ id: '0123456789abcd' }), '');
