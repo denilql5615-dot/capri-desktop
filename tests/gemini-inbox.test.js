@@ -76,6 +76,17 @@ test('chatIdOf reads id, gemini_id or the url', () => {
   assert.strictEqual(chatIdOf({ id: 'not-an-id' }), '');
 });
 
+test('two chats with the same title and the same id tail get two notes', () => {
+  const root = vault();
+  put(root, 'A_aaaaaa.md', exportMd('1111111111aaaaaa', 'Same', '2026-12-19T10:00:00Z', 'first'));
+  put(root, 'B_aaaaaa.md', exportMd('2222222222aaaaaa', 'Same', '2026-12-19T10:00:00Z', 'second'));
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.created.length, r.errors.length], [2, 0]);
+  const bodies = r.created.map((f) => fs.readFileSync(path.join(root, f), 'utf8'));
+  assert.ok(bodies.some((b) => b.includes('first')) && bodies.some((b) => b.includes('second')));
+  assert.deepStrictEqual(importInbox(root).unchanged, 2);
+});
+
 test('a chat id must be exactly 16 hex characters', () => {
   assert.strictEqual(chatIdOf({ gemini_id: '0123456789abcdef' }), '0123456789abcdef');
   assert.strictEqual(chatIdOf({ id: '0123456789abcd' }), '');

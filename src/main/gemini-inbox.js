@@ -62,11 +62,11 @@ function indexNotes(notesDir) {
   return byId;
 }
 
-function safeName(title, id) {
+function safeName(title, id, { fullId = false } = {}) {
   const clean = String(title || 'Без названия')
     .replace(/[\\/:*?"<>|#^[\]\u0000-\u001f]/g, ' ')
     .replace(/\s+/g, ' ').trim().slice(0, 80).replace(/[. ]+$/, '') || 'Без названия';
-  return `${clean} (${id.slice(-6)}).md`;
+  return `${clean} (${fullId ? id : id.slice(-6)}).md`;
 }
 
 const q = (v) => JSON.stringify(String(v));
@@ -116,8 +116,16 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
       } else {
         const dir = path.join(notesDir, NEW_NOTES_SUB);
         fs.mkdirSync(dir, { recursive: true });
-        const target = path.join(dir, safeName(meta.title, id));
-        fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+        // Short name first; if another chat already took it (same title, same last 6 id
+        // characters), the full id makes the name unique. 'wx' never overwrites a file.
+        let target = path.join(dir, safeName(meta.title, id));
+        try {
+          fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+        } catch (e) {
+          if (e.code !== 'EEXIST') throw e;
+          target = path.join(dir, safeName(meta.title, id, { fullId: true }));
+          fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
+        }
         byId.set(id, target);
         report.created.push(path.relative(vaultRoot, target).replace(/\\/g, '/'));
       }
