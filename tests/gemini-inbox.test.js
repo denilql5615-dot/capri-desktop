@@ -237,3 +237,17 @@ test('a note or folder that cannot be read while indexing is reported and makes 
     assert.match(fs.readFileSync(note, 'utf8'), /fresh/, fail);
   }
 });
+
+test('a note of another provider with the same id is never rewritten', () => {
+  const root = vault();
+  const notes = path.join(root, 'GENESIS', 'Из Gemini');
+  fs.mkdirSync(notes, { recursive: true });
+  const other = path.join(notes, 'gpt.md');
+  const otherText = '---\nid: "0123456789abcdef"\nprovider: "chatgpt"\nupdated: "2026-12-01T00:00:00Z"\n---\nchatgpt text\n';
+  fs.writeFileSync(other, otherText);
+  put(root, 'Chat_abcdef.md', exportMd('0123456789abcdef', 'Chat', '2026-12-19T10:00:00Z', 'gemini text'));
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.updated.length, r.created.length], [0, 1]);
+  assert.strictEqual(fs.readFileSync(other, 'utf8'), otherText);
+  assert.match(fs.readFileSync(path.join(root, r.created[0]), 'utf8'), /gemini text/);
+});

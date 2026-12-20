@@ -72,6 +72,8 @@ function listMd(dir, errors = [], top = true) {
   return out;
 }
 
+// Only notes of Gemini chats are indexed: a note that names another provider is never
+// a target, even with a matching id.
 function indexNotes(notesDir, errors) {
   const byId = new Map();
   for (const file of listMd(notesDir, errors)) {
@@ -80,6 +82,7 @@ function indexNotes(notesDir, errors) {
       errors.push(`${file}: ${e.message}`);
       continue;
     }
+    if (meta.provider && meta.provider !== 'gemini') continue;
     const id = chatIdOf(meta);
     if (id && !byId.has(id)) byId.set(id, file);
   }
