@@ -55,23 +55,31 @@ function chatIdOf(meta) {
   return fromUrl;
 }
 
-function listMd(dir) {
+// errors: read failures are collected here, not dropped. A missing top folder is normal
+// (no inbox or no notes yet) and is not an error.
+function listMd(dir, errors = [], top = true) {
   let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) {
+    if (!(top && e.code === 'ENOENT')) errors.push(`${dir}: ${e.message}`);
+    return [];
+  }
   const out = [];
   for (const e of entries) {
     const full = path.join(dir, e.name);
-    if (e.isDirectory()) out.push(...listMd(full));
+    if (e.isDirectory()) out.push(...listMd(full, errors, false));
     else if (e.isFile() && /\.md$/i.test(e.name)) out.push(full);
   }
   return out;
 }
 
-function indexNotes(notesDir) {
+function indexNotes(notesDir, errors) {
   const byId = new Map();
-  for (const file of listMd(notesDir)) {
+  for (const file of listMd(notesDir, errors)) {
     let meta;
-    try { ({ meta } = splitFrontmatter(fs.readFileSync(file, 'utf8'))); } catch { continue; }
+    try { ({ meta } = splitFrontmatter(fs.readFileSync(file, 'utf8'))); } catch (e) {
+      errors.push(`${file}: ${e.message}`);
+      continue;
+    }
     const id = chatIdOf(meta);
     if (id && !byId.has(id)) byId.set(id, file);
   }
@@ -147,10 +155,12 @@ const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ?
 function importInbox(vaultRoot, { now = () => new Date() } = {}) {
   const inboxDir = path.join(vaultRoot, INBOX_REL);
   const notesDir = path.join(vaultRoot, NOTES_REL);
-  const report = { at: now().toISOString(), created: [], updated: [], unchanged: 0, skipped: [], superseded: [], errors: [] };
-  const files = listMd(inboxDir).sort();
+  const report = { at: now().toISOString(), created: [], updated: [], unchanged: 0, skipped: [], superseded: [], held: [], errors: [] };
+  const files = listMd(inboxDir, report.errors).sort();
   if (!files.length) return report;
-  const byId = indexNotes(notesDir);
+  const indexErrors = [];
+  const byId = indexNotes(notesDir, indexErrors);
+  report.errors.push(...indexErrors.map((m) => `index: ${m}`));
   // Several inbox files of one chat (e.g. renamed in Gemini): only the newest one is used,
   // ties broken by file name, so two exports never take turns rewriting the note.
   const newest = new Map();
@@ -186,6 +196,9 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         writeNote(existing, text, { replace: true });
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));
       } else {
+        // A note that could not be read may be this chat's: creating one now could make a
+        // second note of the chat. Wait for a run where the whole index reads.
+        if (indexErrors.length) { report.held.push(sourceName); continue; }
         const dir = path.join(notesDir, NEW_NOTES_SUB);
         assertNotRedirected(vaultRoot, dir);
         fs.mkdirSync(dir, { recursive: true });

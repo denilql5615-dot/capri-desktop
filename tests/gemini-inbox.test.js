@@ -212,3 +212,28 @@ test('updating a note that is a hard link does not change the file outside the v
   assert.match(fs.readFileSync(outside, 'utf8'), /outside/);
   assert.match(fs.readFileSync(path.join(notes, 'linked.md'), 'utf8'), /fresh/);
 });
+
+test('a note or folder that cannot be read while indexing is reported and makes no second note', () => {
+  for (const fail of ['readFileSync', 'readdirSync']) {
+    const root = vault();
+    const sub = path.join(root, 'GENESIS', 'Из Gemini', 'acc');
+    fs.mkdirSync(sub, { recursive: true });
+    const note = path.join(sub, 'old.md');
+    fs.writeFileSync(note, '---\ngemini_id: "0123456789aaaaaa"\nupdated: "2026-12-01T00:00:00Z"\n---\nold\n');
+    put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'fresh'));
+    const real = fs[fail];
+    const target = fail === 'readFileSync' ? note : sub;
+    fs[fail] = function (p, ...rest) {
+      if (path.resolve(String(p)) === path.resolve(target)) throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+      return real.call(this, p, ...rest);
+    };
+    let r;
+    try { r = importInbox(root); } finally { fs[fail] = real; }
+    assert.strictEqual(r.created.length, 0, fail);
+    assert.ok(r.errors.some((m) => m.includes('access denied')), fail);
+    assert.deepStrictEqual(r.held, ['Chat_aaaaaa.md'], fail);
+    const after = importInbox(root);
+    assert.deepStrictEqual([after.created.length, after.updated.length, after.errors.length], [0, 1, 0], fail);
+    assert.match(fs.readFileSync(note, 'utf8'), /fresh/, fail);
+  }
+});
