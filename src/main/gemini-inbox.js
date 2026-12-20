@@ -47,12 +47,11 @@ function chatIdOf(meta) {
   const url = String(meta.url || '').trim();
   const fromUrl = url ? idFromUrl(url) : '';
   if (url && !fromUrl) return '';
-  // Each field on its own: a bad gemini_id must not hide a good id.
-  for (const v of [meta.gemini_id, meta.id]) {
-    const id = String(v || '').trim().toLowerCase();
-    if (/^[0-9a-f]{16}$/.test(id)) return fromUrl && fromUrl !== id ? '' : id; // fields disagree: trust neither
-  }
-  return fromUrl;
+  // Ignore malformed IDs, but never choose between two valid conflicting IDs.
+  const ids = new Set([meta.gemini_id, meta.id, fromUrl]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter((id) => /^[0-9a-f]{16}$/.test(id)));
+  return ids.size === 1 ? [...ids][0] : '';
 }
 
 // errors: read failures are collected here, not dropped. A missing top folder is normal
@@ -196,12 +195,12 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         const old = fs.readFileSync(existing, 'utf8');
         if (hash(old) === hash(text)) { report.unchanged += 1; continue; }
         const oldMeta = splitFrontmatter(old).meta;
-        // Never replace a newer note with an older export of the same chat, and never replace
-        // a note with an export whose date is unknown: it may be the older one.
+        // Only overwrite after proving the export is newer. A missing date or a
+        // different body with the same date leaves the existing note intact.
         const oldT = time(oldMeta.updated);
         const newT = time(meta.updated);
-        if (newT === null) { report.held.push(sourceName); continue; }
-        if (oldT !== null && oldT > newT) { report.unchanged += 1; continue; }
+        if (oldT === null || newT === null || oldT === newT) { report.held.push(sourceName); continue; }
+        if (oldT > newT) { report.unchanged += 1; continue; }
         assertNotRedirected(vaultRoot, existing);
         writeNote(existing, text, { replace: true });
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));

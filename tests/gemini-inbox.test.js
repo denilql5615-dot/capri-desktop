@@ -270,15 +270,32 @@ test('an export with no or a bad date never replaces a note', () => {
   }
 });
 
-test('a dated export replaces a note that has no date', () => {
+test('a dated export does not replace a note with an unknown or equal date', () => {
+  for (const date of [undefined, 'not a date', '2026-12-19T10:00:00Z']) {
+    const root = vault();
+    const notes = path.join(root, 'GENESIS', 'Из Gemini');
+    fs.mkdirSync(notes, { recursive: true });
+    const note = path.join(notes, 'chat.md');
+    const before = `---\ngemini_id: "0123456789aaaaaa"\n${date ? `updated: "${date}"\n` : ''}---\nkept body\n`;
+    fs.writeFileSync(note, before);
+    put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'dated'));
+    const r = importInbox(root);
+    assert.deepStrictEqual([r.created, r.updated, r.held], [[], [], ['Chat_aaaaaa.md']]);
+    assert.strictEqual(fs.readFileSync(note, 'utf8'), before);
+  }
+});
+
+test('conflicting valid chat IDs are skipped, even if one matches the URL', () => {
+  const id = '0123456789aaaaaa';
+  const conflicting = '0123456789bbbbbb';
+  assert.strictEqual(chatIdOf({ id, gemini_id: conflicting }), '');
+  assert.strictEqual(chatIdOf({ id, gemini_id: conflicting, url: `https://gemini.google.com/app/${id}` }), '');
+  assert.strictEqual(chatIdOf({ id, gemini_id: id.toUpperCase() }), id);
   const root = vault();
-  const notes = path.join(root, 'GENESIS', 'Из Gemini');
-  fs.mkdirSync(notes, { recursive: true });
-  const note = path.join(notes, 'chat.md');
-  fs.writeFileSync(note, '---\ngemini_id: "0123456789aaaaaa"\n---\nundated\n');
-  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'dated'));
-  assert.strictEqual(importInbox(root).updated.length, 1);
-  assert.match(fs.readFileSync(note, 'utf8'), /dated/);
+  put(root, 'Conflict.md', exportMd(id, 'Chat', '2026-12-19T10:00:00Z', 'text')
+    .replace('\nprovider:', `\ngemini_id: "${conflicting}"\nprovider:`));
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.created, r.updated, r.skipped], [[], [], ['Conflict.md']]);
 });
 
 test('main.js loads the module inside try/catch: a throw from require only warns', () => {
