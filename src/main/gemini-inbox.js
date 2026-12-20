@@ -34,8 +34,8 @@ function splitFrontmatter(text) {
 
 function chatIdOf(meta) {
   const id = String(meta.gemini_id || meta.id || '').trim().toLowerCase();
-  if (/^[0-9a-f]{8,64}$/.test(id)) return id;
-  const url = /\/app\/([0-9a-f]{8,64})/i.exec(String(meta.url || ''));
+  if (/^[0-9a-f]{16}$/.test(id)) return id;
+  const url = /\/app\/([0-9a-f]{16})(?![0-9a-z])/i.exec(String(meta.url || ''));
   return url ? url[1].toLowerCase() : '';
 }
 

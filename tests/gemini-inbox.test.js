@@ -75,3 +75,14 @@ test('chatIdOf reads id, gemini_id or the url', () => {
   assert.strictEqual(chatIdOf({ url: 'https://gemini.google.com/app/abcdef0123456789?x' }), 'abcdef0123456789');
   assert.strictEqual(chatIdOf({ id: 'not-an-id' }), '');
 });
+
+test('a chat id must be exactly 16 hex characters', () => {
+  assert.strictEqual(chatIdOf({ gemini_id: '0123456789abcdef' }), '0123456789abcdef');
+  assert.strictEqual(chatIdOf({ id: '0123456789abcd' }), '');
+  assert.strictEqual(chatIdOf({ id: '0123456789abcdef01' }), '');
+  assert.strictEqual(chatIdOf({ url: 'https://gemini.google.com/app/0123456789abcdef01' }), '');
+  const root = vault();
+  put(root, 'short.md', exportMd('0123456789ab', 'Short', '2026-12-19T10:00:00Z', 'x'));
+  const r = importInbox(root);
+  assert.deepStrictEqual([r.created.length, r.skipped.length], [0, 1]);
+});
