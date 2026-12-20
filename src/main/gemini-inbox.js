@@ -153,7 +153,10 @@ function writeNote(target, text, { replace }) {
 }
 
 const hash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
-const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : 0; };
+// A missing or unreadable date is unknown (null), not the start of 1970: it never proves an
+// export newer than a note.
+const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : null; };
+const rank = (v) => time(v) ?? -Infinity; // for picking among exports: an undated one loses
 
 function importInbox(vaultRoot, { now = () => new Date() } = {}) {
   const inboxDir = path.join(vaultRoot, INBOX_REL);
@@ -174,8 +177,8 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
       const id = chatIdOf(meta);
       if (!id || (meta.provider && meta.provider !== 'gemini')) { report.skipped.push(sourceName); continue; }
       const prev = newest.get(id);
-      if (prev && (time(prev.meta.updated) > time(meta.updated)
-        || (time(prev.meta.updated) === time(meta.updated) && prev.sourceName > sourceName))) {
+      if (prev && (rank(prev.meta.updated) > rank(meta.updated)
+        || (rank(prev.meta.updated) === rank(meta.updated) && prev.sourceName > sourceName))) {
         report.superseded.push(sourceName);
         continue;
       }
@@ -193,8 +196,12 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         const old = fs.readFileSync(existing, 'utf8');
         if (hash(old) === hash(text)) { report.unchanged += 1; continue; }
         const oldMeta = splitFrontmatter(old).meta;
-        // Never replace a newer note with an older export of the same chat.
-        if (time(oldMeta.updated) > time(meta.updated)) { report.unchanged += 1; continue; }
+        // Never replace a newer note with an older export of the same chat, and never replace
+        // a note with an export whose date is unknown: it may be the older one.
+        const oldT = time(oldMeta.updated);
+        const newT = time(meta.updated);
+        if (newT === null) { report.held.push(sourceName); continue; }
+        if (oldT !== null && oldT > newT) { report.unchanged += 1; continue; }
         assertNotRedirected(vaultRoot, existing);
         writeNote(existing, text, { replace: true });
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));

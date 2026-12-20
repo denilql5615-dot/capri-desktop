@@ -251,3 +251,32 @@ test('a note of another provider with the same id is never rewritten', () => {
   assert.strictEqual(fs.readFileSync(other, 'utf8'), otherText);
   assert.match(fs.readFileSync(path.join(root, r.created[0]), 'utf8'), /gemini text/);
 });
+
+test('an export with no or a bad date never replaces a note', () => {
+  for (const noteDate of [undefined, '2026-12-19T10:00:00Z']) {
+    for (const exportDate of [undefined, 'not a date']) {
+      const root = vault();
+      const notes = path.join(root, 'GENESIS', 'Из Gemini');
+      fs.mkdirSync(notes, { recursive: true });
+      const note = path.join(notes, 'chat.md');
+      const noteText = `---\ngemini_id: "0123456789aaaaaa"\n${noteDate ? `updated: "${noteDate}"\n` : ''}---\nkept text\n`;
+      fs.writeFileSync(note, noteText);
+      put(root, 'Chat_aaaaaa.md', `---\ntitle: "Chat"\nid: "0123456789aaaaaa"\nprovider: "gemini"\n${exportDate ? `updated: "${exportDate}"\n` : ''}---\nother text\n`);
+      const r = importInbox(root);
+      const where = `note ${noteDate}, export ${exportDate}`;
+      assert.deepStrictEqual([r.updated.length, r.created.length, r.held], [0, 0, ['Chat_aaaaaa.md']], where);
+      assert.strictEqual(fs.readFileSync(note, 'utf8'), noteText, where);
+    }
+  }
+});
+
+test('a dated export replaces a note that has no date', () => {
+  const root = vault();
+  const notes = path.join(root, 'GENESIS', 'Из Gemini');
+  fs.mkdirSync(notes, { recursive: true });
+  const note = path.join(notes, 'chat.md');
+  fs.writeFileSync(note, '---\ngemini_id: "0123456789aaaaaa"\n---\nundated\n');
+  put(root, 'Chat_aaaaaa.md', exportMd('0123456789aaaaaa', 'Chat', '2026-12-19T10:00:00Z', 'dated'));
+  assert.strictEqual(importInbox(root).updated.length, 1);
+  assert.match(fs.readFileSync(note, 'utf8'), /dated/);
+});
