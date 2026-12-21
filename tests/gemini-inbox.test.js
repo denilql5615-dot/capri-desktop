@@ -285,6 +285,42 @@ test('a dated export does not replace a note with an unknown or equal date', () 
   }
 });
 
+test('dates that differ only in microseconds are told apart', () => {
+  const older = '2026-12-20T10:00:00.123100Z';
+  const newer = '2026-12-20T10:00:00.123900Z';
+  const id = '0123456789aaaaaa';
+  // an existing note with the older date is updated by the newer export
+  let root = vault();
+  const notes = path.join(root, 'GENESIS', 'Из Gemini');
+  fs.mkdirSync(notes, { recursive: true });
+  const note = path.join(notes, 'chat.md');
+  fs.writeFileSync(note, `---\ngemini_id: "${id}"\nupdated: "${older}"\n---\nold body\n`);
+  put(root, 'Chat_aaaaaa.md', exportMd(id, 'Chat', newer, 'newer text'));
+  let r = importInbox(root);
+  assert.deepStrictEqual([r.created, r.held, r.updated.length], [[], [], 1]);
+  assert.match(fs.readFileSync(note, 'utf8'), /newer text/);
+  // and the older export never replaces the newer note
+  fs.writeFileSync(note, `---\ngemini_id: "${id}"\nupdated: "${newer}"\n---\nnew body\n`);
+  put(root, 'Chat_aaaaaa.md', exportMd(id, 'Chat', older, 'older text'));
+  r = importInbox(root);
+  assert.deepStrictEqual([r.updated, r.held, r.unchanged], [[], [], 1]);
+  assert.match(fs.readFileSync(note, 'utf8'), /new body/);
+  // among two exports of one chat the newer wins, whatever the file names
+  root = vault();
+  put(root, 'A.md', exportMd(id, 'Chat', newer, 'newer text'));
+  put(root, 'B.md', exportMd(id, 'Chat', older, 'older text'));
+  r = importInbox(root);
+  assert.deepStrictEqual(r.superseded, ['B.md']);
+  assert.strictEqual(r.created.length, 1);
+  assert.match(fs.readFileSync(path.join(root, r.created[0]), 'utf8'), /newer text/);
+  // trailing zeros of the fraction do not make a date newer
+  fs.rmSync(path.join(root, '_inbox', 'gemini', 'A.md'));
+  fs.rmSync(path.join(root, '_inbox', 'gemini', 'B.md'));
+  put(root, 'C.md', exportMd(id, 'Chat', '2026-12-20T10:00:00.1239000Z', 'same date other text'));
+  r = importInbox(root);
+  assert.deepStrictEqual([r.updated, r.held], [[], ['C.md']]);
+});
+
 test('conflicting valid chat IDs are skipped, even if one matches the URL', () => {
   const id = '0123456789aaaaaa';
   const conflicting = '0123456789bbbbbb';

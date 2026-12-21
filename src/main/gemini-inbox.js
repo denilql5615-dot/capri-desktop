@@ -154,8 +154,23 @@ function writeNote(target, text, { replace }) {
 const hash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 // A missing or unreadable date is unknown (null), not the start of 1970: it never proves an
 // export newer than a note.
-const time = (v) => { const t = Date.parse(v || ''); return Number.isFinite(t) ? t : null; };
-const rank = (v) => time(v) ?? -Infinity; // for picking among exports: an undated one loses
+// Date.parse keeps only milliseconds, so two dates that differ in microseconds would look
+// equal. The fraction of a second is kept as its digits and compared apart from the rest.
+const time = (v) => {
+  const s = String(v || '');
+  const m = /(:\d{2})\.(\d+)/.exec(s);
+  const t = Date.parse(m ? s.replace(m[0], m[1]) : s);
+  return Number.isFinite(t) ? { t, frac: m ? m[2].replace(/0+$/, '') : '' } : null;
+};
+// -1, 0 or 1; an unknown date (null) sorts before any known one.
+const cmpTime = (a, b) => {
+  if (!a || !b) return (a ? 1 : 0) - (b ? 1 : 0);
+  if (a.t !== b.t) return a.t < b.t ? -1 : 1;
+  const n = Math.max(a.frac.length, b.frac.length);
+  const fa = a.frac.padEnd(n, '0');
+  const fb = b.frac.padEnd(n, '0');
+  return fa === fb ? 0 : (fa < fb ? -1 : 1);
+};
 
 function importInbox(vaultRoot, { now = () => new Date() } = {}) {
   const inboxDir = path.join(vaultRoot, INBOX_REL);
@@ -176,8 +191,8 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
       const id = chatIdOf(meta);
       if (!id || (meta.provider && meta.provider !== 'gemini')) { report.skipped.push(sourceName); continue; }
       const prev = newest.get(id);
-      if (prev && (rank(prev.meta.updated) > rank(meta.updated)
-        || (rank(prev.meta.updated) === rank(meta.updated) && prev.sourceName > sourceName))) {
+      const order = prev ? cmpTime(time(prev.meta.updated), time(meta.updated)) : 0;
+      if (prev && (order > 0 || (order === 0 && prev.sourceName > sourceName))) {
         report.superseded.push(sourceName);
         continue;
       }
@@ -199,8 +214,8 @@ function importInbox(vaultRoot, { now = () => new Date() } = {}) {
         // different body with the same date leaves the existing note intact.
         const oldT = time(oldMeta.updated);
         const newT = time(meta.updated);
-        if (oldT === null || newT === null || oldT === newT) { report.held.push(sourceName); continue; }
-        if (oldT > newT) { report.unchanged += 1; continue; }
+        if (oldT === null || newT === null || cmpTime(oldT, newT) === 0) { report.held.push(sourceName); continue; }
+        if (cmpTime(oldT, newT) > 0) { report.unchanged += 1; continue; }
         assertNotRedirected(vaultRoot, existing);
         writeNote(existing, text, { replace: true });
         report.updated.push(path.relative(vaultRoot, existing).replace(/\\/g, '/'));
