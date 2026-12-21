@@ -10,6 +10,8 @@ const runDir = path.resolve(process.argv[2] || path.join(__dirname, 'run-' + Dat
 fs.mkdirSync(runDir, { recursive: true });
 const root = path.resolve(process.argv[3] || path.join(__dirname, '..', '..'));
 const pieces = process.argv[4] === 'phrases' ? 'phrases' : 'one';
+// 'long': a reply of several sentences, to hear the seams between many pieces
+const longReply = process.argv[5] === 'long';
 const t0 = performance.now(); const rel = () => Math.round(performance.now() - t0);
 const home = path.join(process.env.APPDATA, 'capri-desktop');
 const token = fs.readFileSync(path.join(home, 'phone-link.txt'), 'utf8').match(/^token=(\S+)/m)?.[1];
@@ -84,7 +86,12 @@ bridge.reply = async (flags) => {
   turnSeen++;
   const phrase = String(flags.text || "").toLowerCase();
   phraseMatched ||= phrase.includes('синий') && phrase.includes('маяк');
-  const reply = 'Я услышала тебя. Эту реплику я озвучила прямо сейчас.';
+  const reply = longReply
+    ? 'Я услышала тебя. Сейчас я скажу длинную реплику, чтобы проверить, как звучат стыки между кусками. '
+      + 'Каждое предложение синтезируется отдельно и приходит на телефон по мере готовности. '
+      + 'Если всё работает правильно, ты услышишь ровную речь без запинок и пауз на стыках. '
+      + 'А в конце я спрошу, как тебе звучание.'
+    : 'Я услышала тебя. Эту реплику я озвучила прямо сейчас.';
   flags.onDelta?.(reply);
   return { reply, brain: 'local-ring-fixture' };
 };
