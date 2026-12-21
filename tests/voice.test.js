@@ -242,3 +242,23 @@ test('accent: without RUAccent the line goes out unchanged', async () => {
   const accent = require('../src/main/voice/accent');
   assert.strictEqual(await accent.stress('Это замок.', { accentPython: 'Z:/no/python.exe' }), 'Это замок.');
 });
+
+test('qwentts quietCut: a real pause between words wins over a quiet spot inside a word (call measure 21.12)', () => {
+  const qw = require('../src/main/voice/qwentts');
+  const SR = 24000;
+  const pcm = Buffer.alloc(SR * 3 * 2);
+  for (let i = 0; i < SR * 3; i++) {
+    const t = i / SR;
+    const inWord = t >= 1.10 && t < 1.13; // 30 ms stop consonant: digital silence, but inside a word
+    const pause = t >= 1.40 && t < 1.50;  // 100 ms pause between words, a little past the target
+    pcm.writeInt16LE(inWord ? 0 : pause ? Math.round(150 * Math.sin(i / 3)) : Math.round(8000 * Math.sin(i / 7)), i * 2);
+  }
+  const target = Math.round(SR * 1.2) * 2;
+  const cut = qw.quietCut(pcm, target, 0.7, Math.round(SR * 0.5) * 2) / 2 / SR;
+  assert.ok(cut > 1.40 && cut < 1.50, `cut in the pause, not the consonant: ${cut}`);
+  // no pause anywhere: falls back to the quietest 20 ms before the target
+  const flat = Buffer.alloc(SR * 2 * 2);
+  for (let i = 0; i < SR * 2; i++) { const t = i / SR; flat.writeInt16LE(t >= 1.0 && t < 1.02 ? 0 : Math.round(8000 * Math.sin(i / 7)), i * 2); }
+  const back = qw.quietCut(flat, Math.round(SR * 1.2) * 2, 0.4) / 2 / SR;
+  assert.ok(Math.abs(back - 1.01) < 0.02, `fallback quietest spot: ${back}`);
+});

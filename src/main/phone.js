@@ -3138,7 +3138,9 @@ class PhoneBridge {
           };
           audioChunks.push(meta);
           // inline: audio rides the open SSE stream, no GET per piece (over Tor each GET was a new stream)
-          emit('audio', inlineAudio ? { ...meta, b64: Buffer.from(chunk.mp3).toString('base64') } : meta);
+          emit('audio', inlineAudio
+            ? { ...meta, b64: Buffer.from(chunk.mp3).toString('base64'), ...(chunk.samples > 0 && { samples: chunk.samples }) }
+            : meta);
         },
       });
 

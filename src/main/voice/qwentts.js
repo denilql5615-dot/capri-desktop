@@ -127,19 +127,46 @@ const wavOf = (pcm) => {
 };
 
 /**
- * Where to cut a piece of a streamed line: the quietest 20 ms in its last `searchSec`, so the joint between two
- * played pieces falls between words, not inside one. Returns a byte offset (even).
+ * Where to cut a piece of a streamed line, as a byte offset (even).
+ * First choice: the middle of a real pause between words — at least 60 ms below 6 % of the stretch's average
+ * level — nearest to `targetBytes`, looking `searchSec` back and `aheadBytes` forward. The call measure of
+ * 21.12 heard the joints inside words: the quietest 20 ms of a word (a stop consonant) often won over a pause.
+ * Fallback when the stretch has no such pause: the quietest 20 ms in the last `searchSec`, as before.
  */
-function quietCut(pcm, targetBytes, searchSec = 0.4) {
+function quietCut(pcm, targetBytes, searchSec = 0.4, aheadBytes = 0) {
+  const step = Math.round(SR * 0.01) * 2; // 10 ms
+  const lo = Math.max(step, targetBytes - Math.round(SR * searchSec) * 2);
+  const hi = Math.min(pcm.length, targetBytes + aheadBytes);
+  const energies = [];
+  for (let at = lo; at + step <= hi; at += step) {
+    let e = 0;
+    for (let i = at; i < at + step; i += 2) { const v = pcm.readInt16LE(i); e += v * v; }
+    energies.push(e / (step / 2));
+  }
+  const avg = energies.reduce((a, e) => a + e, 0) / Math.max(1, energies.length);
+  const thr = avg * 0.06;
+  const minRun = 6; // 60 ms
+  let best = -1; let bestDist = Infinity;
+  for (let i = 0; i < energies.length;) {
+    if (energies[i] >= thr) { i++; continue; }
+    let j = i; while (j < energies.length && energies[j] < thr) j++;
+    if (j - i >= minRun) {
+      const mid = lo + Math.floor((i + j) / 2) * step;
+      const dist = Math.abs(mid - targetBytes);
+      if (dist < bestDist) { bestDist = dist; best = mid; }
+    }
+    i = j;
+  }
+  if (best > 0) return best - (best % 2);
   const win = Math.round(SR * 0.02) * 2;
   const from = Math.max(win, targetBytes - Math.round(SR * searchSec) * 2);
-  let best = targetBytes; let bestE = Infinity;
+  let q = targetBytes; let qE = Infinity;
   for (let at = from; at + win <= targetBytes; at += win / 2) {
     let e = 0;
     for (let i = at; i < at + win; i += 2) { const v = pcm.readInt16LE(i); e += v * v; }
-    if (e < bestE) { bestE = e; best = at + win / 2; }
+    if (e < qE) { qE = e; q = at + win / 2; }
   }
-  return best - (best % 2);
+  return q - (q % 2);
 }
 
 /**
@@ -157,8 +184,11 @@ async function streamPieces(res, onPiece, { firstSec = 1.2, grow = 1.15, maxSec 
     if (value?.length) buf = Buffer.concat([buf, Buffer.from(value)]);
     for (;;) {
       const target = Math.round(SR * Math.min(maxSec, firstSec * grow ** sent)) * 2;
-      if (buf.length < target + SR * 0.1 * 2) break; // a little past the target, so the cut can pick a quiet spot
-      const cut = quietCut(buf, target);
+      // look a little past the target too, so the cut can land in a pause between words (more for later pieces:
+      // the first one decides how soon her voice starts)
+      const ahead = Math.round(SR * (sent === 0 ? 0.25 : 0.5)) * 2;
+      if (buf.length < target + Math.max(ahead, SR * 0.1 * 2)) break;
+      const cut = quietCut(buf, target, sent === 0 ? 0.4 : 0.7, ahead);
       await onPiece(wavOf(buf.subarray(0, cut)));
       buf = buf.subarray(cut);
       sent++;

@@ -213,7 +213,9 @@ function createVoiceStream({
             const mp3 = new Uint8Array(await herVoice.toMp3(wav));
             if (isAborted()) return;
             // the sentence's text rides on its first piece; the rest carry its continuation
-            await onChunk({ index: chunkIndex++, text: first ? text : '', mp3, preset: effectivePreset, reaction: first ? attachReaction : null, isFiller: false, continuation: !first });
+            // samples: the piece's exact length before MP3, so the phone can drop the encoder's 46 ms of priming
+            const samples = wav.length > 44 ? (wav.length - 44) / 2 : 0;
+            await onChunk({ index: chunkIndex++, text: first ? text : '', mp3, samples, preset: effectivePreset, reaction: first ? attachReaction : null, isFiller: false, continuation: !first });
             first = false;
           }, { preset: effectivePreset, emotion, branch, mode, reaction: attachReaction, signal: combinedSignal });
           return;
