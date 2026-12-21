@@ -118,6 +118,8 @@ async function videoStills(file, count = 3) {
 const MAX_RESEARCH_REPORT_BYTES = 256 * 1024;
 const AUDIO_TTL_MS = 10 * 60 * 1000;
 const GREETING_TTL_MS = 3 * 60_000;
+// Stress marks in calls (21.12 A/B by ear: Qwen's own stresses won over RUAccent and over the fixes dictionary)
+const CALL_ACCENT_MODE = 'off';
 const AUDIO_MAX = 20;
 const TURNS = 12;
 const MAX_CHAT_HISTORY_ROWS = 1000;
@@ -949,7 +951,7 @@ class PhoneBridge {
     if (!clean || typeof this.d.speak !== 'function') return;
     const g = this.greeting;
     if (g && g.text === clean && Date.now() - g.at < GREETING_TTL_MS) return;
-    const p = Promise.resolve().then(() => this.d.speak(clean, {})).catch(() => null);
+    const p = Promise.resolve().then(() => this.d.speak(clean, { accentMode: CALL_ACCENT_MODE })).catch(() => null);
     this.greeting = { text: clean, at: Date.now(), p };
   }
 
@@ -1742,6 +1744,8 @@ class PhoneBridge {
         const body = await this.readJson(req);
         const text = String(body.text || '').trim();
         const speakOpts = {
+          // inline = the ring's opening line, part of the call: no stress marks there either
+          ...(body.inline === true && { accentMode: CALL_ACCENT_MODE }),
           ...(body.preset && { preset: body.preset }),
           ...(body.emotion && { emotion: body.emotion }),
           ...(body.reaction && { reaction: body.reaction }),
@@ -1751,7 +1755,7 @@ class PhoneBridge {
         if (!text && !speakOpts.reaction) return this.send(res, 400, { ok: false, error: 'Нужен текст для озвучки.' });
         if (typeof this.d.speak !== 'function') return this.send(res, 503, { ok: false, error: 'Озвучка на ПК недоступна.' });
         const g = this.greeting;
-        const prepared = g && !Object.keys(speakOpts).length && g.text === text && Date.now() - g.at < GREETING_TTL_MS
+        const prepared = g && !Object.keys(speakOpts).some((k) => k !== 'accentMode') && g.text === text && Date.now() - g.at < GREETING_TTL_MS
           ? await g.p : null;
         const data = prepared || await this.d.speak(text, speakOpts).catch((err) => {
           console.warn('[altair] /speak error:', err?.message || err);
@@ -2779,7 +2783,8 @@ class PhoneBridge {
     const abort = new AbortController();
     if (signal) signal.addEventListener('abort', () => abort.abort(), { once: true });
 
-    const voiceCfg = typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {};
+    // calls speak with Qwen's own stresses only: no RUAccent, no fixes dictionary (Danyal by ear, 21.12)
+    const voiceCfg = { ...(typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {}), accentMode: CALL_ACCENT_MODE };
     let fillerTimer = null;
     let fillerSent = false;
     let firstSpeechEmitted = false;
@@ -3064,7 +3069,8 @@ class PhoneBridge {
       if (!res.writableEnded) abort.abort();
     });
 
-    const voiceCfg = typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {};
+    // calls speak with Qwen's own stresses only: no RUAccent, no fixes dictionary (Danyal by ear, 21.12)
+    const voiceCfg = { ...(typeof this.d.voiceConfig === 'function' ? this.d.voiceConfig() : {}), accentMode: CALL_ACCENT_MODE };
     const audioChunks = [];
     let fillerTimer = null;
     let fillerSent = false;

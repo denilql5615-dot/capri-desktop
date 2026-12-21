@@ -80,8 +80,8 @@ test('/call/turn sends audio inline only when the phone asks for it', async () =
 });
 
 test('the ring opening line is synthesized when the phone gets the ring, once', async () => {
-  let speaks = 0;
-  const { bridge, tmp } = makeBridge({ speak: async (text) => { speaks++; return Buffer.from(`GREET_${text.length}`); } });
+  let speaks = 0; let lastOpts = null;
+  const { bridge, tmp } = makeBridge({ speak: async (text, opts) => { speaks++; lastOpts = opts; return Buffer.from(`GREET_${text.length}`); } });
   const ring = ringQueue.create({ from: 'claude', text: 'Проверка: скажи синий маяк.' });
   try {
     assert.equal(ring.ok, true);
@@ -89,6 +89,7 @@ test('the ring opening line is synthesized when the phone gets the ring, once', 
     const w = await (await fetch(`${base}/ring/wait?timeout=1`, { headers: hdr })).json();
     assert.equal(w.ring.id, ring.id);
     assert.equal(speaks, 1, 'synthesis started before the answer');
+    assert.equal(lastOpts?.accentMode, 'off', 'calls speak with Qwen stresses only');
     const sp = await (await fetch(`${base}/speak`, { method: 'POST', headers: hdr, body: JSON.stringify({ text: ring.text, inline: true }) })).json();
     assert.equal(sp.ok, true);
     assert.equal(Buffer.from(sp.audioBase64, 'base64').toString(), `GREET_${ring.text.length}`);

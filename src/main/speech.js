@@ -81,7 +81,9 @@ async function whisperText(wav, voice, { wake = false } = {}) {
 const usesOwnVoice = (voice) => (voice?.ttsEngine || 'altair') === 'altair';
 
 /** Her line, as mp3 bytes. Markdown, emoji and [voice:...]/[react:...] tags are handled cleanly. */
-async function speak(text, voice, opts = {}) {
+async function speak(text, voiceIn, opts = {}) {
+  // a caller may switch stress marks off for its line (calls do, 21.12)
+  const voice = opts?.accentMode ? { ...voiceIn, accentMode: opts.accentMode } : voiceIn;
   const dir = herVoice.presets.extractVoiceDirectives(text);
   const clean = dir.text;
   const speakOpts = {

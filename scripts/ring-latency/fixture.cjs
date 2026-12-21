@@ -24,7 +24,8 @@ const voice = require(path.join(root, 'src/main/voice'));
 // RuAccent: on, as in the working Altair (default venv path); 'noaccent' as the 8th argument turns it off, like
 // Dot's stands before 21.12 that pointed accentPython at a missing file
 // 'dict': only our stress-fixes.json, no RUAccent model (21.12 A/B)
-const accentMode = process.argv[7] === 'noaccent' ? 'off' : process.argv[7] === 'dict' ? 'dict' : 'model';
+// calls now force 'off' in PhoneBridge (21.12); 'model' / 'dict' here only matter for an older code root
+const accentMode = process.argv[7] === 'model' ? 'model' : process.argv[7] === 'dict' ? 'dict' : 'off';
 const accentOn = accentMode === 'model';
 const voiceCfg = { ttsPort: 18767, ttsIdleMin: 3, accentMode };
 if (voice.missing(voiceCfg).length) throw new Error('Local Qwen TTS assets unavailable');
