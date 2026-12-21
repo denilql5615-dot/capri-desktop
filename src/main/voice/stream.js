@@ -17,6 +17,10 @@ const QWENTTS_SPLIT = Object.freeze({ minFirstChars: 40, firstMaxChars: 160, min
 // end after 20 characters instead of 40 (21.12: Danyal traded a little of the first phrase's intonation for it).
 // MP3 pieces keep the old split: there an extra cut is an extra joint.
 const STREAM_FIRST_CLAUSE_CHARS = 20;
+// After that first phrase a stream needs no cuts at all: every new synthesis request costs the engine a restart
+// (0.3–1 s) with nothing to play, and the phone heard it as breaks at sentence ends (21.12). So the rest of the
+// reply goes in as few, long requests as the engine takes.
+const STREAM_REST = Object.freeze({ minChars: 600, maxChars: 900 });
 
 // Common abbreviations where a trailing dot must NOT end a spoken sentence.
 const ABBREV_RE = /(?:^|[\s(])(?:т\.(?:д|е|п|к|н|ч)|и т\.д|и т\.п|г|гг|см|стр|рис|гл|ул|д|кв|мин|сек|руб|тыс|млн|млрд|им|др|пр|проф|e\.g|i\.e|vs|etc|mr|mrs|ms|dr|st)\.$/i;
@@ -189,7 +193,7 @@ function createVoiceStream({
   // qwentts.cpp keeps every reference encoded, so a short first piece costs nothing extra: her first sentence
   // (from 40 characters) starts the voice; later pieces stay long for one smooth intonation (2026-12-08)
   const splitter = createSentenceSplitter(herVoice.engine(voice) === 'qwentts'
-    ? { ...QWENTTS_SPLIT, ...(typeof onPcm === 'function' && { firstClauseChars: STREAM_FIRST_CLAUSE_CHARS }) }
+    ? { ...QWENTTS_SPLIT, ...(typeof onPcm === 'function' && { firstClauseChars: STREAM_FIRST_CLAUSE_CHARS, ...STREAM_REST }) }
     : undefined);
   const internalAbort = new AbortController();
   const combinedSignal = signal ? AbortSignal.any([signal, internalAbort.signal]) : internalAbort.signal;
