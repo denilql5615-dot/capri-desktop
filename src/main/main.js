@@ -3803,6 +3803,7 @@ async function applyPhone() {
   if (!phoneBridge) {
     phoneBridge = new phone.PhoneBridge({
       token: phoneToken,
+      callEars: process.env.CAPRI_CALL_EARS, // optional, local call diagnostics only
       browserHelp: () => browserHelpNow,
       browserRemote: (what, body) => capriBrowser.remoteBrowser(interactiveBrowserOpts(), what, body),
       persona: phonePersona,

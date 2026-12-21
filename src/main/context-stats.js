@@ -2,8 +2,10 @@
 
 const { FAST, MAIN, VISION } = require('./brains');
 const { isAuxiliaryModel } = require('./phone-model');
-const { findEntryById, findEntryByModelName } = require('./local-catalog');
+const { findEntryById, findEntryByModelName, runtimeInklingProfile } = require('./local-catalog');
 const ollama = require('./ollama');
+const polystrata = require('./polystrata');
+const turbo = require('./inkling-turbo');
 
 // Local Ollama context defaults (Вариант Б). Single source of truth for main.js and phone telemetry,
 // easy to adjust after live RAM/VRAM measurements.
@@ -136,9 +138,25 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil((cyrillic / 3.2) + (codeSymbols / 2.6) + (rest / 4.0)));
 }
 
-function resolveContextLimit(model, provider = '', { ctxFor = ollama.ctxFor } = {}) {
+const POLY_QWEN_KEYS = ['qwen4_poly', 'qwen4_poly32', 'qwen4_poly64'];
+
+function runtimeLocalContext(model, { poly = polystrata, inklingTurbo = turbo } = {}) {
+  const localModel = ['auto', 'inkling'].includes(model) ? FAST : model;
+  // Follow the same engine order as ollama.chatTurn. This is profile metadata only:
+  // do not warm/start an engine just because a phone has opened its context HUD.
+  if (poly.isTargetModel(localModel) && poly.available('qwen')) return toPosInt(poly.profileFor(localModel)?.ctx);
+  return toPosInt(runtimeInklingProfile(localModel, { poly, inklingTurbo })?.ctx);
+}
+
+function resolveContextLimit(model, provider = '', { ctxFor = ollama.ctxFor, poly = polystrata, inklingTurbo = turbo } = {}) {
   const raw = typeof model === 'string' ? model.trim() : '';
   const mappedLocal = Object.hasOwn(LOCAL_ALIAS_TO_MODEL, raw) ? LOCAL_ALIAS_TO_MODEL[raw] : raw;
+  const prov = String(provider || '').toLowerCase();
+  if (!prov || prov === 'ollama' || prov === 'local') {
+    const polyModel = POLY_QWEN_KEYS.includes(raw) ? findEntryById(raw)?.modelName : raw;
+    const runtime = runtimeLocalContext(polyModel || raw, { poly, inklingTurbo });
+    if (runtime) return runtime;
+  }
 
   if (mappedLocal && typeof ctxFor === 'function') {
     const live = toPosInt(ctxFor(mappedLocal));
@@ -155,14 +173,13 @@ function resolveContextLimit(model, provider = '', { ctxFor = ollama.ctxFor } = 
   if (lower === 'gpt-6.2-astra' || lower === 'gpt-6-astra') return 272000;
   if (lower.startsWith('gpt-6.2-') || lower.startsWith('gpt-6.1-')) return 500000;
 
-  const prov = String(provider || '').toLowerCase();
   if (prov === 'codex') return CONTEXT_LIMITS.codex;
   if (prov === 'claude') return CONTEXT_LIMITS.claude;
   if (prov === 'gemini' || prov === 'gemini-web') return 1048576;
   return LOCAL_CONTEXT_DEFAULTS.fast;
 }
 
-function getContextLimits({ ctxFor = ollama.ctxFor } = {}) {
+function getContextLimits({ ctxFor = ollama.ctxFor, poly = polystrata, inklingTurbo = turbo } = {}) {
   const limits = { ...CONTEXT_LIMITS };
   if (typeof ctxFor === 'function') {
     const fastLive = toPosInt(ctxFor(FAST));
@@ -211,18 +228,23 @@ function getContextLimits({ ctxFor = ollama.ctxFor } = {}) {
       limits['capri-qwen38-heretic:latest'] = qwen38Live;
     }
   }
-  // PolyStrata's real windows (Danyal 2026-12-10: the phone still showed 64K / 16K from the Ollama days)
-  try {
-    const poly = require('./polystrata');
-    const ink = poly.inklingOnPoly?.('capri-inkling-gsq-uncensored:noproj') ? toPosInt(poly.inklingContext?.()) : 0;
-    const qwen = toPosInt(poly.profileFor?.('')?.ctx);
-    if (ink) {
-      for (const k of ['auto', 'inkling', FAST, 'capri-inkling-gsq-uncensored:noproj', 'capri-inkling-gsq-uncensored:turbo']) limits[k] = ink;
+  // The actual wire key and engine tag determine the window; for example, the
+  // explicit Ollama qwen4 selection is not the Auto router's PolyStrata worker.
+  for (const key of ['auto', 'inkling', FAST, 'capri-inkling-gsq-uncensored:turbo']) {
+    const runtime = runtimeLocalContext(key, { poly, inklingTurbo });
+    if (runtime) limits[key] = runtime;
+  }
+  const installed = new Set(poly.installedNames());
+  for (const key of POLY_QWEN_KEYS) {
+    const name = findEntryById(key)?.modelName;
+    if (!name || !installed.has(name)) continue;
+    const runtime = runtimeLocalContext(name, { poly, inklingTurbo });
+    if (runtime) {
+      limits[key] = runtime;
+      limits[name] = runtime;
+      if (key === 'qwen4_poly' && runtime === 131072) limits.analyst = runtime;
     }
-    if (qwen && poly.available?.('qwen')) {
-      for (const k of ['qwen4', 'analyst', MAIN, 'capri-qwen4-35b-a3b:noproj', 'qwen4:35b-a3b', ...(poly.installedNames?.() || [])]) limits[k] = qwen;
-    }
-  } catch {}
+  }
   return limits;
 }
 

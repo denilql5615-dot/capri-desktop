@@ -14,6 +14,10 @@ const path = require('node:path');
 const http = require('node:http');
 const { fork } = require('node:child_process');
 const P = require('./pipeline');
+const { createCallEmotionObserver } = require('./call-emotion');
+const { analyzeCallCed } = require('./call-ced');
+const { createCallCam } = require('./call-cam');
+const { callEarNames, safeCallExtras, isCallEarScope } = require('./call-extras');
 
 const opts = JSON.parse(process.argv[2] || '{}');
 const DIR = opts.dir || 'D:\\Capri\\models\\ears';
@@ -250,6 +254,30 @@ function armRefresh() {
   refreshTimer.unref?.();
 }
 
+const callEmotion = createCallEmotionObserver({
+  isCalibrated: () => emoCal?.kind === 'logreg-4',
+  isReady: () => Boolean(emoLabels),
+  warm: () => { wakeHeavy(); doneHeavy(); },
+  infer: emotionOf,
+});
+const callCam = createCallCam({ voiceprint });
+const releasedCallScopes = new Map();
+let callCedMini = null;
+function callSounds(samples) {
+  if (!callCedMini) {
+    const dir = path.join(DIR, 'ced-mini');
+    callCedMini = new sherpa.AudioTagging({ model: { ced: path.join(dir, 'model.int8.onnx'), numThreads: 2 },
+      labels: path.join(dir, 'class_labels_indices.csv'), topK: 12 });
+  }
+  const stream = callCedMini.createStream();
+  stream.acceptWaveform({ samples, sampleRate: P.SR });
+  return callCedMini.compute(stream).map((tag) => ({ name: tag.name, prob: tag.prob }));
+}
+function callScopeWasReleased(scope) {
+  const age = Date.now() - (releasedCallScopes.get(scope) || 0);
+  return age < 60000;
+}
+
 const server = http.createServer(async (req, res) => {
   clearTimeout(refreshTimer); // a new request: not idle
   res.on('finish', armRefresh);
@@ -257,6 +285,14 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, emotion: Boolean(emoLabels), emotion_calibrated: emoCal?.kind || null, load_ms: loadMs, ced: path.basename(cedDir) });
     if (req.method === 'GET' && /\/models$/.test(url.pathname)) return send(res, 200, { object: 'list', data: [{ id: 'gigaam-multilingual-v2', object: 'model', owned_by: 'local' }] });
+    if (req.method === 'POST' && url.pathname === '/v1/call-ears/release') {
+      const scope = url.searchParams.get('scope');
+      if (!isCallEarScope(scope)) return send(res, 400, { ok: false });
+      callCam.release(scope);
+      if (releasedCallScopes.size >= 32) releasedCallScopes.delete(releasedCallScopes.keys().next().value);
+      releasedCallScopes.set(scope, Date.now());
+      return send(res, 200, { ok: true });
+    }
     if (req.method === 'POST' && /\/audio\/transcriptions$/.test(url.pathname)) {
       const fd = await form(req);
       const samples = await fileSamples(fd);
@@ -268,7 +304,18 @@ const server = http.createServer(async (req, res) => {
       const fmt = String(fd.get('response_format') || 'json');
       if (fmt === 'text') return send(res, 200, r.text, 'text/plain; charset=utf-8');
       if (fmt === 'verbose_json') return send(res, 200, { task: 'transcribe', language: 'ru', ...r, segments: (r.segments || []).map((s, id) => ({ id, ...s })) });
-      return send(res, 200, { text: r.text, ears: mode === 'wake' ? undefined : { duration: r.duration, segments: r.segments, events: r.events, summary: r.summary, tagged: r.tagged } });
+      // The old host safely ignores call_ears because mode stays "wake".
+      const names = mode === 'wake' ? callEarNames(fd.get('call_ears')) : [];
+      const scope = fd.get('call_scope');
+      const extras = {};
+      const voiced = Boolean(String(r.text || '').trim());
+      if (names.includes('cam') && voiced && isCallEarScope(scope) && !callScopeWasReleased(scope)) {
+        try { extras.cam = { speaker: callCam.label(scope, samples) }; } catch { /* optional */ }
+      }
+      if (names.includes('ced') && voiced) extras.ced = analyzeCallCed(samples, { sampleRate: P.SR, tagger: callSounds });
+      if (names.includes('emotion')) extras.emotion = await callEmotion(samples, { hasSpeech: voiced });
+      return send(res, 200, { text: r.text, ears: mode === 'wake' ? undefined : { duration: r.duration, segments: r.segments, events: r.events, summary: r.summary, tagged: r.tagged },
+        ...(names.length && { callEars: safeCallExtras(names, extras) }) });
     }
     if (url.pathname === '/v1/speakers') {
       const book = speakers();

@@ -23,7 +23,9 @@ test('a ring reaches a waiting phone at once', async () => {
 
 test('wait returns null on timeout when nothing rings', async () => {
   const q = new RingQueue();
-  assert.equal(await q.wait(30), null);
+  // The production waiter is unref'ed; keep the test process alive until it resolves.
+  const [result] = await Promise.all([q.wait(30), require('node:timers/promises').setTimeout(45)]);
+  assert.equal(result, null);
 });
 
 test('only one ring at a time; decline frees the line', () => {

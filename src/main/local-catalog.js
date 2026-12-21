@@ -1,6 +1,8 @@
 'use strict';
 
-const { profileFor } = require('./polystrata');
+const polystrata = require('./polystrata');
+const turbo = require('./inkling-turbo');
+const { profileFor } = polystrata;
 const qwenPolyContext = profileFor().ctx;
 const qwenPolyHeretic = qwenPolyContext === 131072;
 
@@ -298,9 +300,23 @@ function pickInstalledModelName(entry, installed = [], { fast, large } = {}) {
   return null;
 }
 
-function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = DEFAULT_LARGE } = {}) {
+function runtimeInklingProfile(model, { poly = polystrata, inklingTurbo = turbo } = {}) {
+  if (poly.inklingOnPoly(model)) return { ctx: poly.inklingContext(), engine: 'PolyStrata' };
+  if (inklingTurbo.isTargetModel(model) && inklingTurbo.available()) {
+    return { ctx: inklingTurbo.resolveProfile().ctx, engine: 'Turbo' };
+  }
+  return null;
+}
+
+function buildLocalCatalog(installedModels = [], {
+  fast = DEFAULT_FAST, large = DEFAULT_LARGE, poly = polystrata, inklingTurbo = turbo,
+} = {}) {
   const installedList = Array.isArray(installedModels) ? installedModels : [];
   const hasSnapshot = installedList.length > 0;
+  const inkling = runtimeInklingProfile(DEFAULT_INKLING, { poly, inklingTurbo });
+  const fastLabel = inkling ? 'Inkling ' + (inkling.ctx / 1024) + 'K ' + inkling.engine : 'Inkling';
+  const largeProfile = poly.isTargetModel(large) && poly.available('qwen') ? poly.profileFor(large) : null;
+  const qwenLabel = 'Qwen 4' + (largeProfile ? ' ' + (largeProfile.ctx / 1024) + 'K' : '');
   const models = LOCAL_MODEL_CATALOG.map((entry) => {
     const resolvedName = entry.role === 'fast'
       ? (fast || entry.modelName)
@@ -313,6 +329,7 @@ function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = 
         ? Boolean(pickInstalledModelName(entry, installedList, { fast, large }))
         : (entry.id === 'inkling' || entry.id === 'qwen4');
     const selectable = Boolean(installed && !entry.retired);
+    const inklingProfile = entry.id === 'inkling' ? runtimeInklingProfile(resolvedName, { poly, inklingTurbo }) : null;
     return {
       id: entry.id,
       family: entry.family,
@@ -320,10 +337,12 @@ function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = 
       icon: entry.icon,
       title: entry.title,
       subtitle: selectable
-        ? entry.subtitle
+        ? (entry.id === 'inkling'
+          ? 'Основная база' + (inklingProfile ? ' · ' + (inklingProfile.ctx / 1024) + 'K ' + inklingProfile.engine : '')
+          : entry.subtitle)
         : (entry.retired ? entry.subtitle : 'Не установлена на ПК'),
       modelName: resolvedName,
-      defaultCtx: entry.defaultCtx,
+      defaultCtx: inklingProfile?.ctx || entry.defaultCtx,
       useMmap: entry.useMmap,
       installed,
       retired: entry.retired,
@@ -337,6 +356,7 @@ function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = 
     const items = models.filter((m) => m.family === fam.id);
     return {
       ...fam,
+      ...(fam.id === 'inkling' && { subtitle: 'Thinking Machines · ' + fastLabel }),
       selectableCount: items.filter((m) => m.selectable).length,
       models: items,
     };
@@ -345,7 +365,7 @@ function buildLocalCatalog(installedModels = [], { fast = DEFAULT_FAST, large = 
     auto: {
       id: 'auto',
       title: 'Авто · мозг Альтаир',
-      subtitle: 'База: Inkling 64K Turbo + воркер Qwen 4',
+      subtitle: 'База: ' + fastLabel + ' + воркер ' + qwenLabel,
       thinkingMode: 'none',
       efforts: [],
     },
@@ -412,6 +432,7 @@ module.exports = {
   findEntryByModelName,
   pickInstalledModelName,
   buildLocalCatalog,
+  runtimeInklingProfile,
   normalizeEffortForEntry,
   resolveThinkValue,
 };

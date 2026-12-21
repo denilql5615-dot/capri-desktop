@@ -12,6 +12,8 @@ const {
 } = require('../src/main/context-stats');
 const { FAST, MAIN } = require('../src/main/brains');
 const ollama = require('../src/main/ollama');
+const { PhoneBridge } = require('../src/main/phone');
+const { buildLocalCatalog } = require('../src/main/local-catalog');
 
 test('CONTEXT_LIMITS exposes exact verified limits for local and cloud models', () => {
   assert.equal(LOCAL_CONTEXT_DEFAULTS.fast, 65536);
@@ -84,6 +86,75 @@ test('resolveContextLimit and getContextLimits honor live ollama.ctxFor override
   assert.equal(liveMap[MAIN], 20480);
   assert.equal(liveMap.qwen36, 32768);
   assert.equal(liveMap.qwen38, 16384);
+});
+
+test('phone /ping and /agents publish profile-aware windows without changing measured turns', async (t) => {
+  const primary = 'capri-qwen4-iq2:poly';
+  const low = primary + '-64k';
+  const retired = primary + '-32k';
+  const poly = {
+    inklingOnPoly: (model) => model === FAST || model === 'capri-inkling-gsq-uncensored:turbo',
+    inklingContext: () => 262144,
+    isTargetModel: (model) => [primary, low, retired].includes(model),
+    available: (spec) => spec === 'qwen',
+    installedNames: () => [primary, low],
+    profileFor: (model) => ({ ctx: model === primary ? 131072 : 65536 }),
+  };
+  const ctxFor = (model) => model === FAST ? 65536 : model === MAIN ? 16384 : null;
+  const use = { poly, ctxFor };
+  const limits = () => getContextLimits(use);
+  const bridge = new PhoneBridge({
+    token: () => 'context-test',
+    contextLimits: limits,
+    agentsList: async () => ({ contextLimits: limits() }),
+  });
+  const port = await bridge.start(0, '127.0.0.1');
+  t.after(() => bridge.stop());
+  for (const endpoint of ['ping', 'agents']) {
+    const reply = await fetch('http://127.0.0.1:' + port + '/' + endpoint, { headers: { 'x-capri-token': 'context-test' } });
+    assert.equal(reply.status, 200);
+    const { contextLimits: m } = await reply.json();
+    assert.equal(m.auto, 262144);
+    assert.equal(m.inkling, 262144);
+    assert.equal(m[FAST], 262144);
+    assert.equal(m.qwen4_poly, 131072);
+    assert.equal(m[primary], 131072);
+    assert.equal(m.analyst, 131072);
+    assert.equal(m.qwen4_poly64, 65536);
+    assert.equal(m[low], 65536);
+    assert.equal(m.qwen4_poly32, undefined);
+    assert.equal(m.qwen4, 16384);
+    assert.equal(m[MAIN], 16384);
+  }
+  const catalog = buildLocalCatalog([FAST, MAIN, primary, low], { fast: FAST, large: primary, poly });
+  assert.match(catalog.auto.subtitle, /Inkling 256K PolyStrata.*Qwen 4 128K/);
+  assert.equal(catalog.models.find((m) => m.id === 'inkling').defaultCtx, 262144);
+  assert.equal(catalog.models.find((m) => m.id === 'qwen4').defaultCtx, 16384);
+  assert.equal(resolveContextLimit('auto', 'ollama', use), 262144);
+  assert.equal(resolveContextLimit('qwen4_poly', 'ollama', use), 131072);
+  assert.equal(resolveContextLimit(low, 'ollama', use), 65536);
+  assert.equal(resolveContextLimit('qwen4', 'ollama', use), 16384);
+  assert.equal(buildContextStats({ model: primary, provider: 'ollama', maxTokens: 65536, actualPromptTokens: 23 }).maxTokens, 65536);
+});
+
+test('Inkling HUD respects Turbo profile when PolyStrata is unavailable', () => {
+  const poly = {
+    inklingOnPoly: () => false,
+    isTargetModel: () => false,
+    installedNames: () => [],
+  };
+  const inklingTurbo = {
+    isTargetModel: (model) => model === FAST,
+    available: () => true,
+    resolveProfile: () => ({ ctx: 32768 }),
+  };
+  const use = { poly, inklingTurbo, ctxFor: () => 65536 };
+  assert.match(buildLocalCatalog([FAST, MAIN], use).auto.subtitle, /Inkling 32K Turbo/);
+  assert.equal(getContextLimits(use).auto, 32768);
+  assert.equal(resolveContextLimit('inkling', 'ollama', use), 32768);
+  assert.equal(getContextLimits(use).qwen4_poly, undefined);
+  inklingTurbo.available = () => false;
+  assert.equal(getContextLimits(use).auto, 65536);
 });
 
 test('estimateTokens differentiates Cyrillic (~3.2 chars/tok), Latin (~4 chars/tok), and code density', () => {

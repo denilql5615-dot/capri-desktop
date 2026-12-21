@@ -25,6 +25,66 @@ const voicePresets = require('./voice/presets');
 const voiceStream = require('./voice/stream');
 const { CallEngine } = require('./call-engine');
 const { ringQueue } = require('./phone-ring');
+const { callEarNames, safeCallExtras, isCallEarScope } = require('./ears/call-extras');
+const CALL_EARS_URL = 'http://127.0.0.1:8766';
+const CALL_WAV_MAX = 800044;
+const CALL_WAV_UPLOAD_TIMEOUT_MS = 30000;
+
+function isCallWav(wav) {
+  return wav.length > 44 && wav.length <= CALL_WAV_MAX && wav.length % 2 === 0 &&
+    wav.toString('latin1', 0, 4) === 'RIFF' && wav.readUInt32LE(4) === wav.length - 8 &&
+    wav.toString('latin1', 8, 16) === 'WAVEfmt ' && wav.readUInt32LE(16) === 16 &&
+    wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 1 && wav.readUInt32LE(24) === 16000 &&
+    wav.readUInt32LE(28) === 32000 && wav.readUInt16LE(32) === 2 && wav.readUInt16LE(34) === 16 &&
+    wav.toString('latin1', 36, 40) === 'data' && wav.readUInt32LE(40) === wav.length - 44;
+}
+
+function readCallWav(req) {
+  const sizeHeader = req.headers['content-length'];
+  if (sizeHeader !== undefined && Number(sizeHeader) > CALL_WAV_MAX) {
+    return Promise.reject(Object.assign(new Error('WAV too large'), { status: 413 }));
+  }
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    const finish = (err, body) => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('close', onClose);
+      req.off('error', onError);
+      chunks.length = 0;
+      if (err) {
+        req.pause();
+        reject(err);
+      } else {
+        resolve(body);
+      }
+    };
+    const fail = (status, message) => finish(Object.assign(new Error(message), { status }));
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > CALL_WAV_MAX) return fail(413, 'WAV too large');
+      chunks.push(chunk);
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks, size));
+    const onClose = () => fail(400, 'WAV upload closed');
+    const onError = () => fail(400, 'WAV upload failed');
+    const timer = setTimeout(() => fail(408, 'WAV upload timed out'), CALL_WAV_UPLOAD_TIMEOUT_MS);
+    timer.unref?.();
+    req.on('end', onEnd);
+    req.on('close', onClose);
+    req.on('error', onError);
+    req.on('data', onData);
+  });
+}
+
+function releaseCallCam(names, scope) {
+  if (!names.includes('cam') || !isCallEarScope(scope)) return;
+  const url = new URL('/v1/call-ears/release', CALL_EARS_URL);
+  url.searchParams.set('scope', scope);
+  void fetch(url.href, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(1000) }).catch(() => {});
+}
 
 const CLOUD_CALL_MODEL_RE = /^(?:claude|codex|agy|antigravity|gemini|opus|sonnet|haiku|gpt[-_]|sol|astra|terra|luna|neon|hydrogen|argon|flash)(?:[:/\s-].*)?$/i;
 const isCloudCallModel = (model) => Boolean(model && CLOUD_CALL_MODEL_RE.test(String(model).trim()));
@@ -440,6 +500,7 @@ function parsePromptFlags(rawText, body = {}) {
 class PhoneBridge {
   constructor(deps) {
     this.d = deps;
+    this.callEarDiagnostics = callEarNames(deps.callEars);
     this.server = null;
     this.audio = new Map();
     this.turns = [];
@@ -1699,13 +1760,88 @@ class PhoneBridge {
       if (req.method === 'POST' && url.pathname === '/ring/hangup') {
         const body = await this.readJson(req);
         const r = ringQueue.hangUp(body.id);
+        if (r.ok) releaseCallCam(this.callEarDiagnostics, r.callId);
         return this.send(res, r.ok ? 200 : 404, r);
+      }
+      // The paired phone may send one bounded PCM phrase when GigaAM is unavailable on-device.
+      // Raw WAV avoids the base64 expansion on the paired transport; older clients can still send JSON.
+      if (req.method === 'POST' && url.pathname === '/call/listen') {
+        const mime = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+        const raw = mime === 'audio/wav';
+        const body = raw ? {
+          ringId: req.headers['x-capri-ring-id'],
+          callId: req.headers['x-capri-call-id'],
+        } : await this.readJson(req, 1100000);
+        const { callId, ringId } = body;
+        const session = typeof callId === 'string' && callId ? this.callEngine.get(callId) : null;
+        const active = () => {
+          const ring = typeof ringId === 'string' && ringId ? ringQueue.status(ringId) : null;
+          return Boolean(session && this.callEngine.get(callId) === session && !session.endedAt && !session.micMuted &&
+            ring?.ok && ring.state === 'accepted' && ring.callId === callId);
+        };
+        // Raw uploads are scoped before starting to consume the body; legacy IDs live in the JSON.
+        if (!active()) {
+          return this.send(res, 409, { ok: false, error: 'Нет активного звонка.' });
+        }
+        this.ringListening ??= new Set();
+        if (this.ringListening.has(callId)) return this.send(res, 429, { ok: false, error: 'Фраза уже распознаётся.' });
+        this.ringListening.add(callId);
+        try {
+          let wav;
+          if (raw) {
+            try {
+              wav = await readCallWav(req);
+            } catch (err) {
+              if (res.destroyed) return;
+              res.setHeader('connection', 'close');
+              return this.send(res, err.status || 400, { ok: false, error: err.message || 'bad WAV upload' });
+            }
+          } else {
+            const encoded = body.wav;
+            if (typeof encoded !== 'string' || encoded.length > 1066728 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+              return this.send(res, 400, { ok: false, error: 'Нужен короткий WAV.' });
+            }
+            wav = Buffer.from(encoded, 'base64');
+          }
+          if (!active()) {
+            return this.send(res, 409, { ok: false, error: 'Звонок завершён или микрофон выключен.' });
+          }
+          if (!isCallWav(wav)) {
+            return this.send(res, 400, { ok: false, error: 'Неверный формат WAV.' });
+          }
+          try {
+            const form = new FormData();
+            form.append('file', new Blob([wav], { type: 'audio/wav' }), 'phrase.wav');
+            form.append('mode', 'wake');
+            if (this.callEarDiagnostics.length) {
+              form.append('call_ears', this.callEarDiagnostics.join(','));
+              if (isCallEarScope(session.id)) form.append('call_scope', session.id);
+            }
+            const result = await fetch(CALL_EARS_URL + '/v1/audio/transcriptions', {
+              method: 'POST', body: form, redirect: 'error', signal: AbortSignal.timeout(20000),
+            });
+            if (!result.ok) throw new Error('ears unavailable');
+            const answer = await result.json();
+            if (!active()) {
+              return this.send(res, 409, { ok: false, error: 'Звонок завершён или микрофон выключен.' });
+            }
+            return this.send(res, 200, { ok: true, text: String(answer.text || '').trim().slice(0, 4000),
+              ...(this.callEarDiagnostics.length && { callEars: safeCallExtras(this.callEarDiagnostics, answer.callEars) }) });
+          } catch {
+            return this.send(res, 503, { ok: false, error: 'Уши GigaAM на ПК недоступны.' });
+          }
+        } finally {
+          this.ringListening.delete(callId);
+        }
       }
       if (req.method === 'POST' && url.pathname === '/call/start') {
         const body = await this.readJson(req, MAX_BODY * 4);
         // a call that answers a ring: what the caller said opens the conversation
         const ring = body.ringId ? ringQueue.status(body.ringId) : null;
         const ringOk = ring?.ok && ring.state === 'accepted';
+        if (body.ringId && (!ringOk || ring.callId)) {
+          return this.send(res, 409, { ok: false, error: 'Вызов не принят или звонок уже начат.' });
+        }
         const history = Array.isArray(body.history) ? body.history.slice() : [];
         if (ringOk) history.push({ role: 'assistant', content: ring.text });
         const started = this.callEngine.start({
@@ -1719,8 +1855,8 @@ class PhoneBridge {
           source: ringOk ? 'ring' : (body.source || 'phone'),
           history,
         });
-        if (ringOk && started?.callId) ringQueue.linkCall(ring.id, started.callId);
-        return this.send(res, 200, started);
+        const linked = ringOk && started?.callId && ringQueue.linkCall(ring.id, started.callId).ok;
+        return this.send(res, 200, linked ? { ...started, callListenWav: true } : started);
       }
       if (req.method === 'GET' && url.pathname === '/call/status') {
         const callId = url.searchParams.get('callId') || '';
@@ -1762,6 +1898,7 @@ class PhoneBridge {
         const session = this.callEngine.get(body.callId);
         const ended = await this.callEngine.end(body.callId);
         if (body.ringId) ringQueue.hangUp(body.ringId);
+        if (ended?.ok && session?.source === 'ring') releaseCallCam(this.callEarDiagnostics, session.id);
         if (ended?.ok && !ended.isolated && ended.turnsCount > 0) {
           const savedId = this.d.log?.({
             said: `Голосовой звонок (${ended.turnsCount} реплик, ${ended.durationSec} с)`,
