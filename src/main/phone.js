@@ -116,6 +116,7 @@ async function videoStills(file, count = 3) {
 }
 const MAX_RESEARCH_REPORT_BYTES = 256 * 1024;
 const AUDIO_TTL_MS = 10 * 60 * 1000;
+const GREETING_TTL_MS = 3 * 60_000;
 const AUDIO_MAX = 20;
 const TURNS = 12;
 const MAX_CHAT_HISTORY_ROWS = 1000;
@@ -836,7 +837,9 @@ class PhoneBridge {
       });
       this.handle(req, res);
     });
-    server.keepAliveTimeout = 15_000;
+    // A new Tor stream to the onion costs ~3.5 s, a request on an open one ~0.4 s (2026-12-21):
+    // keep idle phone sockets long enough to outlive a pause between call turns.
+    server.keepAliveTimeout = 75_000;
     server.headersTimeout = 20_000;
     server.requestTimeout = 0;
     return new Promise((resolve, reject) => {
@@ -937,6 +940,16 @@ class PhoneBridge {
       });
       req.on('error', reject);
     });
+  }
+
+  /** Start the ring's opening line as soon as the phone gets the ring, so /speak finds it ready. */
+  prewarmGreeting(text) {
+    const clean = String(text || '').trim();
+    if (!clean || typeof this.d.speak !== 'function') return;
+    const g = this.greeting;
+    if (g && g.text === clean && Date.now() - g.at < GREETING_TTL_MS) return;
+    const p = Promise.resolve().then(() => this.d.speak(clean, {})).catch(() => null);
+    this.greeting = { text: clean, at: Date.now(), p };
   }
 
   pruneAudio(now = Date.now()) {
@@ -1736,7 +1749,10 @@ class PhoneBridge {
         };
         if (!text && !speakOpts.reaction) return this.send(res, 400, { ok: false, error: 'Нужен текст для озвучки.' });
         if (typeof this.d.speak !== 'function') return this.send(res, 503, { ok: false, error: 'Озвучка на ПК недоступна.' });
-        const data = await this.d.speak(text, speakOpts).catch((err) => {
+        const g = this.greeting;
+        const prepared = g && !Object.keys(speakOpts).length && g.text === text && Date.now() - g.at < GREETING_TTL_MS
+          ? await g.p : null;
+        const data = prepared || await this.d.speak(text, speakOpts).catch((err) => {
           console.warn('[altair] /speak error:', err?.message || err);
           return null;
         });
@@ -1744,12 +1760,17 @@ class PhoneBridge {
         const id = `${crypto.randomUUID().replace(/-/g, '')}.mp3`;
         this.audio.set(id, { data, at: Date.now() });
         this.pruneAudio();
-        return this.send(res, 200, { ok: true, audio: `/audio/${id}` });
+        // inline: the phone gets the MP3 in this answer and skips a GET (a new Tor stream each)
+        return this.send(res, 200, {
+          ok: true, audio: `/audio/${id}`,
+          ...(body.inline === true && { audioBase64: Buffer.from(data).toString('base64') }),
+        });
       }
       // incoming call from the PC (2026-12-21): the phone long-polls, answers, and links the live call
       if (req.method === 'GET' && url.pathname === '/ring/wait') {
         const timeoutMs = Number(url.searchParams.get('timeout') || 25) * 1000;
         const ring = await ringQueue.wait(timeoutMs);
+        if (ring?.text) this.prewarmGreeting(ring.text);
         return this.send(res, 200, { ok: true, ring });
       }
       if (req.method === 'POST' && url.pathname === '/ring/answer') {
@@ -3010,6 +3031,7 @@ class PhoneBridge {
     if (!text && !imageB64List.length) return this.send(res, 400, { ok: false, error: 'Пустой запрос.' });
 
     const wantsStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
+    const inlineAudio = wantsStream && body.inlineAudio === true;
     let keepAlive = null;
     const emit = (event, payload) => {
       if (!wantsStream || res.destroyed || res.writableEnded) return;
@@ -3079,7 +3101,7 @@ class PhoneBridge {
         const audioUrl = storeAudio(f.mp3);
         const chunkMeta = { index: -1, url: audioUrl, text: f.text, slot: f.slot, isFiller: true };
         audioChunks.push(chunkMeta);
-        emit('audio', chunkMeta);
+        emit('audio', inlineAudio ? { ...chunkMeta, b64: Buffer.from(f.mp3).toString('base64') } : chunkMeta);
       } catch {}
     };
 
@@ -3115,7 +3137,8 @@ class PhoneBridge {
             isFiller: false,
           };
           audioChunks.push(meta);
-          emit('audio', meta);
+          // inline: audio rides the open SSE stream, no GET per piece (over Tor each GET was a new stream)
+          emit('audio', inlineAudio ? { ...meta, b64: Buffer.from(chunk.mp3).toString('base64') } : meta);
         },
       });
 
