@@ -100,7 +100,7 @@ async function inklingReply(text, onDelta) {
   const res = await realFetch('http://127.0.0.1:18797/v1/chat/completions', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      model: 'capri-inkling-gsq-uncensored:noproj', stream: true, max_tokens: 400, temperature: 0.75, reasoning_effort: 'none', // a call's default effort (call-engine.js)
+      model: 'capri-inkling-gsq-uncensored:noproj', stream: true, max_tokens: 400, temperature: 0.75, reasoning_effort: 'minimal', // Danyal's chosen effort in the working Altair (21.12)
       messages: [
         { role: 'system', content: 'Ты Альта, живой голосовой ассистент Дани. Это телефонный звонок: отвечай по-русски, разговорно и тепло, 2–4 предложения, без списков, разметки и эмодзи.' },
         { role: 'user', content: text },
