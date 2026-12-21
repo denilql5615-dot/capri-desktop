@@ -1,5 +1,5 @@
 'use strict';
-// Usage: node series.cjs <series-dir> <code-root> <one|phrases> [calls=5] [long|short] [opus|pcm|mp3]
+// Usage: node series.cjs <series-dir> <code-root> <one|phrases> [calls=5] [long|short] [opus|pcm|mp3] [noaccent]
 // Runs fixture.cjs once per call: waits until Tor is up, the phone long-polls and the greeting is
 // ready, then rings (arm.once). Waits for the hang-up, keeps status.json, starts the next call.
 // Stop: create <series-dir>\stop.series (the current call ends at the next step).
@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const [dirArg, root, pieces = 'one', callsArg = '5', replyArg = '', formatArg = 'mp3'] = process.argv.slice(2);
+const [dirArg, root, pieces = 'one', callsArg = '5', replyArg = '', formatArg = 'mp3', accentArg = ''] = process.argv.slice(2);
 const dir = path.resolve(dirArg);
 const calls = Number(callsArg) || 5;
 fs.mkdirSync(dir, { recursive: true });
@@ -21,7 +21,7 @@ const read = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } cat
     if (fs.existsSync(path.join(dir, 'stop.series'))) break;
     const run = path.join(dir, `call-${i}`);
     fs.mkdirSync(run, { recursive: true });
-    const child = spawn(process.execPath, [path.join(__dirname, 'fixture.cjs'), run, root, pieces, replyArg, formatArg], {
+    const child = spawn(process.execPath, [path.join(__dirname, 'fixture.cjs'), run, root, pieces, replyArg, formatArg, accentArg], {
       windowsHide: true, stdio: 'ignore', env: { ...process.env, NODE_PATH: 'D:\\Capri\\capri-desktop\\node_modules' },
     });
     const exited = new Promise((r) => child.on('exit', (code) => r(code)));

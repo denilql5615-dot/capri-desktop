@@ -13,6 +13,10 @@ const { forSpeech: speakable } = require('./normalize');
 const FILLER_DELAY_MS = 3000;
 const MAX_SPOKEN_CHARS = 1800;
 const QWENTTS_SPLIT = Object.freeze({ minFirstChars: 40, firstMaxChars: 160, minChars: 220, maxChars: 420 });
+// A continuous stream (Opus/PCM to the phone) has no joints, so her voice may start at the first comma or sentence
+// end after 20 characters instead of 40 (21.12: Danyal traded a little of the first phrase's intonation for it).
+// MP3 pieces keep the old split: there an extra cut is an extra joint.
+const STREAM_FIRST_CLAUSE_CHARS = 20;
 
 // Common abbreviations where a trailing dot must NOT end a spoken sentence.
 const ABBREV_RE = /(?:^|[\s(])(?:т\.(?:д|е|п|к|н|ч)|и т\.д|и т\.п|г|гг|см|стр|рис|гл|ул|д|кв|мин|сек|руб|тыс|млн|млрд|им|др|пр|проф|e\.g|i\.e|vs|etc|mr|mrs|ms|dr|st)\.$/i;
@@ -24,7 +28,7 @@ const fillerMp3Cache = new Map();
  * Keeps normal spoken replies (<= 360 chars) as ONE continuous smooth TTS clip (zero choppy pauses or
  * repeated ICL reference encoding overhead), splitting only genuinely long explanations at sentence ends.
  */
-function createSentenceSplitter({ minFirstChars = 360, firstMaxChars = 420, minChars = 220, maxChars = 420 } = {}) {
+function createSentenceSplitter({ minFirstChars = 360, firstClauseChars = 0, firstMaxChars = 420, minChars = 220, maxChars = 420 } = {}) {
   let buf = '';
   let emitted = 0;
   let inFence = false;
@@ -89,12 +93,26 @@ function createSentenceSplitter({ minFirstChars = 360, firstMaxChars = 420, minC
     return -1;
   }
 
+  /** The first clause break (", ", "; ", ": ", " — ") at or after `minLen` characters, or -1. */
+  function findClauseIndex(text, minLen) {
+    for (let i = minLen - 1; i + 1 < text.length; i++) {
+      const ch = text[i];
+      if ((ch === ',' || ch === ';' || ch === ':' || ch === '—') && text[i + 1] === ' ') return i + 1;
+    }
+    return -1;
+  }
+
   function drain() {
     const ready = [];
     while (buf.length > 0) {
       const minLen = emitted === 0 ? minFirstChars : minChars;
       const softMax = emitted === 0 ? firstMaxChars : maxChars;
-      const cut = findSplitIndex(buf, minLen, softMax);
+      let cut = findSplitIndex(buf, minLen, softMax);
+      if (emitted === 0 && firstClauseChars > 0) {
+        // the earliest of: a sentence end or a clause break after firstClauseChars
+        const early = [findSplitIndex(buf, firstClauseChars, softMax), findClauseIndex(buf, firstClauseChars)].filter((i) => i > 0);
+        if (early.length) cut = Math.min(...early);
+      }
       if (cut === -1) break;
       const piece = buf.slice(0, cut).trim();
       buf = buf.slice(cut).replace(/^[ \t]+/, '');
@@ -170,7 +188,9 @@ function createVoiceStream({
 } = {}) {
   // qwentts.cpp keeps every reference encoded, so a short first piece costs nothing extra: her first sentence
   // (from 40 characters) starts the voice; later pieces stay long for one smooth intonation (2026-12-08)
-  const splitter = createSentenceSplitter(herVoice.engine(voice) === 'qwentts' ? QWENTTS_SPLIT : undefined);
+  const splitter = createSentenceSplitter(herVoice.engine(voice) === 'qwentts'
+    ? { ...QWENTTS_SPLIT, ...(typeof onPcm === 'function' && { firstClauseChars: STREAM_FIRST_CLAUSE_CHARS }) }
+    : undefined);
   const internalAbort = new AbortController();
   const combinedSignal = signal ? AbortSignal.any([signal, internalAbort.signal]) : internalAbort.signal;
 

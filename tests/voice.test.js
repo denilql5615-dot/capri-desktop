@@ -262,3 +262,12 @@ test('qwentts quietCut: a real pause between words wins over a quiet spot inside
   const back = qw.quietCut(flat, Math.round(SR * 1.2) * 2, 0.4) / 2 / SR;
   assert.ok(Math.abs(back - 1.01) < 0.02, `fallback quietest spot: ${back}`);
 });
+
+test('sentence splitter: firstClauseChars starts the voice at the first comma after 20 chars (stream mode only)', () => {
+  const { createSentenceSplitter, QWENTTS_SPLIT } = require('../src/main/voice/stream');
+  const text = 'Я услышала тебя. Сейчас я скажу длинную реплику, чтобы проверить стыки. ';
+  const stream = createSentenceSplitter({ ...QWENTTS_SPLIT, firstClauseChars: 20 });
+  assert.deepStrictEqual(stream.push(text), ['Я услышала тебя. Сейчас я скажу длинную реплику,']);
+  const pieces = createSentenceSplitter(QWENTTS_SPLIT);
+  assert.deepStrictEqual(pieces.push(text), ['Я услышала тебя. Сейчас я скажу длинную реплику, чтобы проверить стыки.']);
+});
