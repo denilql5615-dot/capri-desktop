@@ -233,8 +233,10 @@ test('qwentts stream: a short first piece, then growing pieces cut at the quiete
 
 test('accent: a stressed vowel becomes a capital, one-vowel words and the rest stay as they were', () => {
   const accent = require('../src/main/voice/accent');
-  assert.strictEqual(accent.capitalize('Зам+ок на двер+и сл+оман, а в з+амке живёт кор+оль.'), 'ЗамОк на дверИ слОман, а в зАмке живёт королЬ.'.replace('королЬ', 'корОль'));
-  assert.strictEqual(accent.capitalize('Н+у т+ы же у н+ас, Д+аня, 7 ГБ'), 'Ну ты же у нас, ДАня, 7 ГБ');
+  // a stressed word is lowercased first: one capital per word (21.12)
+  assert.strictEqual(accent.capitalize('Зам+ок на двер+и сл+оман, а в з+амке живёт кор+оль.'), 'замОк на дверИ слОман, а в зАмке живёт корОль.');
+  assert.strictEqual(accent.capitalize('Н+у т+ы же у н+ас, Д+аня, 7 ГБ'), 'Ну ты же у нас, дАня, 7 ГБ');
+  assert.strictEqual(accent.capitalize('Сейч+ас ма+як, Маяк без отметки'), 'сейчАс маЯк, Маяк без отметки');
   assert.strictEqual(accent.capitalize('без ударений'), 'без ударений');
 });
 

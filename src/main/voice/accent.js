@@ -27,13 +27,17 @@ const waiting = new Map();
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
 const available = (voice) => fs.existsSync(opt(voice, 'accentPython'));
 
-/** "+" before a vowel -> that vowel in capitals, only in words with two or more vowels. */
+/**
+ * "+" before a vowel -> that vowel in capitals, only in words with two or more vowels. A word that gets a stress
+ * capital is lowercased first: two capitals in one word («СейчАс», «МаЯк» at the start of a sentence) made the
+ * engine stumble — «СейчАс» came out as a Latin «S» (21.12).
+ */
 function capitalize(marked) {
   return String(marked).replace(/[А-Яа-яЁё+]+/g, (word) => {
     const plain = word.replace(/\+/g, '');
     const vowels = [...plain].filter((c) => VOWELS.includes(c)).length;
-    if (vowels < 2) return plain;
-    return word.replace(/\+([аеёиоуыэюяАЕЁИОУЫЭЮЯ])/g, (_, v) => v.toUpperCase()).replace(/\+/g, '');
+    if (vowels < 2 || !word.includes('+')) return plain;
+    return word.toLowerCase().replace(/\+([аеёиоуыэюя])/g, (_, v) => v.toUpperCase()).replace(/\+/g, '');
   });
 }
 
