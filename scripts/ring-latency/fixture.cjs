@@ -12,6 +12,8 @@ const root = path.resolve(process.argv[3] || path.join(__dirname, '..', '..'));
 const pieces = process.argv[4] === 'phrases' ? 'phrases' : 'one';
 // 'long': a reply of several sentences, to hear the seams between many pieces
 const longReply = process.argv[5] === 'long';
+// reply audio to the phone: 'opus' (one continuous stream), 'pcm' (raw, the reference) or 'mp3' (pieces)
+const audioFormat = ['opus', 'pcm', 'mp3'].includes(process.argv[6]) ? process.argv[6] : 'mp3';
 const t0 = performance.now(); const rel = () => Math.round(performance.now() - t0);
 const home = path.join(process.env.APPDATA, 'capri-desktop');
 const token = fs.readFileSync(path.join(home, 'phone-link.txt'), 'utf8').match(/^token=(\S+)/m)?.[1];
@@ -34,7 +36,7 @@ voice.synthStream = async (text, cfg, onPiece, options) => {
 };
 
 const bridge = new PhoneBridge({
-  token: () => token, artifactsDir: runDir, contextLimits: () => ({}), externalBlocked: () => true, callEars: 'emotion,ced,cam',
+  token: () => token, artifactsDir: runDir, callAudioFormat: () => audioFormat, contextLimits: () => ({}), externalBlocked: () => true, callEars: 'emotion,ced,cam',
   voiceConfig: () => voiceCfg,
   speak: async () => {
     if (!greeting) throw new Error('Greeting is not prewarmed');
@@ -78,7 +80,7 @@ const out = path.join(runDir, 'status.json');
 let sockets = 0; const socketIds = new WeakMap();
 function report(state = 'running') {
   fs.writeFileSync(out, JSON.stringify({
-    root, pieces, sockets, times: times.slice(-600), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
+    root, pieces, audioFormat, sockets, times: times.slice(-600), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
     ring: ring ? ringQueue.status(ring.id).state : null, usersHungUp
   }));
 }
