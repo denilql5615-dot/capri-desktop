@@ -76,7 +76,7 @@ const out = path.join(runDir, 'status.json');
 let sockets = 0; const socketIds = new WeakMap();
 function report(state = 'running') {
   fs.writeFileSync(out, JSON.stringify({
-    root, pieces, sockets, times: times.slice(-60), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
+    root, pieces, sockets, times: times.slice(-600), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
     ring: ring ? ringQueue.status(ring.id).state : null, usersHungUp
   }));
 }
