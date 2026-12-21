@@ -14,7 +14,21 @@ const readline = require('node:readline');
 const DEFAULTS = {
   accentPython: 'D:\\Capri\\tools\\ruaccent-venv\\Scripts\\python.exe',
   accentTimeoutMs: 400, // a line takes ~50 ms
+  // 'model': RUAccent (homographs + fixes dictionary); 'dict': only our stress-fixes.json, no model, no Python;
+  // 'off': the line as written. A/B by ear on 21.12 decides which one stays.
+  accentMode: 'model',
 };
+const FIXES = (() => {
+  try {
+    const j = require('./stress-fixes.json');
+    return Object.fromEntries(Object.entries(j).filter(([k]) => !k.startsWith('_')).map(([k, v]) => [k.toLowerCase(), v]));
+  } catch { return {}; }
+})();
+
+/** Our fixes dictionary alone: a word lookup, no model. */
+function dictStress(text) {
+  return capitalize(String(text).replace(/[А-Яа-яЁё]+/g, (w) => FIXES[w.toLowerCase()] || w));
+}
 const SCRIPT = path.join(__dirname, 'accent_server.py');
 const VOWELS = 'аеёиоуыэюяАЕЁИОУЫЭЮЯ';
 
@@ -25,7 +39,7 @@ let seq = 0;
 const waiting = new Map();
 
 const opt = (voice, k) => voice?.[k] ?? DEFAULTS[k];
-const available = (voice) => fs.existsSync(opt(voice, 'accentPython'));
+const available = (voice) => opt(voice, 'accentMode') === 'model' && fs.existsSync(opt(voice, 'accentPython'));
 
 /**
  * "+" before a vowel -> that vowel in capitals, only in words with two or more vowels. A word that gets a stress
@@ -73,6 +87,9 @@ function stop() {
 /** The line with its stresses as capitals, or the line itself when RUAccent is missing, down or slow. */
 async function stress(text, voice) {
   const src = String(text || '');
+  const mode = opt(voice, 'accentMode');
+  if (mode === 'off') return src;
+  if (mode === 'dict') return dictStress(src);
   if (!src.trim() || !available(voice)) return src;
   start(voice);
   if (!loaded) return src; // still loading (~4 s after her voice starts): this line goes as it is, without waiting
@@ -86,4 +103,4 @@ async function stress(text, voice) {
   return marked ? capitalize(marked) : src;
 }
 
-module.exports = { DEFAULTS, capitalize, stress, start, stop, available };
+module.exports = { DEFAULTS, capitalize, stress, start, stop, available, dictStress };

@@ -23,8 +23,10 @@ const { ringQueue } = require(path.join(root, 'src/main/phone-ring.js'));
 const voice = require(path.join(root, 'src/main/voice'));
 // RuAccent: on, as in the working Altair (default venv path); 'noaccent' as the 8th argument turns it off, like
 // Dot's stands before 21.12 that pointed accentPython at a missing file
-const accentOn = process.argv[7] !== 'noaccent';
-const voiceCfg = { ttsPort: 18767, ttsIdleMin: 3, ...(!accentOn && { accentPython: path.join(__dirname, 'no-accent-process.exe') }) };
+// 'dict': only our stress-fixes.json, no RUAccent model (21.12 A/B)
+const accentMode = process.argv[7] === 'noaccent' ? 'off' : process.argv[7] === 'dict' ? 'dict' : 'model';
+const accentOn = accentMode === 'model';
+const voiceCfg = { ttsPort: 18767, ttsIdleMin: 3, accentMode };
 if (voice.missing(voiceCfg).length) throw new Error('Local Qwen TTS assets unavailable');
 // load the stress model at once (~8 s), so the greeting prepared before the ring already has its stresses
 if (accentOn) require(path.join(root, 'src/main/voice/accent.js')).start(voiceCfg);
@@ -85,7 +87,7 @@ const out = path.join(runDir, 'status.json');
 let sockets = 0; const socketIds = new WeakMap();
 function report(state = 'running') {
   fs.writeFileSync(out, JSON.stringify({
-    root, pieces, audioFormat, accent: accentOn, sockets, times: times.slice(-600), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
+    root, pieces, audioFormat, accent: accentMode, sockets, times: times.slice(-600), state, serverReady: Boolean(server.listening), torReady, torEvent, earsReady, diagnostics, authRejected, audioFetched, listenBytes, listenBodies, headerErrors, wakeSeen, listenSeen, listenOk, turnSeen, phraseMatched,
     ring: ring ? ringQueue.status(ring.id).state : null, usersHungUp
   }));
 }
