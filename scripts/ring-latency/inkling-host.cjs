@@ -18,7 +18,14 @@ write({ state: 'loading' });
   const r = await poly.ensure({ spec: 'inkling' });
   write({ state: r.ok ? 'ready' : 'failed', loadMs: Date.now() - t0, status: poly.status?.() });
   if (!r.ok) process.exit(1);
-  const tick = setInterval(() => {
+  let n = 0;
+  const tick = setInterval(async () => {
+    // PolyStrata unloads Inkling after 5 idle minutes counted by its module (21.12 run K: it slept before the
+    // calls); ensure() on a healthy engine renews that timer, as each turn of the working Altair does
+    if (++n % 60 === 0) {
+      const again = await poly.ensure({ spec: 'inkling' }).catch(() => ({ ok: false }));
+      write({ state: again.ok ? 'ready' : 'failed', renewedAt: new Date().toISOString(), status: poly.status?.() });
+    }
     if (fs.existsSync(stopFile)) {
       clearInterval(tick);
       poly.stop('series-end');

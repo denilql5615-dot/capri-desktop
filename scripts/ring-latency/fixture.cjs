@@ -133,8 +133,14 @@ bridge.reply = async (flags) => {
   const phrase = String(flags.text || "").toLowerCase();
   phraseMatched ||= phrase.includes('синий') && phrase.includes('маяк');
   if (brain === 'inkling') {
-    const reply = await inklingReply(String(flags.text || ''), flags.onDelta);
-    return { reply, brain: 'inkling' };
+    try {
+      const reply = await inklingReply(String(flags.text || ''), flags.onDelta);
+      return { reply, brain: 'inkling' };
+    } catch (e) {
+      times.push({ phase: 'llm-error', error: String(e?.cause?.code || e?.message || e).slice(0, 80) });
+      report();
+      throw e;
+    }
   }
   const reply = longReply
     ? 'Я услышала тебя. Сейчас я скажу длинную реплику, чтобы проверить, как звучат стыки между кусками. '
