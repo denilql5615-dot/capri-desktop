@@ -25,6 +25,7 @@ const voicePresets = require('./voice/presets');
 const voiceStream = require('./voice/stream');
 const { CallEngine } = require('./call-engine');
 const { ringQueue } = require('./phone-ring');
+const { createOpusStream } = require('./voice/opus-stream');
 const { callEarNames, safeCallExtras, isCallEarScope } = require('./ears/call-extras');
 const CALL_EARS_URL = 'http://127.0.0.1:8766';
 const CALL_WAV_MAX = 800044;
@@ -3032,6 +3033,14 @@ class PhoneBridge {
 
     const wantsStream = body.stream === true || /\btext\/event-stream\b/i.test(req.headers.accept || '');
     const inlineAudio = wantsStream && body.inlineAudio === true;
+    // one continuous stream instead of MP3 pieces (2026-12-21): the phone lists what it can play, the PC picks
+    // (callAudioFormat: 'opus' | 'pcm' | 'mp3' — pcm is the uncompressed reference for the measure)
+    const canPlay = Array.isArray(body.audioFormats) ? body.audioFormats : [];
+    const wanted = typeof this.d.callAudioFormat === 'function' ? this.d.callAudioFormat() : 'opus';
+    const streamFormat = inlineAudio && ['opus', 'pcm'].includes(wanted) && canPlay.includes(wanted) ? wanted : null;
+    let opus = null;
+    let pcmSent = false;
+    const packOpus = (pkts) => Buffer.concat(pkts.flatMap((p) => { const h = Buffer.alloc(2); h.writeUInt16LE(p.length); return [h, p]; }));
     let keepAlive = null;
     const emit = (event, payload) => {
       if (!wantsStream || res.destroyed || res.writableEnded) return;
@@ -3106,14 +3115,32 @@ class PhoneBridge {
     };
 
     const armFillerTimer = (kind) => {
-      if (speakerMuted || fillerSent || firstSpeechEmitted || fillerTimer) return;
+      // a filler is an MP3 piece: not mixed into a continuous stream
+      if (speakerMuted || fillerSent || firstSpeechEmitted || fillerTimer || streamFormat) return;
       fillerTimer = setTimeout(() => { void triggerFiller(kind); }, voiceStream.FILLER_DELAY_MS);
       fillerTimer.unref?.();
     };
 
-    const synthSentence = typeof this.d.synthCallSentence === 'function'
+    const synthSentence = typeof this.d.synthCallSentence === 'function' && !streamFormat
       ? this.d.synthCallSentence
       : null;
+    const onPcm = !streamFormat ? null : async (pcm) => {
+      if (abort.signal.aborted) return;
+      firstSpeechEmitted = true;
+      cancelFiller();
+      if (streamFormat === 'pcm') {
+        pcmSent = true;
+        emit('pcm', { b64: Buffer.from(pcm).toString('base64'), rate: 24000 });
+        return;
+      }
+      if (!opus) {
+        opus = createOpusStream({
+          onHead: (h) => emit('opus-head', { b64: h.toString('base64'), rate: 24000 }),
+          onPackets: (pkts) => { if (!abort.signal.aborted) emit('opus', { b64: packOpus(pkts).toString('base64') }); },
+        });
+      }
+      opus.push(Buffer.from(pcm));
+    };
 
     const vStream = speakerMuted
       ? null
@@ -3123,6 +3150,7 @@ class PhoneBridge {
         mode: session.mode,
         signal: abort.signal,
         ...(synthSentence && { synthSentence }),
+        ...(onPcm && { onPcm }),
         onTextDelta: (cleanPiece) => emit('delta', { delta: cleanPiece }),
         onChunk: async (chunk) => {
           firstSpeechEmitted = true;
@@ -3214,6 +3242,9 @@ class PhoneBridge {
 
       cancelFiller();
       const streamSummary = vStream ? await vStream.finish() : { chunksCount: 0, preset: null, reaction: null, aborted: abort.signal.aborted };
+      // the continuous stream ends with the turn: flush the encoder's last frames, then tell the phone
+      if (opus) { await opus.end().catch(() => {}); if (!abort.signal.aborted) emit('opus-end', {}); }
+      if (pcmSent && !abort.signal.aborted) emit('pcm-end', {});
       const interrupted = abort.signal.aborted || streamSummary.aborted;
       const cleanReply = voicePresets.stripVoiceTags(result?.reply || '');
       const recorded = this.callEngine.recordTurn(session.id, {
@@ -3279,6 +3310,7 @@ class PhoneBridge {
     } catch (err) {
       cancelFiller();
       vStream?.abort();
+      opus?.kill();
       const isAbort = abort.signal.aborted || err?.name === 'AbortError';
       if (isAbort) {
         this.callEngine.recordTurn(session.id, {

@@ -164,6 +164,9 @@ function createVoiceStream({
   onTextDelta = null,
   onChunk = () => {},
   synthSentence = null,
+  // onPcm(pcm, { first, text }): a continuous consumer (Opus or raw PCM to the phone) gets her 24 kHz mono
+  // s16le PCM as it is synthesized, uncut and not turned into MP3 (2026-12-21)
+  onPcm = null,
 } = {}) {
   // qwentts.cpp keeps every reference encoded, so a short first piece costs nothing extra: her first sentence
   // (from 40 characters) starts the voice; later pieces stay long for one smooth intonation (2026-12-08)
@@ -204,6 +207,23 @@ function createVoiceStream({
       const attachReaction = !reactionConsumed ? resolvedReaction : null;
       reactionConsumed = true;
       try {
+        if (streams && typeof onPcm === 'function') {
+          const spoken = speakable(text);
+          if (!spoken && !attachReaction) return;
+          let first = true;
+          await herVoice.synthStream(spoken, voice, async (wav) => {
+            if (isAborted()) return;
+            const parsed = herVoice.parseWavPcm?.(Buffer.from(wav));
+            const pcm = parsed?.pcm || parsed?.data;
+            const f = parsed?.fmt || parsed;
+            if (!pcm?.length) return;
+            if ((f?.sampleRate && f.sampleRate !== 24000) || (f?.channels && f.channels !== 1)) return;
+            chunkIndex++;
+            await onPcm(pcm, { first, text: first ? text : '', preset: effectivePreset });
+            first = false;
+          }, { preset: effectivePreset, emotion, branch, mode, reaction: attachReaction, signal: combinedSignal, raw: true });
+          return;
+        }
         if (streams) {
           const spoken = speakable(text);
           if (!spoken && !attachReaction) return;

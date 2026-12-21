@@ -276,12 +276,12 @@ async function synth(text, voice, { timeoutMs = 60000, seed, ...rest } = {}) {
  * The same line as it is made (2026-12-08): onPiece(wav) gets ~1.2 s first (she starts talking in about a second
  * instead of after the whole sentence), then pieces growing by 1.15x, cut between words; a reaction clip comes first.
  */
-async function synthStream(text, voice, onPiece, { timeoutMs = 60000, seed, ...rest } = {}) {
+async function synthStream(text, voice, onPiece, { timeoutMs = 60000, seed, raw = false, ...rest } = {}) {
   const p = await prepare(text, voice, rest);
   if (p.reactOnly) return onPiece(p.reactOnly.wav);
   if (p.reactHit) await onPiece(p.reactHit.wav);
   const res = await speech(voice, p, { seed, format: 'pcm', timeoutMs, signal: rest.signal });
-  await qw.streamPieces(res, onPiece);
+  await qw.streamPieces(res, onPiece, { raw });
 }
 
 /** WAV -> MP3 (what the chat window and the phone already play). */

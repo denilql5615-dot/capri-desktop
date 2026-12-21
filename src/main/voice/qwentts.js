@@ -175,10 +175,24 @@ function quietCut(pcm, targetBytes, searchSec = 0.4, aheadBytes = 0) {
  * audio a second, and a player waits for a whole piece, so a piece longer than that would not be ready when the one
  * playing ends (bench 2026-12-08: 1.2 s then 4 s left a 1.5 s hole). Capped at `maxSec`.
  */
-async function streamPieces(res, onPiece, { firstSec = 1.2, grow = 1.15, maxSec = 6 } = {}) {
+async function streamPieces(res, onPiece, { firstSec = 1.2, grow = 1.15, maxSec = 6, raw = false } = {}) {
   let buf = Buffer.alloc(0);
   let sent = 0;
   const reader = res.body.getReader();
+  if (raw) {
+    // a continuous consumer (one Opus stream per turn, 2026-12-21): every block as it comes, no cutting
+    let carry = Buffer.alloc(0);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value?.length) {
+        const all = carry.length ? Buffer.concat([carry, Buffer.from(value)]) : Buffer.from(value);
+        const even = all.length - (all.length % 2);
+        carry = all.subarray(even);
+        if (even) await onPiece(wavOf(all.subarray(0, even)));
+      }
+      if (done) return;
+    }
+  }
   for (;;) {
     const { value, done } = await reader.read();
     if (value?.length) buf = Buffer.concat([buf, Buffer.from(value)]);
