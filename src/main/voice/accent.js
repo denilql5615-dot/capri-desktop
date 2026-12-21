@@ -14,9 +14,10 @@ const readline = require('node:readline');
 const DEFAULTS = {
   accentPython: 'D:\\Capri\\tools\\ruaccent-venv\\Scripts\\python.exe',
   accentTimeoutMs: 400, // a line takes ~50 ms
-  // 'model': RUAccent (homographs + fixes dictionary); 'dict': only our stress-fixes.json, no model, no Python;
-  // 'off': the line as written. A/B by ear on 21.12 decides which one stays.
-  accentMode: 'model',
+  // 'off' (default since 21.12, Danyal by ear: Qwen's own stresses sound best, in calls and in the chat voice):
+  // the line as written, RUAccent never starts. 'model': RUAccent on homographs + fixes dictionary; 'dict': only
+  // our stress-fixes.json. Both stay for a config that asks for them.
+  accentMode: 'off',
 };
 const FIXES = (() => {
   try {

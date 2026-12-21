@@ -273,3 +273,10 @@ test('sentence splitter: firstClauseChars starts the voice at the first comma af
   const pieces = createSentenceSplitter(QWENTTS_SPLIT);
   assert.deepStrictEqual(pieces.push(text), ['Я услышала тебя. Сейчас я скажу длинную реплику, чтобы проверить стыки.']);
 });
+
+test('accent: off by default since 21.12 — the line goes as written and RUAccent never starts', async () => {
+  const accent = require('../src/main/voice/accent');
+  assert.strictEqual(accent.available({}), false);
+  assert.strictEqual(await accent.stress('Маяк и замок', {}), 'Маяк и замок');
+  assert.strictEqual(await accent.stress('Маяк', { accentMode: 'dict' }), 'маЯк');
+});
