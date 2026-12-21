@@ -4,6 +4,7 @@
 // we hand it to the overlay. Bound to 127.0.0.1 only.
 
 const http = require('node:http');
+const { ringQueue } = require('./phone-ring');
 
 const MAX_BODY = 512 * 1024;
 
@@ -57,6 +58,29 @@ function createBridge({ port, onEvent, onDebug }) {
         }
         onEvent(evt);
         return send(res, 200, { ok: true });
+      } catch (err) {
+        return send(res, 400, { ok: false, error: err.message });
+      }
+    }
+
+    // ring Danyal's phone (Claude, Codex, Altair): the phone picks it up over altai-link (GET /ring/wait)
+    if (req.method === 'POST' && url.pathname === '/ring') {
+      try {
+        const body = await readJson(req);
+        const r = ringQueue.create({ from: body.from, title: body.title, text: body.text, ttlMs: Number(body.ttlSec) * 1000 });
+        return send(res, r.ok ? 200 : (r.busy ? 409 : 400), r);
+      } catch (err) {
+        return send(res, 400, { ok: false, error: err.message });
+      }
+    }
+    if (req.method === 'GET' && url.pathname === '/ring/status') {
+      const r = ringQueue.status(url.searchParams.get('id'));
+      return send(res, r.ok ? 200 : 404, r);
+    }
+    if (req.method === 'POST' && url.pathname === '/ring/cancel') {
+      try {
+        const r = ringQueue.hangUp((await readJson(req)).id);
+        return send(res, r.ok ? 200 : 404, r);
       } catch (err) {
         return send(res, 400, { ok: false, error: err.message });
       }

@@ -24,6 +24,7 @@ const videoEngine = require('./video-engine');
 const voicePresets = require('./voice/presets');
 const voiceStream = require('./voice/stream');
 const { CallEngine } = require('./call-engine');
+const { ringQueue } = require('./phone-ring');
 
 const CLOUD_CALL_MODEL_RE = /^(?:claude|codex|agy|antigravity|gemini|opus|sonnet|haiku|gpt[-_]|sol|astra|terra|luna|neon|hydrogen|argon|flash)(?:[:/\s-].*)?$/i;
 const isCloudCallModel = (model) => Boolean(model && CLOUD_CALL_MODEL_RE.test(String(model).trim()));
@@ -1684,8 +1685,29 @@ class PhoneBridge {
         this.pruneAudio();
         return this.send(res, 200, { ok: true, audio: `/audio/${id}` });
       }
+      // incoming call from the PC (2026-12-21): the phone long-polls, answers, and links the live call
+      if (req.method === 'GET' && url.pathname === '/ring/wait') {
+        const timeoutMs = Number(url.searchParams.get('timeout') || 25) * 1000;
+        const ring = await ringQueue.wait(timeoutMs);
+        return this.send(res, 200, { ok: true, ring });
+      }
+      if (req.method === 'POST' && url.pathname === '/ring/answer') {
+        const body = await this.readJson(req);
+        const r = ringQueue.answer(body.id, body.accept === true);
+        return this.send(res, r.ok ? 200 : 409, r);
+      }
+      if (req.method === 'POST' && url.pathname === '/ring/hangup') {
+        const body = await this.readJson(req);
+        const r = ringQueue.hangUp(body.id);
+        return this.send(res, r.ok ? 200 : 404, r);
+      }
       if (req.method === 'POST' && url.pathname === '/call/start') {
         const body = await this.readJson(req, MAX_BODY * 4);
+        // a call that answers a ring: what the caller said opens the conversation
+        const ring = body.ringId ? ringQueue.status(body.ringId) : null;
+        const ringOk = ring?.ok && ring.state === 'accepted';
+        const history = Array.isArray(body.history) ? body.history.slice() : [];
+        if (ringOk) history.push({ role: 'assistant', content: ring.text });
         const started = this.callEngine.start({
           chatId: body.chatId,
           mode: body.mode || 'chat',
@@ -1694,9 +1716,10 @@ class PhoneBridge {
           model: body.model || 'auto',
           effort: body.effort ?? null,
           speed: body.speed ?? 1.0,
-          source: body.source || 'phone',
-          history: body.history,
+          source: ringOk ? 'ring' : (body.source || 'phone'),
+          history,
         });
+        if (ringOk && started?.callId) ringQueue.linkCall(ring.id, started.callId);
         return this.send(res, 200, started);
       }
       if (req.method === 'GET' && url.pathname === '/call/status') {
@@ -1738,6 +1761,7 @@ class PhoneBridge {
         const body = await this.readJson(req);
         const session = this.callEngine.get(body.callId);
         const ended = await this.callEngine.end(body.callId);
+        if (body.ringId) ringQueue.hangUp(body.ringId);
         if (ended?.ok && !ended.isolated && ended.turnsCount > 0) {
           const savedId = this.d.log?.({
             said: `Голосовой звонок (${ended.turnsCount} реплик, ${ended.durationSec} с)`,
